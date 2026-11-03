@@ -117,6 +117,13 @@
   --font-mono: var(--font-geist-mono);
 }
 
+@utility scrollbar-outset {
+  margin-inline-end: -0.5rem;
+  > * {
+    max-width: calc(100% - 0.5rem);
+  }
+}
+
 @layer base {
   * {
     @apply border-border outline-ring/50;
@@ -159,6 +166,7 @@
   [data-chaos-control-sizing] :is(button.size-9, button.w-9) {
     width: 1.75rem;
   }
+
 }
 
 @media (min-width: 640px) {
@@ -170,6 +178,36 @@
 
   [data-chaos-control-sizing] :is(button.size-9, button.w-9) {
     width: 2rem;
+  }
+}
+
+[data-standard-control-sizing] :is(
+  button[data-slot="button"]:not([role="tab"]):not([data-control-size-exempt]),
+  [data-slot="input"],
+  select:not([role="tab"])
+) {
+  height: 2rem;
+  min-height: 2rem;
+  font-size: 0.875rem;
+}
+
+[data-standard-control-sizing] button[data-slot="button"]:is(.size-8, .size-9, .w-8, .w-9):not([data-control-size-exempt]) {
+  width: 2rem;
+}
+
+@media (max-width: 639px) {
+  [data-standard-control-sizing] :is(
+    button[data-slot="button"]:not([role="tab"]):not([data-control-size-exempt]),
+    [data-slot="input"],
+    select:not([role="tab"])
+  ) {
+    height: 1.75rem;
+    min-height: 1.75rem;
+    font-size: 0.75rem;
+  }
+
+  [data-standard-control-sizing] button[data-slot="button"]:is(.size-8, .size-9, .w-8, .w-9):not([data-control-size-exempt]) {
+    width: 1.75rem;
   }
 }
 
@@ -231,10 +269,23 @@
 
 /* Highlight when you are mentioned - full message glow */
 .mention-highlight-self {
-  background: oklch(0.75 0.15 350 / 0.15);
-  border-left: 3px solid oklch(0.75 0.15 350);
+  isolation: isolate;
+  position: relative;
+  background: transparent;
+  border-left: 3px solid var(--primary);
   padding-left: 8px;
+}
+
+.mention-highlight-self::before {
   animation: mentionPulse 2s ease-in-out infinite;
+  background: var(--primary);
+  border-radius: inherit;
+  content: "";
+  inset: 0;
+  opacity: 0.15;
+  pointer-events: none;
+  position: absolute;
+  z-index: -1;
 }
 
 /* Highlight for @username tags within messages */
@@ -248,10 +299,10 @@
 @keyframes mentionPulse {
   0%,
   100% {
-    background: oklch(0.75 0.15 350 / 0.2);
+    opacity: 0.2;
   }
   50% {
-    background: oklch(0.75 0.15 350 / 0.3);
+    opacity: 0.3;
   }
 }
 
@@ -284,4 +335,273 @@
 .card-hover:hover {
   transform: translateY(-2px);
   box-shadow: 0 8px 24px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+html:has([data-running-meme-overlay]),
+body:has([data-running-meme-overlay]),
+html:has([data-jumpscare-overlay]),
+body:has([data-jumpscare-overlay]) {
+  background-color: transparent !important;
+  background-image: none !important;
+}
+
+.running-meme-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  width: 100vw;
+  height: 100dvh;
+  overflow: hidden;
+  background: transparent;
+  pointer-events: none;
+}
+
+.running-meme-overlay-image {
+  position: absolute;
+  left: 0;
+  width: 100px !important;
+  min-width: 100px;
+  max-width: 100px;
+  height: 100px !important;
+  min-height: 100px;
+  max-height: 100px;
+  object-fit: fill;
+  will-change: transform;
+  animation: var(--running-meme-duration) linear forwards;
+}
+
+.jumpscare-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  width: 100vw;
+  height: 100dvh;
+  overflow: hidden;
+  background: transparent;
+  pointer-events: none;
+}
+
+.jumpscare-overlay-image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  animation: var(--jumpscare-fade) linear forwards jumpscare-fade;
+}
+
+@keyframes jumpscare-fade {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes running-meme-stationary {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes running-meme-wave-traverse {
+  0% {
+    transform: translate3d(100vw, 0, 0);
+  }
+  25% {
+    transform: translate3d(50vw, calc(0px - var(--running-meme-wave)), 0);
+  }
+  50% {
+    transform: translate3d(0, 0, 0);
+  }
+  75% {
+    transform: translate3d(-50vw, var(--running-meme-wave), 0);
+  }
+  100% {
+    transform: translate3d(calc(-100vw - 100%), 0, 0);
+  }
+}
+
+.button-reward {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  min-height: 13rem;
+  width: 100%;
+  aspect-ratio: 1.2 / 1;
+  padding: 1rem;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background:
+    linear-gradient(180deg, #bdc2cb 0%, #9da4ae 42%, #7e8692 76%, #adb3bd 100%);
+  box-shadow:
+    0 2px 0 1px rgb(255 255 255 / 45%),
+    0 5px 0 3px #888f9a,
+    0 13px 0 3px #666e7a,
+    0 19px 24px rgb(15 23 42 / 28%),
+    inset 0 2px 4px rgb(255 255 255 / 60%),
+    inset 0 -3px 5px rgb(15 23 42 / 20%);
+  cursor: pointer;
+  user-select: none;
+}
+
+.button-reward::before {
+  position: absolute;
+  z-index: 0;
+  inset: 0.2rem;
+  border: 1px solid rgb(255 255 255 / 35%);
+  border-radius: inherit;
+  background:
+    linear-gradient(180deg, #b8bec7 0%, #9299a4 48%, #aeb4bd 100%);
+  box-shadow:
+    inset 0 2px 4px rgb(255 255 255 / 45%),
+    inset 0 -3px 5px rgb(15 23 42 / 20%);
+  content: "";
+  pointer-events: none;
+}
+
+.button-reward-side {
+  position: absolute;
+  z-index: 1;
+  inset: 8% 9% 10%;
+  border: 1px solid color-mix(in srgb, var(--primary) 30%, black);
+  border-radius: 50%;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--primary) 75%, white) 0%,
+    color-mix(in srgb, var(--primary) 75%, black) 58%,
+    color-mix(in srgb, var(--primary) 55%, black) 100%
+  );
+  box-shadow:
+    0 7px 0 color-mix(in srgb, var(--primary) 50%, black),
+    0 11px 15px color-mix(in srgb, var(--primary) 45%, transparent);
+  transition: transform 110ms ease;
+}
+
+.button-reward-cap {
+  position: absolute;
+  z-index: 2;
+  inset: 7% 10% 13%;
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, black);
+  border-radius: 50%;
+  background:
+    radial-gradient(
+      ellipse at 34% 15%,
+      color-mix(in srgb, var(--primary) 30%, white) 0 15%,
+      transparent 36%
+    ),
+    radial-gradient(
+      ellipse at 34% 18%,
+      color-mix(in srgb, var(--primary) 48%, white) 0%,
+      var(--primary) 38%,
+      color-mix(in srgb, var(--primary) 65%, black) 100%
+    );
+  box-shadow:
+    inset 0 2px 3px color-mix(in srgb, var(--primary) 30%, white),
+    inset 0 -5px 7px color-mix(in srgb, var(--primary) 55%, black);
+  transition: transform 110ms ease, filter 150ms ease;
+}
+
+.button-reward:hover:not(:disabled) .button-reward-cap {
+  filter: brightness(1.02);
+  transform: translateY(3px);
+}
+
+.button-reward:active:not(:disabled) .button-reward-cap {
+  filter: brightness(0.98);
+  transform: translateY(5px);
+}
+
+.button-reward[aria-pressed="true"] .button-reward-cap {
+  filter: brightness(0.94);
+  transform: translateY(5px);
+}
+
+.button-reward[aria-pressed="true"] .button-reward-side {
+  box-shadow:
+    0 3px 0 color-mix(in srgb, var(--primary) 50%, black),
+    0 6px 10px color-mix(in srgb, var(--primary) 45%, transparent);
+}
+
+.button-reward:focus-visible {
+  outline: 3px solid var(--primary);
+  outline-offset: 6px;
+}
+
+.button-reward:disabled {
+  cursor: not-allowed;
+  filter: saturate(0.65);
+}
+
+.chat-rainbow-message {
+  background-image: linear-gradient(
+    90deg,
+    #ef4444,
+    #f97316,
+    #eab308,
+    #22c55e,
+    #06b6d4,
+    #3b82f6,
+    #a855f7,
+    #ef4444
+  );
+  background-size: 300% 100%;
+  background-clip: text;
+  color: transparent;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: chat-rainbow-shift 4s linear infinite;
+}
+
+@keyframes chat-rainbow-shift {
+  from {
+    background-position: 0% 50%;
+  }
+  to {
+    background-position: 100% 50%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-rainbow-message {
+    animation: none;
+  }
+}
+
+.point-gain-animation {
+  animation: point-gain-float 1.1s ease-out forwards;
+}
+
+.point-loss-animation {
+  animation: point-loss-float 1.1s ease-out forwards;
+}
+
+@keyframes point-gain-float {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-1.5rem);
+  }
+}
+
+@keyframes point-loss-float {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(1.5rem);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .point-gain-animation,
+  .point-loss-animation {
+    animation-duration: 1ms;
+  }
 }

@@ -9,6 +9,21 @@ interface MemeOverlayTextProps {
   style?: CSSProperties
 }
 
+export function getMemeOverlayStyle(preview: boolean): CSSProperties {
+  return {
+    color: "white",
+    fontSize: preview ? "8cqw" : "clamp(2rem, 8cqw, 5rem)",
+    fontWeight: "bold",
+    WebkitTextStroke: preview ? "0.25cqw black" : "1px black",
+    textShadow: preview ? "0.5cqw 0.5cqw 1cqw black" : "2px 2px 4px black",
+    textAlign: "center",
+    fontFamily: '"Impact", "Arial Black", sans-serif',
+    letterSpacing: preview ? "0.25cqw" : "1px",
+    lineHeight: 1.1,
+    whiteSpace: "pre-wrap",
+  }
+}
+
 export function MemeOverlayText({
   text,
   position,
@@ -25,14 +40,15 @@ export function MemeOverlayText({
     if (!element) return
 
     const updateOverflowOffset = () => {
-      const lineCount = Array.from(element.children).reduce((count, line) => {
+      const lineTops = new Set<number>()
+      Array.from(element.children).forEach((line) => {
         const range = document.createRange()
         range.selectNodeContents(line)
-        return count + Math.max(1, range.getClientRects().length)
-      }, 0)
+        Array.from(range.getClientRects()).forEach((rect) => lineTops.add(Math.round(rect.top)))
+      })
       const computedLineHeight = Number.parseFloat(getComputedStyle(element).lineHeight)
       if (!Number.isFinite(computedLineHeight)) return
-      setOverflowOffset(Math.max(0, lineCount - 3) * computedLineHeight)
+      setOverflowOffset(Math.max(0, lineTops.size - 3) * computedLineHeight)
     }
 
     updateOverflowOffset()

@@ -51,13 +51,16 @@ class PublicAssetRouteTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.data, b'png emoji')
 
-    def test_tts_playback_url_serves_generated_public_audio(self):
-        tts_path = Path(self.public_dir.name) / 'sounds' / 'tts' / 'generated_tts.mp3'
-        tts_path.parent.mkdir(parents=True)
-        tts_path.write_bytes(b'generated audio')
-        with self.client.get('/static/sounds/tts/generated_tts.mp3') as response:
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.data, b'generated audio')
+    def test_tts_playback_urls_serve_generated_public_audio(self):
+        tts_folder = Path(self.public_dir.name) / 'sounds' / 'tts'
+        tts_folder.mkdir(parents=True)
+        for extension, audio in (('mp3', b'legacy audio'), ('wav', b'piper audio')):
+            with self.subTest(extension=extension):
+                filename = f'generated_tts.{extension}'
+                (tts_folder / filename).write_bytes(audio)
+                with self.client.get(f'/static/sounds/tts/{filename}') as response:
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.data, audio)
 
     def test_soundboard_listing_requires_login_and_static_route_uses_public_directory(self):
         sound_path = self.soundboard_path / 'sample.mp3'

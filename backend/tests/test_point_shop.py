@@ -1,6 +1,7 @@
 import copy
 import sys
 import threading
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -135,10 +136,11 @@ class MemorySoundFavorites(MemoryCollection):
         with self.lock:
             if any(
                 item.get('user_id') == document.get('user_id')
+                and item.get('asset_type') == document.get('asset_type')
                 and item.get('asset_id') == document.get('asset_id')
                 for item in self.documents
             ):
-                raise DuplicateKeyError('duplicate sound favorite')
+                raise DuplicateKeyError('duplicate asset favorite')
             new_document = copy.deepcopy(document)
             new_document.setdefault('_id', ObjectId())
             self.documents.append(new_document)
@@ -185,6 +187,62 @@ class PointShopTests(unittest.TestCase):
         self.emoji_id = ObjectId()
         self.theme_id = ObjectId()
         self.unavailable_theme_id = ObjectId()
+        self.running_meme_id = ObjectId()
+        self.unavailable_running_meme_id = ObjectId()
+        self.running_meme_asset_id = ObjectId()
+        self.unavailable_running_meme_asset_id = ObjectId()
+        self.favorite_running_meme_id = ObjectId()
+        self.remaining_running_meme_id = ObjectId()
+        self.running_meme_filename = 'a' * 32 + '.png'
+        self.unavailable_running_meme_filename = 'b' * 32 + '.png'
+        self.favorite_running_meme_filename = 'c' * 32 + '.png'
+        self.remaining_running_meme_filename = 'd' * 32 + '.png'
+        self.favorite_running_meme_asset_id = ObjectId()
+        self.remaining_running_meme_asset_id = ObjectId()
+        self.asset_temp_dir = tempfile.TemporaryDirectory()
+        self.public_dir = Path(self.asset_temp_dir.name) / 'public'
+        self.running_meme_dir = self.public_dir / 'img' / 'run'
+        self.running_meme_dir.mkdir(parents=True)
+        (self.running_meme_dir / self.running_meme_filename).write_bytes(b'test image')
+        (self.running_meme_dir / self.unavailable_running_meme_filename).write_bytes(b'test image')
+        (self.running_meme_dir / self.favorite_running_meme_filename).write_bytes(b'test image')
+        (self.running_meme_dir / self.remaining_running_meme_filename).write_bytes(b'test image')
+        self.running_memes = MemoryAssetCollection([
+            {
+                '_id': self.running_meme_id,
+                'asset_id': self.running_meme_asset_id,
+                'filename': self.running_meme_filename,
+                'display_name': 'Run Zulu',
+                'available_for_purchase': True,
+            },
+            {
+                '_id': self.unavailable_running_meme_id,
+                'asset_id': self.unavailable_running_meme_asset_id,
+                'filename': self.unavailable_running_meme_filename,
+                'display_name': 'Run Alpha',
+                'available_for_purchase': False,
+            },
+            {
+                '_id': self.favorite_running_meme_id,
+                'asset_id': self.favorite_running_meme_asset_id,
+                'filename': self.favorite_running_meme_filename,
+                'display_name': 'Run Beta',
+                'available_for_purchase': True,
+            },
+            {
+                '_id': self.remaining_running_meme_id,
+                'asset_id': self.remaining_running_meme_asset_id,
+                'filename': self.remaining_running_meme_filename,
+                'display_name': 'Run Charlie',
+                'available_for_purchase': True,
+            },
+        ])
+        self.running_meme_assets = MemoryAssetCollection([
+            {'_id': self.running_meme_asset_id, 'filename': self.running_meme_filename},
+            {'_id': self.unavailable_running_meme_asset_id, 'filename': self.unavailable_running_meme_filename},
+            {'_id': self.favorite_running_meme_asset_id, 'filename': self.favorite_running_meme_filename},
+            {'_id': self.remaining_running_meme_asset_id, 'filename': self.remaining_running_meme_filename},
+        ])
         self.themes = MemoryAssetCollection([
             {
                 '_id': routes.STANDARD_THEME_ID,
@@ -235,10 +293,43 @@ class PointShopTests(unittest.TestCase):
         self.purchases = MemoryShopPurchases()
         self.favorites = MemorySoundFavorites()
         self.transactions = MemoryTransactions()
+        self.obs_filter_presets = MemoryAssetCollection()
+        self.obs_videos = MemoryCollection([
+            {
+                'slug': 'shown-video',
+                'display_name': 'Shown video',
+                'target': {
+                    'scene_name': 'Main',
+                    'scene_item_id': 1,
+                    'source_name': 'Shown video',
+                    'input_kind': 'ffmpeg_source',
+                },
+                'visible': True,
+                'available': True,
+                'created_at': datetime.now(timezone.utc),
+            },
+            {
+                'slug': 'hidden-video',
+                'display_name': 'Hidden video',
+                'target': {
+                    'scene_name': 'Main',
+                    'scene_item_id': 2,
+                    'source_name': 'Hidden video',
+                    'input_kind': 'ffmpeg_source',
+                },
+                'visible': False,
+                'available': True,
+                'created_at': datetime.now(timezone.utc),
+            },
+        ])
         self.pricing = copy.deepcopy(routes.DEFAULT_POINT_PRICING)
         self.pricing['catalog']['sound']['items']['unavailable'] = -1
         self.pricing['catalog']['emoji']['items']['party'] = 35
         self.pricing['catalog']['theme']['items'][str(self.unavailable_theme_id)] = -1
+        self.pricing['catalog']['running_meme']['purchase_items'][str(self.running_meme_id)] = 75
+        self.pricing['catalog']['running_meme']['purchase_items'][
+            str(self.unavailable_running_meme_id)
+        ] = -1
         self.ranks = Mock()
         self.permissions = Mock()
         self.patches = [
@@ -246,13 +337,19 @@ class PointShopTests(unittest.TestCase):
             patch.object(routes, 'colsounds', self.sounds),
             patch.object(routes, 'colemojis', self.emojis),
             patch.object(routes, 'colthemes', self.themes),
+            patch.object(routes, 'colrunningmemes', self.running_memes),
+            patch.object(routes, 'colrunningmemeassets', self.running_meme_assets),
             patch.object(routes, 'colassetownership', self.ownership),
             patch.object(routes, 'colshoppurchases', self.purchases),
             patch.object(routes, 'colsoundfavorites', self.favorites),
             patch.object(routes, 'colpointtransactions', self.transactions),
             patch.object(routes, 'colranks', self.ranks),
             patch.object(routes, 'colpermissions', self.permissions),
+            patch.object(routes, 'colobsvideos', self.obs_videos),
+            patch.object(routes, 'colobsfilterpresets', self.obs_filter_presets),
             patch.object(routes, 'load_point_pricing', side_effect=lambda: copy.deepcopy(self.pricing)),
+            patch.object(routes, 'PUBLIC_DIR', str(self.public_dir)),
+            patch.object(routes, 'RUNNING_MEME_DIR', str(self.running_meme_dir)),
         ]
         for active_patch in self.patches:
             active_patch.start()
@@ -262,6 +359,7 @@ class PointShopTests(unittest.TestCase):
         routes.registerroutes(self.app, None)
         self.client = self.app.test_client()
         self.addCleanup(self.stop_patches)
+        self.addCleanup(self.asset_temp_dir.cleanup)
 
     def stop_patches(self):
         for active_patch in reversed(self.patches):
@@ -296,6 +394,18 @@ class PointShopTests(unittest.TestCase):
         self.assertEqual(theme_by_name['Ocean']['price'], 10000)
         self.assertEqual(theme_by_name['Ocean']['status'], 'available')
         self.assertEqual(theme_by_name['Unavailable Theme']['status'], 'unavailable')
+
+    def test_catalog_includes_current_video_visibility(self):
+        catalog = routes.list_shop_assets(self.user)
+        videos_by_slug = {video['slug']: video for video in catalog['obs_videos']}
+        rewards_by_id = {reward['id']: reward for reward in catalog['obs_rewards']}
+
+        self.assertTrue(videos_by_slug['shown-video']['visible'])
+        self.assertFalse(videos_by_slug['hidden-video']['visible'])
+        self.assertEqual(rewards_by_id['video_show_all']['price'], 100)
+        self.assertEqual(rewards_by_id['video_hide_all']['price'], 100)
+        self.assertEqual(rewards_by_id['video_show_all']['status'], 'available')
+        self.assertEqual(rewards_by_id['video_hide_all']['status'], 'available')
 
     def test_catalog_groups_purchasable_owned_then_unavailable_alphabetically(self):
         available_sound_id = ObjectId()
@@ -365,6 +475,204 @@ class PointShopTests(unittest.TestCase):
             next(asset for asset in catalog['sound'] if asset['asset_id'] == str(self.sound_id))['status'],
             'owned',
         )
+
+    def test_running_meme_catalog_uses_database_positions_and_effective_prices(self):
+        catalog = routes.list_shop_assets(self.user)
+        run_items = {asset['name']: asset for asset in catalog['running_meme']}
+
+        self.assertEqual(run_items['Run Zulu']['price'], 75)
+        self.assertEqual(run_items['Run Zulu']['status'], 'available')
+        self.assertTrue(run_items['Run Zulu']['asset_exists'])
+        self.assertEqual(run_items['Run Alpha']['status'], 'unavailable')
+        self.assertFalse(run_items['Run Alpha']['owned'])
+        self.assertNotIn('Random', run_items)
+
+    def test_obs_send_your_chaos_prices_use_rank_discounts_and_admin_exemption(self):
+        rank_profiles = (
+            (
+                {'capabilities': {'admin_console': False, 'discount_percent': 50}},
+                50,
+            ),
+            (
+                {'capabilities': {'admin_console': True, 'discount_percent': 0}},
+                0,
+            ),
+        )
+        for profile, expected_price in rank_profiles:
+            with self.subTest(expected_price=expected_price), patch.object(
+                routes,
+                'role_permissions',
+                return_value=profile,
+            ):
+                rewards = routes.list_shop_assets(self.user)['obs_rewards']
+
+                self.assertTrue(rewards)
+                self.assertTrue(all(
+                    reward['price'] == expected_price
+                    for reward in rewards
+                ))
+
+    def test_running_meme_purchase_uses_effective_discount_and_stable_position_identity(self):
+        with patch.object(
+            routes,
+            'role_permissions',
+            return_value={'capabilities': {'admin_console': False, 'discount_percent': 50}},
+        ):
+            result, status = self.buy(
+                'running_meme',
+                self.running_meme_id,
+                request_id='110ce68a-d1f7-4d18-a9f4-7458a6d8ed4a',
+                expected_price=38,
+            )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(result['points'], 212)
+        self.assertEqual(self.users.find_one({'_id': self.user_id})['points'], 212)
+        self.assertEqual(len(self.ownership.documents), 1)
+        self.assertEqual(self.ownership.documents[0]['asset_type'], 'running_meme')
+        self.assertEqual(self.ownership.documents[0]['asset_id'], self.running_meme_id)
+        transaction = next(iter(self.transactions.documents.values()))
+        self.assertEqual(transaction['amount'], -38)
+
+    def test_running_meme_purchase_rejects_stale_client_price_without_charging(self):
+        with self.client.session_transaction() as session:
+            session['user_id'] = str(self.user_id)
+        response = self.client.post('/shop/purchase', json={
+            'asset_type': 'running_meme',
+            'asset_id': str(self.running_meme_id),
+            'request_id': '120ce68a-d1f7-4d18-a9f4-7458a6d8ed4a',
+            'expected_price': 1,
+        })
+        result = response.get_json()
+        status = response.status_code
+
+        self.assertEqual(status, 409)
+        self.assertEqual(result['code'], 'price_changed')
+        self.assertEqual(result['price'], 75)
+        self.assertEqual(self.users.find_one({'_id': self.user_id})['points'], 250)
+        self.assertEqual(self.ownership.documents, [])
+
+    def test_running_meme_insufficient_balance_does_not_create_purchase_or_ownership(self):
+        self.users.update_one({'_id': self.user_id}, {'$set': {'points': 20}})
+
+        result, status = self.buy(
+            'running_meme',
+            self.running_meme_id,
+            request_id='170ce68a-d1f7-4d18-a9f4-7458a6d8ed4a',
+        )
+
+        self.assertEqual(status, 402)
+        self.assertEqual(result['code'], 'insufficient_points')
+        self.assertEqual(self.users.find_one({'_id': self.user_id})['points'], 20)
+        self.assertEqual(self.ownership.documents, [])
+        self.assertEqual(len(self.transactions.documents), 0)
+
+    def test_running_meme_purchase_rejects_unavailable_and_random_without_charge(self):
+        unavailable, unavailable_status = self.buy(
+            'running_meme',
+            self.unavailable_running_meme_id,
+            request_id='130ce68a-d1f7-4d18-a9f4-7458a6d8ed4a',
+        )
+        random, random_status = self.buy(
+            'running_meme',
+            '65f0a0000000000000000000',
+            request_id='140ce68a-d1f7-4d18-a9f4-7458a6d8ed4a',
+        )
+
+        self.assertEqual((unavailable_status, random_status), (403, 404))
+        self.assertEqual(unavailable['code'], 'asset_unavailable')
+        self.assertEqual(self.users.find_one({'_id': self.user_id})['points'], 250)
+        self.assertEqual(self.ownership.documents, [])
+
+    def test_running_meme_purchase_ignores_legacy_availability_fields(self):
+        self.running_memes.update_one(
+            {'_id': self.running_meme_id},
+            {'$set': {
+                'available': False,
+                'available_for_purchase': False,
+            }},
+        )
+
+        result, status = self.buy(
+            'running_meme',
+            self.running_meme_id,
+            request_id='140ce68a-d1f7-4d18-a9f4-7458a6d8ed4a',
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(result['points'], 175)
+        self.assertEqual(self.users.find_one({'_id': self.user_id})['points'], 175)
+        self.assertEqual(len(self.ownership.documents), 1)
+
+    def test_running_meme_duplicate_and_concurrent_purchases_charge_once(self):
+        request_ids = (
+            '150ce68a-d1f7-4d18-a9f4-7458a6d8ed4a',
+            '160ce68a-d1f7-4d18-a9f4-7458a6d8ed4a',
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(
+                lambda request_id: self.buy(
+                    'running_meme',
+                    self.running_meme_id,
+                    request_id=request_id,
+                ),
+                request_ids,
+            ))
+
+        self.assertEqual([status for _, status in results], [200, 200])
+        self.assertEqual(self.users.find_one({'_id': self.user_id})['points'], 175)
+        self.assertEqual(len(self.ownership.documents), 1)
+        self.assertEqual(len(self.transactions.documents), 1)
+
+    def test_running_meme_favorites_require_ownership_and_sort_oldest_then_name(self):
+        with self.client.session_transaction() as session:
+            session['user_id'] = str(self.user_id)
+        denied = self.client.post('/running-memes/favorites', json={
+            'asset_id': str(self.running_meme_id),
+            'favorite': True,
+        })
+        self.ownership.insert_one({
+            'user_id': self.user_id,
+            'asset_type': 'running_meme',
+            'asset_id': self.running_meme_id,
+        })
+        self.ownership.insert_one({
+            'user_id': self.user_id,
+            'asset_type': 'running_meme',
+            'asset_id': self.favorite_running_meme_id,
+        })
+        self.favorites.insert_one({
+            'user_id': self.user_id,
+            'asset_type': 'running_meme',
+            'asset_id': self.favorite_running_meme_id,
+            'created_at': datetime.now(timezone.utc) - timedelta(minutes=1),
+        })
+        added = self.client.post('/running-memes/favorites', json={
+            'asset_id': str(self.running_meme_id),
+            'favorite': True,
+        })
+        catalog = self.client.get('/shop/catalog')
+        removed = self.client.post('/running-memes/favorites', json={
+            'asset_id': str(self.running_meme_id),
+            'favorite': False,
+        })
+
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(added.get_json()['favorite'], True)
+        self.assertTrue(next(
+            item for item in catalog.get_json()['running_meme']
+            if item['asset_id'] == str(self.running_meme_id)
+        )['favorite'])
+        self.assertEqual(
+            [item['name'] for item in catalog.get_json()['running_meme']],
+            ['Run Beta', 'Run Zulu', 'Run Alpha', 'Run Charlie'],
+        )
+        self.assertEqual(removed.get_json()['favorite'], False)
+        self.assertFalse(any(
+            favorite.get('asset_type') == 'running_meme'
+            for favorite in self.favorites.documents
+            if favorite.get('asset_id') == self.running_meme_id
+        ))
 
     def test_theme_purchase_uses_stable_id_ownership_and_debits_once(self):
         self.users.update_one(
@@ -570,6 +878,14 @@ class PointShopTests(unittest.TestCase):
         self.assertEqual(catalog.status_code, 200)
         self.assertEqual(len(catalog.get_json()['sound']), 2)
         self.assertEqual(len(catalog.get_json()['theme']), 3)
+        self.assertEqual(len(catalog.get_json()['running_meme']), 4)
+        self.assertIn(
+            'PS3 Filter',
+            [
+                preset['name']
+                for preset in catalog.get_json()['obs_filter_presets']
+            ],
+        )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.ownership.documents[0]['user_id'], self.user_id)
         self.assertEqual(self.users.find_one({'_id': self.user_id})['points'], 150)
@@ -590,16 +906,19 @@ class PointShopTests(unittest.TestCase):
         added_at = datetime.now(timezone.utc)
         self.favorites.insert_one({
             'user_id': self.user_id,
+            'asset_type': 'sound',
             'asset_id': self.other_sound_id,
             'created_at': added_at,
         })
         self.favorites.insert_one({
             'user_id': self.user_id,
+            'asset_type': 'sound',
             'asset_id': self.sound_id,
             'created_at': added_at - timedelta(minutes=1),
         })
         self.favorites.insert_one({
             'user_id': ObjectId(),
+            'asset_type': 'sound',
             'asset_id': zulu_id,
             'created_at': added_at - timedelta(days=1),
         })

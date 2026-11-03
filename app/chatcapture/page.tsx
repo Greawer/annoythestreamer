@@ -7,8 +7,9 @@ type ChatMessage = {
   message: string;
   literal_emojis?: string[];
   id?: string;
+  mention_ranks?: Record<string, { rank: string; rank_color: string | null }>;
 } & (
-  | { system: true; actor?: string; user?: never; rank_color?: never }
+  | { system: true; actor?: string; rainbow?: boolean; user?: never; rank_color?: never }
   | { system?: false; user: string; rank_color?: string | null; actor?: never }
 );
 
@@ -90,8 +91,12 @@ const ChatCapturePage = () => {
     }
   }, [chatMessages]);
 
-  const renderMessageWithEmojis = (message: string, literalEmojis: string[] = []) => {
-    const parts = message.split(/(:\w+:)/g);
+  const renderMessageWithEmojis = (
+    message: string,
+    literalEmojis: string[] = [],
+    mentionRanks?: ChatMessage["mention_ranks"],
+  ) => {
+    const parts = message.split(/(:\w+:|@[\w]+)/gi);
     return parts.map((part, idx) => {
       const emojiName = part.replace(/:/g, "");
       if (emojiUrls[emojiName] && !literalEmojis.includes(emojiName)) {
@@ -104,8 +109,17 @@ const ChatCapturePage = () => {
           />
         );
       } else if (part.startsWith("@")) {
+        const mentionRank = mentionRanks?.[part.slice(1).toLowerCase()];
         return (
-          <span key={idx} className="mention-tag">
+          <span
+            key={idx}
+            className="mention-tag"
+            style={{
+              backgroundColor: mentionRank?.rank_color
+                ? `color-mix(in srgb, ${mentionRank.rank_color} 28%, transparent)`
+                : undefined,
+            }}
+          >
             {part}
           </span>
         );
@@ -146,13 +160,19 @@ const ChatCapturePage = () => {
 
       {chatMessages.map((msg, idx) => {
         if (msg.system) {
+          const isRainbowButtonPress =
+            msg.rainbow && /^.+ JUST PRESSED THE BUTTON!!!$/.test(msg.message);
           return (
             <div
               key={msg.id || idx}
               className="rounded bg-muted/30 px-1 py-0.5 text-[15px] leading-tight text-muted-foreground"
             >
               {msg.actor && <span>{msg.actor}: </span>}
-              <span className="break-words">{msg.message}</span>
+              <span className={`break-words ${isRainbowButtonPress ? "chat-rainbow-message" : ""}`}>
+                {isRainbowButtonPress
+                  ? msg.message.replace(/^\[([^\]]+)\] JUST PRESSED THE BUTTON!!!$/, "$1 JUST PRESSED THE BUTTON!!!")
+                  : msg.message}
+              </span>
             </div>
           );
         }
@@ -169,7 +189,9 @@ const ChatCapturePage = () => {
               <span style={{ color: msg.rank_color ?? getUserColor(msg.user, currentUsername) }} className="font-semibold">
                 {msg.user}:
               </span>{" "}
-              <span className="break-words">{renderMessageWithEmojis(msg.message, msg.literal_emojis)}</span>
+              <span className="break-words">
+                {renderMessageWithEmojis(msg.message, msg.literal_emojis, msg.mention_ranks)}
+              </span>
             </div>
           </div>
         );

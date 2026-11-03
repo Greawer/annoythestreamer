@@ -1,0 +1,6 @@
+components/facememe-artwork.tsx filter=facememe-template
+app/page.tsx filter=facememe-template
+backend/routes.py filter=facememe-template
+backend/tests/test_paid_actions.py filter=facememe-template
+next.config.mjs filter=facememe-template
+backend/obs_control.py filter=facememe-template

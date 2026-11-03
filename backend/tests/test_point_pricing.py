@@ -56,12 +56,17 @@ class PointPricingTests(unittest.TestCase):
         self.pricing = InMemoryPricing()
         self.themes = Mock()
         self.themes.find.return_value = []
+        self.running_memes = Mock()
+        self.running_memes.find.return_value = []
+        self.activity_log = Mock()
         self.patches = [
             patch.object(routes, 'colusers', self.users),
             patch.object(routes, 'colranks', self.ranks),
             patch.object(routes, 'colpermissions', self.permissions),
             patch.object(routes, 'colpricing', self.pricing),
             patch.object(routes, 'colthemes', self.themes),
+            patch.object(routes, 'colrunningmemes', self.running_memes),
+            patch.object(routes, 'emit_chat_activity', self.activity_log),
         ]
         for active_patch in self.patches:
             active_patch.start()
@@ -108,6 +113,14 @@ class PointPricingTests(unittest.TestCase):
                     'play_default': 10,
                     'play_items': {},
                 },
+                'button': {'press': 1_000_000},
+                'running_meme': {
+                    'purchase_default': 100,
+                    'purchase_items': {},
+                    'use_default': 10,
+                    'use_items': {},
+                    'random': {'purchase': -1, 'use': 10},
+                },
             },
             'proposal_rewards': {
                 'sound': {'default': 100000, 'exclusive': 100000, 'items': {'test_sound': 25}},
@@ -117,7 +130,101 @@ class PointPricingTests(unittest.TestCase):
                 'emoji': {'max_px': 1024, 'max_px_admin': 2048},
                 'sound': {'max_length': 3, 'max_length_admin': 10},
             },
+            'obs_rewards': {
+                'prices': {
+                    'resize': 100,
+                    'flip_horizontal': 100,
+                    'flip_vertical': 100,
+                    'rotate': 100,
+                    'camera_off': 100,
+                    'camera_filter': 100,
+                    'camera_filter_preset': 125,
+                    'camera_filter_custom': 300,
+                    'jumpscare': 100,
+                    'jumpscare_preset': 150,
+                    'jumpscare_custom': 350,
+                    'video_show': 100,
+                    'video_hide': 100,
+                    'video_show_all': 100,
+                    'video_hide_all': 100,
+                },
+                'duration_seconds': 60,
+                'minimum_x_ratio': 0.5,
+                'maximum_x_ratio': 5.0,
+                'minimum_y_ratio': 0.75,
+                'maximum_y_ratio': 4.0,
+                'jumpscare_hold_seconds': 3,
+                'jumpscare_fade_seconds': 1,
+            },
         }
+
+    def test_obs_framing_limits_accept_the_full_half_to_five_range(self):
+        pricing = routes.validate_point_pricing(self.admin_payload())
+        self.assertEqual(pricing['obs_rewards']['minimum_x_ratio'], 0.5)
+        self.assertEqual(pricing['obs_rewards']['maximum_x_ratio'], 5.0)
+        self.assertEqual(pricing['obs_rewards']['minimum_y_ratio'], 0.75)
+        self.assertEqual(pricing['obs_rewards']['maximum_y_ratio'], 4.0)
+        self.assertEqual(pricing['obs_rewards']['prices']['camera_filter_preset'], 125)
+        self.assertEqual(pricing['obs_rewards']['prices']['camera_filter_custom'], 300)
+        self.assertEqual(pricing['obs_rewards']['prices']['jumpscare_preset'], 150)
+        self.assertEqual(pricing['obs_rewards']['prices']['jumpscare_custom'], 350)
+
+        invalid = self.admin_payload()
+        invalid['obs_rewards']['minimum_x_ratio'] = 0.4
+        with self.assertRaises(ValueError):
+            routes.validate_point_pricing(invalid)
+
+        invalid = self.admin_payload()
+        invalid['obs_rewards']['maximum_x_ratio'] = 5.1
+        with self.assertRaises(ValueError):
+            routes.validate_point_pricing(invalid)
+
+        invalid = self.admin_payload()
+        invalid['obs_rewards']['minimum_y_ratio'] = 4.1
+        with self.assertRaises(ValueError):
+            routes.validate_point_pricing(invalid)
+
+    def test_bulk_video_prices_fall_back_to_single_video_prices(self):
+        payload = self.admin_payload()
+        payload['obs_rewards']['prices']['video_show'] = 75
+        payload['obs_rewards']['prices']['video_hide'] = 90
+        del payload['obs_rewards']['prices']['video_show_all']
+        del payload['obs_rewards']['prices']['video_hide_all']
+
+        pricing = routes.validate_point_pricing(payload)
+
+        self.assertEqual(pricing['obs_rewards']['prices']['video_show_all'], 75)
+        self.assertEqual(pricing['obs_rewards']['prices']['video_hide_all'], 90)
+
+    def test_loading_legacy_pricing_persists_bulk_video_price_defaults(self):
+        legacy_pricing = self.admin_payload()
+        legacy_pricing['obs_rewards']['prices']['video_show'] = 75
+        legacy_pricing['obs_rewards']['prices']['video_hide'] = 90
+        del legacy_pricing['obs_rewards']['prices']['video_show_all']
+        del legacy_pricing['obs_rewards']['prices']['video_hide_all']
+        pricing_collection = Mock()
+        pricing_collection.find_one.return_value = {
+            '_id': routes.POINT_PRICING_ID,
+            'pricing': legacy_pricing,
+        }
+
+        with patch.object(routes, 'colpricing', pricing_collection):
+            pricing = routes.load_point_pricing()
+
+        self.assertEqual(pricing['obs_rewards']['prices']['video_show_all'], 75)
+        self.assertEqual(pricing['obs_rewards']['prices']['video_hide_all'], 90)
+        migrated_fields = [
+            call.args[1]['$set']
+            for call in pricing_collection.update_one.call_args_list
+        ]
+        self.assertIn(
+            {'pricing.obs_rewards.prices.video_show_all': 75},
+            migrated_fields,
+        )
+        self.assertIn(
+            {'pricing.obs_rewards.prices.video_hide_all': 90},
+            migrated_fields,
+        )
 
     def login_as(self, account):
         with self.client.session_transaction() as session:
@@ -139,10 +246,28 @@ class PointPricingTests(unittest.TestCase):
         self.assertEqual(self.pricing.document['_id'], routes.POINT_PRICING_ID)
         self.assertEqual(self.pricing.document['pricing'], self.admin_payload())
         self.socketio.emit.assert_any_call('usage_costs_changed')
-        self.socketio.emit.assert_any_call(
-            'chat_message',
-            {'system': True, 'message': 'Point Shop pricing was updated.'},
+        self.activity_log.assert_called_once_with(
+            self.socketio,
+            'Point Shop pricing was updated.',
         )
+
+    def test_button_press_price_is_configurable_and_validated(self):
+        self.login_as(self.admin)
+        payload = self.admin_payload()
+        payload['catalog']['button']['press'] = 123_456
+
+        saved = self.client.put('/admin/pricing', json={'pricing': payload})
+        retrieved = self.client.get('/admin/pricing')
+
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(
+            retrieved.get_json()['pricing']['catalog']['button']['press'],
+            123_456,
+        )
+
+        payload['catalog']['button']['press'] = -2
+        invalid = self.client.put('/admin/pricing', json={'pricing': payload})
+        self.assertEqual(invalid.status_code, 400)
 
     def test_admin_play_prices_persist_separately_from_sound_purchase_prices(self):
         self.login_as(self.admin)
@@ -163,12 +288,111 @@ class PointPricingTests(unittest.TestCase):
         self.assertEqual(sound_pricing['play_default'], 12)
         self.assertEqual(sound_pricing['play_items']['sample_sound'], 4)
 
+    def test_running_meme_prices_persist_separately_and_reuse_rank_discounts(self):
+        self.login_as(self.admin)
+        payload = self.admin_payload()
+        item_id = str(ObjectId())
+        payload['catalog']['running_meme'].update({
+            'purchase_default': 200,
+            'purchase_items': {item_id: 75},
+            'use_default': 20,
+            'use_items': {item_id: 8},
+            'random': {'purchase': -1, 'use': 4},
+        })
+
+        saved = self.client.put(
+            '/admin/pricing',
+            json={'pricing': payload},
+        )
+        retrieved = self.client.get('/admin/pricing')
+        run_pricing = retrieved.get_json()['pricing']['catalog']['running_meme']
+        pricing = routes.load_point_pricing()
+        vip = {**self.user, 'rank': 'VIP'}
+        resolved = routes.resolve_running_meme_prices(
+            {'_id': ObjectId(item_id)},
+            pricing,
+            vip,
+        )
+        random_prices = routes.resolve_random_running_meme_prices(pricing, vip)
+
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(retrieved.status_code, 200)
+        self.assertEqual(run_pricing['purchase_default'], 200)
+        self.assertEqual(run_pricing['purchase_items'][item_id], 75)
+        self.assertEqual(run_pricing['use_default'], 20)
+        self.assertEqual(run_pricing['use_items'][item_id], 8)
+        self.assertEqual(run_pricing['random'], {'purchase': -1, 'use': 4})
+        self.assertEqual(resolved['purchase_price'], 75)
+        self.assertEqual(resolved['effective_purchase_price'], 38)
+        self.assertEqual(resolved['use_price'], 8)
+        self.assertEqual(resolved['effective_use_price'], 4)
+        self.assertEqual(random_prices['purchase_price'], -1)
+        self.assertEqual(random_prices['effective_purchase_price'], -1)
+        self.assertEqual(random_prices['effective_use_price'], 2)
+
+    def test_send_your_chaos_running_and_obs_prices_apply_rank_rules(self):
+        roles = self.ranks.find.return_value
+        roles.extend([
+            {'_id': ObjectId(), 'rank': 'Greawerling', 'color': '#ffffff'},
+            {'_id': ObjectId(), 'rank': 'Greawerling Moderator', 'color': '#ffffff'},
+        ])
+        routes.seed_role_permissions()
+
+        for rank in ('VIP', 'Greawerling', 'Greawerling Moderator'):
+            with self.subTest(rank=rank):
+                account = {**self.user, 'rank': rank}
+                profile = routes.role_permissions(account)
+
+                self.assertEqual(profile['capabilities']['discount_percent'], 50)
+                self.assertEqual(
+                    routes.apply_send_your_chaos_price(
+                        100,
+                        profile['capabilities'],
+                    ),
+                    50,
+                )
+                self.assertEqual(
+                    routes.resolve_running_meme_prices(
+                        {'_id': ObjectId()},
+                        routes.DEFAULT_POINT_PRICING,
+                        account,
+                    )['effective_use_price'],
+                    5,
+                )
+
+        admin_profile = routes.role_permissions(self.admin)
+        self.assertEqual(
+            routes.apply_send_your_chaos_price(100, admin_profile['capabilities']),
+            0,
+        )
+        self.assertEqual(
+            routes.apply_send_your_chaos_price(-1, admin_profile['capabilities']),
+            -1,
+        )
+        self.assertEqual(
+            routes.resolve_running_meme_prices(
+                {'_id': ObjectId()},
+                routes.DEFAULT_POINT_PRICING,
+                self.admin,
+            )['effective_use_price'],
+            0,
+        )
+
+    def test_random_running_meme_cannot_be_configured_as_purchasable(self):
+        for price in (0, -1.0, True):
+            payload = self.admin_payload()
+            payload['catalog']['running_meme']['random']['purchase'] = price
+
+            with self.assertRaises(ValueError):
+                routes.validate_point_pricing(payload)
+
     def test_legacy_pricing_receives_database_compatible_proposal_and_limit_defaults(self):
         legacy = self.admin_payload()
         del legacy['catalog']['sound']['play_default']
         del legacy['catalog']['sound']['play_items']
         for proposal_type in ('emoji', 'sound'):
             del legacy['proposal_rewards'][proposal_type]['exclusive']
+        del legacy['catalog']['running_meme']
         del legacy['asset_limits']
 
         normalized = routes.validate_point_pricing(legacy)
@@ -179,6 +403,10 @@ class PointPricingTests(unittest.TestCase):
         self.assertEqual(normalized['asset_limits']['sound'], {'max_length': 3, 'max_length_admin': 10})
         self.assertEqual(normalized['catalog']['sound']['play_default'], 10)
         self.assertEqual(normalized['catalog']['sound']['play_items'], {})
+        self.assertEqual(
+            normalized['catalog']['running_meme'],
+            routes.DEFAULT_POINT_PRICING['catalog']['running_meme'],
+        )
 
     def test_sound_play_prices_fall_back_dynamically_and_do_not_change_purchase_price(self):
         pricing = routes.validate_point_pricing(self.admin_payload())

@@ -2,6 +2,8 @@
 
 import type React from "react"
 import { useState, useEffect, useRef, useCallback, useLayoutEffect } from "react"
+import { flushSync } from "react-dom"
+import { createRoot } from "react-dom/client"
 import { io, type Socket } from "socket.io-client"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -11,8 +13,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Badge } from "@/components/ui/badge"
 import { FaceMemeArtwork } from "@/components/facememe-artwork"
-import { NormalMemeArtwork } from "@/components/normalmeme-artwork"
+import { ImageMemeArtwork } from "@/components/imagememe-artwork"
 import {
+  Aperture,
   MessageSquare,
   ImageIcon,
   Mic,
@@ -28,21 +31,297 @@ import {
   Trash2,
   Shield,
   Award,
+  BarChart3,
+  MousePointerClick,
+  SlidersHorizontal,
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  Footprints,
+  Film,
 } from "lucide-react"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+
+const createRequestId = () => {
+  const cryptoApi = globalThis.crypto
+  if (typeof cryptoApi.randomUUID === "function") return cryptoApi.randomUUID()
+
+  const bytes = cryptoApi.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
 
 type ChatMessage = {
   message: string
   literal_emojis?: string[]
   id?: string
+  deleted?: boolean
   badge?: BadgeAsset | null
+  mention_ranks?: Record<string, { rank: string; rank_color: string | null }>
 } & (
-  | { system: true; actor?: string; user?: never; rank?: never; rank_color?: never }
+  | { system: true; actor?: string; rainbow?: boolean; user?: never; rank?: never; rank_color?: never }
   | { system?: false; user: string; rank?: string; rank_color?: string | null; actor?: never }
 )
+
+type PaidUseResult = {
+  status?: string
+  code?: string
+  message?: string
+  points?: number
+  normalmeme_archive?: {
+    request_id: string
+    image: string
+    toptext: string
+    bottomtext: string
+  }
+
+  facememe_archive?: {
+    request_id: string
+    toptext: string
+    bottomtext: string
+  }
+}
+
+type PendingFaceMemeArchive = {
+  request_id: string
+  toptext: string
+  bottomtext: string
+}
+
+type ChatEvent = {
+  id: string
+  kind: "poll" | "bet"
+  question: string
+  choices: { id: string; label: string }[]
+  multiple_choice: boolean
+  status: "active" | "closed" | "settling" | "resolved" | "rolling_back" | "rolled_back"
+  expires_at: string
+  votes: Record<string, number>
+  stakes: Record<string, number>
+  my_vote: string[] | null
+  my_stake: { choice_id: string; amount: number; state: string } | null
+  settlement: { outcome: string; void: boolean; state: string } | null
+}
+
+async function encodeMemeArchiveCanvas(canvas: HTMLCanvasElement, errorMessage: string) {
+  const output = document.createElement("canvas")
+  output.width = 800
+  output.height = 600
+  const context = output.getContext("2d")
+  if (!context) throw new Error("Meme archive image could not be processed")
+  context.imageSmoothingEnabled = true
+  context.imageSmoothingQuality = "high"
+  context.drawImage(canvas, 0, 0, output.width, output.height)
+  return await new Promise<Blob>((resolve, reject) => {
+    output.toBlob((blob) => blob
+      ? resolve(blob)
+      : reject(new Error(errorMessage)), "image/png")
+  })
+}
+
+async function renderMemeArtworkCanvas(artwork: HTMLElement) {
+  const frame = artwork.getBoundingClientRect()
+  const sourceImage = artwork.querySelector("img")
+  let image: HTMLImageElement | null = null
+  let imageObjectUrl = ""
+  if (sourceImage) {
+    if (!sourceImage.complete) {
+      await new Promise<void>((resolve, reject) => {
+        sourceImage.addEventListener("load", () => resolve(), { once: true })
+        sourceImage.addEventListener("error", () => reject(new Error("Meme image could not be loaded for archiving")), { once: true })
+      })
+    }
+    if (sourceImage.naturalWidth === 0) throw new Error("Meme image could not be loaded for archiving")
+    if (typeof sourceImage.decode === "function") await sourceImage.decode()
+    const response = await fetch(sourceImage.currentSrc, { mode: "cors" })
+    if (!response.ok) throw new Error(`Meme image could not be fetched for archiving (HTTP ${response.status})`)
+    const imageBlob = await response.blob()
+    imageObjectUrl = URL.createObjectURL(imageBlob)
+    image = new Image()
+    image.src = imageObjectUrl
+    try {
+      await image.decode()
+    } catch (error) {
+      URL.revokeObjectURL(imageObjectUrl)
+      imageObjectUrl = ""
+      throw error
+    }
+  }
+
+  const canvas = document.createElement("canvas")
+  canvas.width = 1600
+  canvas.height = 1200
+  const context = canvas.getContext("2d")
+  if (!context) {
+    if (imageObjectUrl) URL.revokeObjectURL(imageObjectUrl)
+    throw new Error("Meme archive image could not be processed")
+  }
+  context.scale(2, 2)
+  if (image) {
+    context.drawImage(image, 0, 0, frame.width, frame.height)
+  } else {
+    context.fillStyle = getComputedStyle(artwork).backgroundColor
+    context.fillRect(0, 0, frame.width, frame.height)
+  }
+
+  const escapeXml = (value: string) => value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+  const textLines: string[] = []
+  const filters: string[] = []
+  Array.from(artwork.querySelectorAll("div"))
+    .filter((element) => element.children.length > 0
+      && Array.from(element.children).every((child) => child.tagName === "SPAN"))
+    .forEach((layer, layerIndex) => {
+      const style = getComputedStyle(layer)
+      const shadow = style.textShadow.match(/(rgba?\([^)]*\)|#[\da-f]+)\s+(-?[\d.]+)px\s+(-?[\d.]+)px\s+([\d.]+)px/i)
+      const filterId = `meme-text-shadow-${layerIndex}`
+      if (shadow) {
+        filters.push(
+          `<filter id="${filterId}" x="-30%" y="-30%" width="160%" height="160%">`
+          + `<feDropShadow dx="${shadow[2]}" dy="${shadow[3]}" stdDeviation="${Number(shadow[4]) / 2}" flood-color="${shadow[1]}"/>`
+          + "</filter>",
+        )
+      }
+
+      Array.from(layer.children).forEach((line) => {
+        const textNode = line.firstChild
+        if (!(textNode instanceof Text)) return
+        const visualLines = new Map<number, { text: string; left: number; right: number }>()
+        let offset = 0
+        Array.from(textNode.textContent ?? "").forEach((character) => {
+          const range = document.createRange()
+          range.setStart(textNode, offset)
+          offset += character.length
+          range.setEnd(textNode, offset)
+          const rect = range.getBoundingClientRect()
+          const lineTop = Math.round(rect.top * 100) / 100
+          const visualLine = visualLines.get(lineTop) ?? {
+            text: "",
+            left: rect.left,
+            right: rect.right,
+          }
+          visualLine.text += character
+          visualLine.left = Math.min(visualLine.left, rect.left)
+          visualLine.right = Math.max(visualLine.right, rect.right)
+          visualLines.set(lineTop, visualLine)
+        })
+
+        const metricsContext = document.createElement("canvas").getContext("2d")
+        if (!metricsContext) throw new Error("Meme archive text could not be measured")
+        metricsContext.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
+        const metrics = metricsContext.measureText("Mg")
+        const baselineOffset = metrics.fontBoundingBoxAscent || metrics.actualBoundingBoxAscent
+        Array.from(visualLines.entries())
+          .sort(([first], [second]) => first - second)
+          .forEach(([lineTop, visualLine]) => {
+            const x = (visualLine.left + visualLine.right) / 2 - frame.left
+            const y = lineTop - frame.top + baselineOffset
+            textLines.push(
+              `<text x="${x}" y="${y}" text-anchor="middle" font-family="${escapeXml(style.fontFamily)}"`
+              + ` font-size="${style.fontSize}" font-weight="${style.fontWeight}" font-style="${style.fontStyle}"`
+              + ` letter-spacing="${style.letterSpacing}" fill="${style.color}"`
+              + ` stroke="${style.webkitTextStrokeColor}" stroke-width="${Number.parseFloat(style.webkitTextStrokeWidth) || 0}"`
+              + ` stroke-linejoin="round"${shadow ? ` filter="url(#${filterId})"` : ""}>`
+              + `${escapeXml(visualLine.text)}</text>`,
+            )
+          })
+      })
+    })
+
+  const svg = [
+    '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200" viewBox="0 0 800 600">',
+    `<defs>${filters.join("")}</defs>`,
+    textLines.join(""),
+    "</svg>",
+  ].join("")
+  const textObjectUrl = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }))
+  const textImage = new Image()
+  textImage.src = textObjectUrl
+  try {
+    await textImage.decode()
+    context.setTransform(1, 0, 0, 1, 0, 0)
+    context.drawImage(textImage, 0, 0, canvas.width, canvas.height)
+    return canvas
+  } finally {
+    URL.revokeObjectURL(textObjectUrl)
+    if (imageObjectUrl) URL.revokeObjectURL(imageObjectUrl)
+  }
+}
+
+async function captureImageMemeArchive(image: string, toptext: string, bottomtext: string) {
+  const host = document.createElement("div")
+  Object.assign(host.style, {
+    position: "fixed",
+    left: "-10000px",
+    top: "0",
+    width: "800px",
+    height: "600px",
+    overflow: "hidden",
+    pointerEvents: "none",
+  })
+  document.body.appendChild(host)
+  const root = createRoot(host)
+
+  try {
+    flushSync(() => {
+    root.render(<ImageMemeArtwork image={image} toptext={toptext} bottomtext={bottomtext} />)
+    })
+    await document.fonts.ready
+
+    const artwork = host.firstElementChild
+    if (!(artwork instanceof HTMLElement)) throw new Error("Image Meme artwork did not render")
+    artwork.getBoundingClientRect()
+    const canvas = await renderMemeArtworkCanvas(artwork)
+    return await encodeMemeArchiveCanvas(canvas, "Image Meme archive image could not be encoded")
+  } finally {
+    flushSync(() => root.unmount())
+    host.remove()
+  }
+}
+
+async function captureFaceMemeArchive(toptext: string, bottomtext: string) {
+  const host = document.createElement("div")
+  Object.assign(host.style, {
+    position: "fixed",
+    left: "-10000px",
+    top: "0",
+    width: "800px",
+    height: "600px",
+    overflow: "hidden",
+    pointerEvents: "none",
+  })
+  document.body.appendChild(host)
+  const root = createRoot(host)
+
+  try {
+    flushSync(() => {
+      root.render(
+        <FaceMemeArtwork
+          preview
+          previewText={false}
+          transparentBackground
+          toptext={toptext}
+          bottomtext={bottomtext}
+        />,
+      )
+    })
+    await document.fonts.ready
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+
+    const artwork = host.firstElementChild
+    if (!(artwork instanceof HTMLElement)) throw new Error("Facememe artwork did not render")
+    const canvas = await renderMemeArtworkCanvas(artwork)
+    return await encodeMemeArchiveCanvas(canvas, "Facememe archive image could not be encoded")
+  } finally {
+    flushSync(() => root.unmount())
+    host.remove()
+  }
+}
 
 interface ManagedUser {
   username: string
@@ -106,6 +385,16 @@ interface PointPricing {
       play_default: number
       play_items: Record<string, number>
     }
+    button: {
+      press: number
+    }
+    running_meme: {
+      purchase_default: number
+      purchase_items: Record<string, number>
+      use_default: number
+      use_items: Record<string, number>
+      random: { purchase: -1; use: number }
+    }
   }
   proposal_rewards: Record<string, {
     default: number
@@ -115,6 +404,33 @@ interface PointPricing {
   asset_limits: {
     emoji: { max_px: number; max_px_admin: number }
     sound: { max_length: number; max_length_admin: number }
+  }
+  obs_rewards: {
+    prices: Record<
+      | "resize"
+      | "flip_horizontal"
+      | "flip_vertical"
+      | "rotate"
+      | "camera_off"
+      | "camera_filter"
+      | "camera_filter_preset"
+      | "camera_filter_custom"
+      | "jumpscare"
+      | "jumpscare_preset"
+      | "jumpscare_custom"
+      | "video_show"
+      | "video_hide"
+      | "video_show_all"
+      | "video_hide_all",
+      number
+    >
+    duration_seconds: number
+    minimum_x_ratio: number
+    maximum_x_ratio: number
+    minimum_y_ratio: number
+    maximum_y_ratio: number
+    jumpscare_hold_seconds: number
+    jumpscare_fade_seconds: number
   }
 }
 
@@ -139,6 +455,42 @@ interface EmojiAsset {
   url: string
 }
 
+interface RunningMemePositionDraft {
+  display_name: string
+  purchase_price: string
+  use_price: string
+}
+
+interface RunningMemePosition {
+  id: string
+  display_name: string
+  asset_id: string | null
+  filename: string
+  asset_ref: string | null
+  url: string | null
+  asset_exists: boolean
+  purchase_price: number
+  use_price: number
+}
+
+interface UsableRunningMeme {
+  id: string
+  asset_id: string
+  name: string
+  display_name: string
+  asset_ref: string
+  url: string
+  effective_use_price: number
+  favorite: boolean
+}
+
+interface RunningMemeRandom {
+  id: "random"
+  available: boolean
+  icon: string
+  effective_use_price: number
+}
+
 interface ShopAsset {
   asset_id: string
   name: string
@@ -148,6 +500,8 @@ interface ShopAsset {
   status: "owned" | "available" | "unavailable"
   loudness?: number
   url: string
+  favorite?: boolean
+  asset_exists?: boolean
 }
 
 interface ThemeOption extends ShopAsset {
@@ -177,11 +531,69 @@ interface ShopCatalog {
   emoji: ShopAsset[]
   sound: ShopAsset[]
   theme: ThemeOption[]
+  running_meme: ShopAsset[]
+  obs_rewards: ObsReward[]
+  obs_videos: ObsVideo[]
+  obs_filter_presets: ObsFilterPreset[]
+  jumpscare_presets: JumpscarePreset[]
+  button_price: number | null
   proposal_prices?: Record<"emoji" | "sound", {
     default: number
     exclusive: number
     items: Record<string, number>
   }>
+}
+
+interface JumpscarePreset {
+  name: string
+  url: string
+}
+
+interface ObsReward {
+  id: "resize" | "flip_horizontal" | "flip_vertical" | "rotate" | "camera_off" | "camera_on" | "camera_filter" | "jumpscare" | "video_show" | "video_hide" | "video_show_all" | "video_hide_all"
+  title: string
+  price: number
+  duration_seconds: number | null
+  hold_seconds: number | null
+  fade_seconds: number | null
+  status: "available" | "unavailable"
+  minimum_x_ratio: number
+  maximum_x_ratio: number
+  minimum_y_ratio: number
+  maximum_y_ratio: number
+  preset_price: number | null
+  custom_price: number | null
+}
+
+interface ObsFilterParameters {
+  gamma: number
+  contrast: number
+  brightness: number
+  saturation: number
+  hue_shift: number
+  opacity: number
+  color: string
+  color_add: string
+}
+
+interface ObsFilterPreset {
+  name: string
+  settings: ObsFilterParameters
+}
+
+interface ObsVideo {
+  slug: string
+  display_name: string
+  target: ObsCameraItem & { input_kind: string }
+  visible?: boolean
+  available?: boolean
+}
+
+interface ObsCameraItem {
+  scene_name: string
+  scene_item_id: number
+  source_name: string
+  input_kind: string
 }
 
 interface AdminAsset {
@@ -213,9 +625,227 @@ type ProposalDraft = {
   exclusive: boolean
 }
 
-type ShopCategory = "emoji" | "sound" | "theme" | "add"
+type ShopCategory = "emoji" | "sound" | "theme" | "running_meme" | "button" | "add"
 
 const STANDARD_THEME_ID = "65f0a0000000000000000001"
+const DEFAULT_OBS_FILTER_PARAMETERS: ObsFilterParameters = {
+  gamma: 0,
+  contrast: 0,
+  brightness: 0,
+  saturation: 0,
+  hue_shift: 0,
+  opacity: 1,
+  color: "#FFFFFF",
+  color_add: "#000000",
+}
+
+const OBS_FILTER_NUMBER_FIELDS = [
+  ["gamma", "Gamma", -3, 3, 0.1],
+  ["contrast", "Contrast", -4, 4, 0.1],
+  ["brightness", "Brightness", -1, 1, 0.05],
+  ["saturation", "Saturation", -1, 5, 0.1],
+  ["hue_shift", "Hue Shift", -180, 180, 1],
+  ["opacity", "Opacity", 0, 1, 0.05],
+] as const
+
+function ObsFilterNumberField({
+  label,
+  ariaLabel,
+  min,
+  max,
+  step,
+  value,
+  onChange,
+}: {
+  label: string
+  ariaLabel: string
+  min: number
+  max: number
+  step: number
+  value: number
+  onChange: (value: number) => void
+}) {
+  const [text, setText] = useState(String(value))
+  useEffect(() => {
+    setText((current) => (Number(current) === value ? current : String(value)))
+  }, [value])
+  return (
+    <label className="space-y-1 text-xs">
+      <span>{label}</span>
+      <Input
+        aria-label={ariaLabel}
+        type="number"
+        min={min}
+        max={max}
+        step={step}
+        value={text}
+        className="h-7 text-xs sm:h-8 sm:text-sm"
+        onChange={(event) => {
+          setText(event.target.value)
+          if (Number.isFinite(event.target.valueAsNumber)) onChange(event.target.valueAsNumber)
+        }}
+        onBlur={() => {
+          if (!Number.isFinite(Number(text)) || text.trim() === "") {
+            setText(String(value))
+            return
+          }
+          const clamped = Math.min(max, Math.max(min, Number(text)))
+          if (clamped !== Number(text)) {
+            setText(String(clamped))
+            onChange(clamped)
+          }
+        }}
+      />
+    </label>
+  )
+}
+
+function ObsFilterFields({
+  value,
+  onChange,
+  ariaPrefix,
+  showRanges = true,
+}: {
+  value: ObsFilterParameters
+  onChange: (value: ObsFilterParameters) => void
+  ariaPrefix: string
+  showRanges?: boolean
+}) {
+  return (
+    <div className="grid grid-cols-2 gap-2">
+      {OBS_FILTER_NUMBER_FIELDS.map(([field, label, min, max, step]) => (
+        <ObsFilterNumberField
+          key={field}
+          label={showRanges ? `${label} (${min}–${max})` : label}
+          ariaLabel={`${ariaPrefix} ${label}`}
+          min={min}
+          max={max}
+          step={step}
+          value={value[field]}
+          onChange={(next) => onChange({ ...value, [field]: next })}
+        />
+      ))}
+      {([
+        ["color", "Color Multiply"],
+        ["color_add", "Color Add"],
+      ] as const).map(([field, label]) => (
+        <label key={field} className="space-y-1 text-xs">
+          <span>{label}</span>
+          <Input
+            aria-label={`${ariaPrefix} ${label}`}
+            type="color"
+            value={value[field]}
+            className="h-7 p-1 sm:h-8"
+            onChange={(event) => onChange({ ...value, [field]: event.target.value })}
+          />
+        </label>
+      ))}
+    </div>
+  )
+}
+
+function renderObsFilterPreview(
+  canvas: HTMLCanvasElement,
+  image: HTMLImageElement,
+  settings: ObsFilterParameters,
+) {
+  const width = Math.min(image.naturalWidth, 720)
+  const height = Math.round(image.naturalHeight * width / image.naturalWidth)
+  canvas.width = width
+  canvas.height = height
+  const context = canvas.getContext("2d", { willReadFrequently: true })
+  if (!context) throw new Error("Canvas is unavailable.")
+  context.drawImage(image, 0, 0, width, height)
+  const pixels = context.getImageData(0, 0, width, height)
+  const srgbToLinear = (value: number) =>
+    value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
+  const linearToSrgb = (value: number) => {
+    const clamped = Math.min(1, Math.max(0, value))
+    return clamped <= 0.0031308 ? clamped * 12.92 : 1.055 * clamped ** (1 / 2.4) - 0.055
+  }
+  const parseColor = (value: string) =>
+    (value.match(/[0-9a-f]{2}/gi) ?? ["ff", "ff", "ff"]).map((part) => srgbToLinear(parseInt(part, 16) / 255))
+  const multiply = parseColor(settings.color)
+  const add = parseColor(settings.color_add)
+
+  // Mirrors OBS's Color Correction filter: gamma first, then the combined
+  // contrast, brightness, saturation, hue and colour matrix, in linear light.
+  const gammaExponent = settings.gamma < 0 ? -settings.gamma + 1 : 1 / (settings.gamma + 1)
+  const contrast = settings.contrast < 0 ? 1 / (1 - settings.contrast) : settings.contrast + 1
+  const saturation = settings.saturation + 1
+  const halfAngle = 0.5 * (settings.hue_shift * Math.PI / 180)
+  const quaternion = 0.57735 * Math.sin(halfAngle)
+  const quaternionW = Math.cos(halfAngle)
+  const square = quaternion * quaternion
+  const hueA = square + quaternion * quaternionW
+  const hueB = square - quaternion * quaternionW
+  const hueDiagonal = 1 - 4 * square
+  const hueMatrix = [
+    [hueDiagonal, 2 * hueB, 2 * hueA],
+    [2 * hueA, hueDiagonal, 2 * hueB],
+    [2 * hueB, 2 * hueA, hueDiagonal],
+  ]
+  const weights = [0.299, 0.587, 0.114]
+  const saturationMatrix = weights.map((weight, row) => weights.map((_, column) =>
+    (1 - saturation) * weights[row] + (row === column ? saturation : 0),
+  ))
+  // Rows act on the colour channels; the fourth row is the constant term.
+  const multiplyMatrices = (left: number[][], right: number[][]) =>
+    left.map((row) => right[0].map((_, column) =>
+      row.reduce((total, value, index) => total + value * right[index][column], 0),
+    ))
+  const contrastMatrix = [
+    [contrast, 0, 0, 0],
+    [0, contrast, 0, 0],
+    [0, 0, contrast, 0],
+    [0, 0, 0, 1],
+  ]
+  const brightnessMatrix = [
+    [1, 0, 0, 0],
+    [0, 1, 0, 0],
+    [0, 0, 1, 0],
+    [settings.brightness, settings.brightness, settings.brightness, 1],
+  ]
+  const toFourByFour = (matrix: number[][], opacity = 1) => [
+    [...matrix[0], 0],
+    [...matrix[1], 0],
+    [...matrix[2], 0],
+    [0, 0, 0, opacity],
+  ]
+  const colorMatrix = [
+    [multiply[0], 0, 0, 0],
+    [0, multiply[1], 0, 0],
+    [0, 0, multiply[2], 0],
+    [add[0], add[1], add[2], 1],
+  ]
+  const finalMatrix = [
+    contrastMatrix,
+    brightnessMatrix,
+    toFourByFour(saturationMatrix),
+    toFourByFour(hueMatrix, settings.opacity),
+    colorMatrix,
+  ].reduce((product, matrix) => multiplyMatrices(product, matrix))
+
+  for (let index = 0; index < pixels.data.length; index += 4) {
+    const input = [0, 1, 2].map((channel) => srgbToLinear(pixels.data[index + channel] / 255) ** gammaExponent)
+    const output = [0, 1, 2].map((column) =>
+      input[0] * finalMatrix[0][column]
+      + input[1] * finalMatrix[1][column]
+      + input[2] * finalMatrix[2][column]
+      + finalMatrix[3][column],
+    )
+    for (let channel = 0; channel < 3; channel += 1) {
+      pixels.data[index + channel] = Math.round(linearToSrgb(output[channel]) * 255)
+    }
+    const alpha = input[0] * finalMatrix[0][3]
+      + input[1] * finalMatrix[1][3]
+      + input[2] * finalMatrix[2][3]
+      + finalMatrix[3][3]
+    pixels.data[index + 3] = Math.round(pixels.data[index + 3] * Math.min(1, Math.max(0, alpha)))
+  }
+  context.putImageData(pixels, 0, 0)
+}
+
 const STANDARD_THEME: ThemeOption = {
   asset_id: STANDARD_THEME_ID,
   name: "Standard",
@@ -233,8 +863,8 @@ const STANDARD_THEME: ThemeOption = {
   url: "",
 }
 
-const SEND_YOUR_CHAOS_ACTIONS = [
-  { key: "normalmeme", label: "Normal meme" },
+const ANNOY_THE_STREAMER_ACTIONS = [
+  { key: "normalmeme", label: "Image Meme" },
   { key: "facemememe", label: "Face meme" },
   { key: "soundmeme", label: "Soundboard" },
   { key: "tts", label: "TTS" },
@@ -307,11 +937,12 @@ export default function AnnoyTheStreamer() {
   const [currentRank, setCurrentRank] = useState("User")
   const [currentPermissions, setCurrentPermissions] = useState<RolePermissions | null>(null)
   const [currentPoints, setCurrentPoints] = useState<number | null>(null)
+  const [pointAnimations, setPointAnimations] = useState<Array<{ id: number; amount: number }>>([])
   const [usageCosts, setUsageCosts] = useState<Record<string, number>>({})
   const [actionError, setActionError] = useState("")
   const [pointsLoading, setPointsLoading] = useState(true)
   const [pointsError, setPointsError] = useState(false)
-  const [adminView, setAdminView] = useState<"users" | "admin" | "pricing" | "soundboard" | "emoji" | "themes" | "badges">("users")
+  const [adminView, setAdminView] = useState<"users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares">("users")
   const [lookupUsername, setLookupUsername] = useState("")
   const [managedUser, setManagedUser] = useState<ManagedUser | null>(null)
   const [adminBadges, setAdminBadges] = useState<BadgeAsset[]>([])
@@ -331,7 +962,7 @@ export default function AnnoyTheStreamer() {
   const [showUserInfoPanel, setShowUserInfoPanel] = useState(false)
   const userInfoPanelBodyRef = useRef<HTMLDivElement>(null)
   const onlineUsersScrollRef = useRef<HTMLDivElement>(null)
-  const userInfoPanelRef = useRef({ open: false })
+  const userInfoPanelRef = useRef({ open: false, username: "" })
   const [userInfo, setUserInfo] = useState<ManagedUser | null>(null)
   const managedUserRef = useRef<ManagedUser | null>(null)
   const [userInfoLoading, setUserInfoLoading] = useState(false)
@@ -411,6 +1042,9 @@ export default function AnnoyTheStreamer() {
   const [timeoutDurationSeconds, setTimeoutDurationSeconds] = useState("")
   const [adminError, setAdminError] = useState("")
   const [adminNotice, setAdminNotice] = useState("")
+  const [runningMemeSpeedNotice, setRunningMemeSpeedNotice] = useState("")
+  const [memeArchiveBackfillRunning, setMemeArchiveBackfillRunning] = useState(false)
+  const [memeArchiveBackfillNotice, setMemeArchiveBackfillNotice] = useState("")
   const [confirmingPasswordReset, setConfirmingPasswordReset] = useState(false)
   const [confirmingEmailReset, setConfirmingEmailReset] = useState(false)
   const [adminIssuedRecoveryToken, setAdminIssuedRecoveryToken] = useState("")
@@ -421,6 +1055,34 @@ export default function AnnoyTheStreamer() {
   const [pricingSaving, setPricingSaving] = useState(false)
   const [pricingError, setPricingError] = useState("")
   const [pricingNotice, setPricingNotice] = useState("")
+  const [obsCameras, setObsCameras] = useState<ObsCameraItem[]>([])
+  const [obsTargetKey, setObsTargetKey] = useState("")
+  const [obsTargetLoading, setObsTargetLoading] = useState(false)
+  const [obsTargetSaving, setObsTargetSaving] = useState(false)
+  const [obsTargetError, setObsTargetError] = useState("")
+  const [obsTargetNotice, setObsTargetNotice] = useState("")
+  const [obsVideos, setObsVideos] = useState<ObsVideo[]>([])
+  const [obsVideoName, setObsVideoName] = useState("")
+  const [obsVideoLoading, setObsVideoLoading] = useState(false)
+  const [obsVideoSaving, setObsVideoSaving] = useState(false)
+  const [obsVideoError, setObsVideoError] = useState("")
+  const [obsVideoNotice, setObsVideoNotice] = useState("")
+  const [obsFilterPresets, setObsFilterPresets] = useState<ObsFilterPreset[]>([])
+  const [obsFilterPresetName, setObsFilterPresetName] = useState("")
+  const [obsFilterDraft, setObsFilterDraft] = useState<ObsFilterParameters>(DEFAULT_OBS_FILTER_PARAMETERS)
+  const [obsFilterSaving, setObsFilterSaving] = useState(false)
+  const [obsFilterError, setObsFilterError] = useState("")
+  const [obsFilterNotice, setObsFilterNotice] = useState("")
+  const [obsFilterLookup, setObsFilterLookup] = useState("")
+  const [selectedObsFilterName, setSelectedObsFilterName] = useState<string | null>(null)
+  const [obsFilterEditName, setObsFilterEditName] = useState("")
+  const [obsFilterEditDraft, setObsFilterEditDraft] = useState<ObsFilterParameters>(DEFAULT_OBS_FILTER_PARAMETERS)
+  const [obsFilterManageError, setObsFilterManageError] = useState("")
+  const [obsFilterMode, setObsFilterMode] = useState<"preset" | "manual">("preset")
+  const [selectedObsFilterPreset, setSelectedObsFilterPreset] = useState("Default")
+  const [obsFilterManual, setObsFilterManual] = useState<ObsFilterParameters>(DEFAULT_OBS_FILTER_PARAMETERS)
+  const [obsFilterPreviewError, setObsFilterPreviewError] = useState("")
+  const [obsFilterPreviewCanvas, setObsFilterPreviewCanvas] = useState<HTMLCanvasElement | null>(null)
   const [newEmojiItem, setNewEmojiItem] = useState("")
   const [newEmojiItemPrice, setNewEmojiItemPrice] = useState("")
   const [newSoundItem, setNewSoundItem] = useState("")
@@ -429,10 +1091,20 @@ export default function AnnoyTheStreamer() {
   const [newThemeItemPrice, setNewThemeItemPrice] = useState("")
   const [newSoundPlayItem, setNewSoundPlayItem] = useState("")
   const [newSoundPlayItemPrice, setNewSoundPlayItemPrice] = useState("")
-  const [newEmojiProposalItem, setNewEmojiProposalItem] = useState("")
-  const [newEmojiProposalItemPrice, setNewEmojiProposalItemPrice] = useState("")
-  const [newSoundProposalItem, setNewSoundProposalItem] = useState("")
-  const [newSoundProposalItemPrice, setNewSoundProposalItemPrice] = useState("")
+  const [runningMemePositions, setRunningMemePositions] = useState<RunningMemePosition[]>([])
+  const [runningMemePositionDrafts, setRunningMemePositionDrafts] = useState<Record<string, RunningMemePositionDraft>>({})
+  const [runningMemeFile, setRunningMemeFile] = useState<File | null>(null)
+  const runningMemeFileInputRef = useRef<HTMLInputElement>(null)
+  const [runningMemeUrl, setRunningMemeUrl] = useState("")
+  const [runningMemeDisplayName, setRunningMemeDisplayName] = useState("")
+  const [runningMemePurchasePrice, setRunningMemePurchasePrice] = useState("")
+  const [runningMemeUsePrice, setRunningMemeUsePrice] = useState("")
+  const [runningMemeLookup, setRunningMemeLookup] = useState("")
+  const [selectedRunningMemeId, setSelectedRunningMemeId] = useState<string | null>(null)
+  const [runningMemeLoading, setRunningMemeLoading] = useState(false)
+  const [runningMemeSaving, setRunningMemeSaving] = useState(false)
+  const [runningMemeError, setRunningMemeError] = useState("")
+  const [runningMemeNotice, setRunningMemeNotice] = useState("")
   const [adminSounds, setAdminSounds] = useState<AdminAsset[]>([])
   const [adminEmojis, setAdminEmojis] = useState<AdminAsset[]>([])
   const [adminAssetDrafts, setAdminAssetDrafts] = useState<Record<string, AdminAssetDraft>>({})
@@ -441,6 +1113,7 @@ export default function AnnoyTheStreamer() {
   const [adminSoundName, setAdminSoundName] = useState("")
   const [adminSoundLoudness, setAdminSoundLoudness] = useState("")
   const [adminSoundPrice, setAdminSoundPrice] = useState("")
+  const [adminSoundPlayPrice, setAdminSoundPlayPrice] = useState("")
   const [adminEmojiFile, setAdminEmojiFile] = useState<File | null>(null)
   const [adminEmojiUrl, setAdminEmojiUrl] = useState("")
   const [adminEmojiName, setAdminEmojiName] = useState("")
@@ -507,15 +1180,83 @@ export default function AnnoyTheStreamer() {
   const [emojiShopSearch, setEmojiShopSearch] = useState("")
   const [soundShopSearch, setSoundShopSearch] = useState("")
   const [themeShopSearch, setThemeShopSearch] = useState("")
-  const [shopAssets, setShopAssets] = useState<ShopCatalog>({ emoji: [], sound: [], theme: [] })
+  const [runningMemeShopSearch, setRunningMemeShopSearch] = useState("")
+  const [obsCameraAction, setObsCameraAction] = useState<"zoom" | "flip" | "rotate" | "power" | "filter">("zoom")
+  const [obsZoomAxis, setObsZoomAxis] = useState<"x" | "y">("x")
+  const [obsZoomRatio, setObsZoomRatio] = useState("2.0")
+  const [obsFlipDirection, setObsFlipDirection] = useState<"horizontal" | "vertical">("horizontal")
+  const [obsCameraEnabled, setObsCameraEnabled] = useState<boolean | null>(null)
+  const [obsRotationDegrees, setObsRotationDegrees] = useState("90")
+  const [selectedObsVideoSlug, setSelectedObsVideoSlug] = useState("")
+  const [obsRewardError, setObsRewardError] = useState("")
+  const [jumpscarePhotoUrl, setJumpscarePhotoUrl] = useState("")
+  const [jumpscarePhotoFile, setJumpscarePhotoFile] = useState<File | null>(null)
+  const jumpscarePhotoInputRef = useRef<HTMLInputElement>(null)
+  const [jumpscareMode, setJumpscareMode] = useState<"select" | "custom">("select")
+  const [selectedJumpscarePreset, setSelectedJumpscarePreset] = useState("")
+  const pendingJumpscarePurchases = useRef(0)
+  const [jumpscarePresets, setJumpscarePresets] = useState<JumpscarePreset[]>([])
+  const [jumpscarePresetName, setJumpscarePresetName] = useState("")
+  const [jumpscarePresetUrl, setJumpscarePresetUrl] = useState("")
+  const [jumpscarePresetFile, setJumpscarePresetFile] = useState<File | null>(null)
+  const jumpscarePresetFileRef = useRef<HTMLInputElement>(null)
+  const [jumpscarePresetLoading, setJumpscarePresetLoading] = useState(false)
+  const [jumpscarePresetSaving, setJumpscarePresetSaving] = useState(false)
+  const [jumpscarePresetError, setJumpscarePresetError] = useState("")
+  const [jumpscarePresetNotice, setJumpscarePresetNotice] = useState("")
+  const [jumpscarePresetLookup, setJumpscarePresetLookup] = useState("")
+  const [selectedJumpscarePresetName, setSelectedJumpscarePresetName] = useState<string | null>(null)
+  const [jumpscarePresetEditName, setJumpscarePresetEditName] = useState("")
+  const [jumpscarePresetEditUrl, setJumpscarePresetEditUrl] = useState("")
+  const [jumpscarePresetEditFile, setJumpscarePresetEditFile] = useState<File | null>(null)
+  const jumpscarePresetEditFileRef = useRef<HTMLInputElement>(null)
+  const [jumpscarePresetManageError, setJumpscarePresetManageError] = useState("")
+  const [runningMemeSearch, setRunningMemeSearch] = useState("")
+  const [shopAssets, setShopAssets] = useState<ShopCatalog>({
+    emoji: [],
+    sound: [],
+    theme: [],
+    running_meme: [],
+    obs_rewards: [],
+    obs_videos: [],
+    obs_filter_presets: [],
+    jumpscare_presets: [],
+    button_price: null,
+  })
   const [shopProposalPrices, setShopProposalPrices] = useState<NonNullable<ShopCatalog["proposal_prices"]> | null>(null)
   const [shopLoading, setShopLoading] = useState(false)
   const [shopError, setShopError] = useState("")
   const [shopNotice, setShopNotice] = useState("")
   const [purchasingAssetId, setPurchasingAssetId] = useState<string | null>(null)
+  const [buttonPressing, setButtonPressing] = useState(false)
+  const [usableRunningMemes, setUsableRunningMemes] = useState<UsableRunningMeme[]>([])
+  const [runningMemeRandom, setRunningMemeRandom] = useState<RunningMemeRandom>({
+    id: "random",
+    available: false,
+    icon: "/img/run/random.png",
+    effective_use_price: -1,
+  })
+  const [runningMemeLoadError, setRunningMemeLoadError] = useState("")
 
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
+  const [chatEvents, setChatEvents] = useState<ChatEvent[]>([])
+  const [previousBetSettlement, setPreviousBetSettlement] = useState<ChatEvent | null>(null)
+  const [selectedChatEventId, setSelectedChatEventId] = useState<string | null>(null)
+  const [chatEventCollapsed, setChatEventCollapsed] = useState(false)
+  const [chatEventError, setChatEventError] = useState("")
+  const [chatEventInteractionError, setChatEventInteractionError] = useState("")
+  const [chatEventNotice, setChatEventNotice] = useState("")
+  const [chatEventStakeAmount, setChatEventStakeAmount] = useState("10")
+  const [chatEventSelectedVoteChoices, setChatEventSelectedVoteChoices] = useState<Record<string, string[]>>({})
+  const [chatEventKind, setChatEventKind] = useState<"poll" | "bet">("poll")
+  const [chatEventMultipleChoice, setChatEventMultipleChoice] = useState(false)
+  const [chatEventQuestion, setChatEventQuestion] = useState("")
+  const [chatEventChoices, setChatEventChoices] = useState("Yes\nNo")
+  const [chatEventDuration, setChatEventDuration] = useState("60")
+  const [chatEventSaving, setChatEventSaving] = useState(false)
+  const chatStakeRequestIdsRef = useRef<Record<string, string>>({})
   const [hoveredChatMessage, setHoveredChatMessage] = useState<number | null>(null)
+  const [mobileSelectedChatMessageId, setMobileSelectedChatMessageId] = useState<string | null>(null)
   const [chatInput, setChatInput] = useState("")
   const [chatError, setChatError] = useState("")
   const [onlineUsers, setOnlineUsers] = useState<string[]>([])
@@ -528,7 +1269,93 @@ export default function AnnoyTheStreamer() {
   const [assetLoadError, setAssetLoadError] = useState("")
   const [soundSearch, setSoundSearch] = useState("");
   const [activeTab, setActiveTab] = useState("facememe")
+  const cameraPowerPurchasePending = Boolean(
+    purchasingAssetId?.startsWith("obs:camera_off:")
+    || purchasingAssetId?.startsWith("obs:camera_on:"),
+  )
+
+  useEffect(() => {
+    if (!username || activeTab !== "obs_rewards" || obsCameraAction !== "power") {
+      setObsCameraEnabled(null)
+      return
+    }
+
+    let cancelled = false
+    const refreshCameraState = async () => {
+      try {
+        const response = await fetch("/api/shop/obs/camera-state", { cache: "no-store" })
+        const result = await response.json()
+        if (!response.ok || typeof result.enabled !== "boolean") {
+          if (!cancelled && !cameraPowerPurchasePending) setObsCameraEnabled(null)
+          return
+        }
+        if (!cancelled && !cameraPowerPurchasePending) setObsCameraEnabled(result.enabled)
+      } catch {
+        if (!cancelled && !cameraPowerPurchasePending) setObsCameraEnabled(null)
+      }
+    }
+
+    void refreshCameraState()
+    const interval = window.setInterval(() => void refreshCameraState(), 5000)
+    return () => {
+      cancelled = true
+      window.clearInterval(interval)
+    }
+  }, [activeTab, cameraPowerPurchasePending, obsCameraAction, username])
+
+  useEffect(() => {
+    const canvas = obsFilterPreviewCanvas
+    if (!canvas) return
+    const settings = obsFilterMode === "manual"
+      ? obsFilterManual
+      : shopAssets.obs_filter_presets.find((preset) => preset.name === selectedObsFilterPreset)?.settings
+        ?? DEFAULT_OBS_FILTER_PARAMETERS
+    const image = new Image()
+    image.onload = () => {
+      try {
+        renderObsFilterPreview(canvas, image, settings)
+        setObsFilterPreviewError("")
+      } catch (error) {
+        console.error("Camera filter preview could not be rendered:", error)
+        setObsFilterPreviewError("Camera filter preview could not be rendered.")
+      }
+    }
+    image.onerror = () => {
+      setObsFilterPreviewError("The supplied camera filter preview image could not be loaded.")
+    }
+    image.src = "/img/obsfilter/obsfilter-preview-template-placeholder.png"
+    return () => {
+      image.onload = null
+      image.onerror = null
+    }
+  }, [obsFilterPreviewCanvas, obsFilterMode, obsFilterManual, selectedObsFilterPreset, shopAssets.obs_filter_presets])
   const [showOnlineList, setShowOnlineList] = useState(false)
+  const refreshChatEvents = useCallback(async () => {
+    try {
+      const response = await fetch("/api/chat-events")
+      const result = await response.json()
+      if (!response.ok || !Array.isArray(result.events)) {
+        throw new Error(result.message || "Could not load chat polls and bets")
+      }
+      const events = result.events as ChatEvent[]
+      setChatEvents(events)
+      setPreviousBetSettlement(result.previous_settlement ?? null)
+      setSelectedChatEventId((current) =>
+        events.some((event) => event.id === current) ? current : events[0]?.id ?? null,
+      )
+      setChatEventError("")
+    } catch (error) {
+      setChatEventError(error instanceof Error ? error.message : "Could not load chat polls and bets")
+      console.error("Could not load chat polls and bets:", error)
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshChatEvents()
+    const timer = window.setInterval(() => void refreshChatEvents(), 3000)
+    return () => window.clearInterval(timer)
+  }, [refreshChatEvents])
+
   useLayoutEffect(() => {
     const scrollArea = onlineUsersScrollRef.current
     if (!scrollArea || !window.matchMedia("(min-width: 1024px)").matches) return
@@ -549,8 +1376,14 @@ export default function AnnoyTheStreamer() {
     points_per_interval: "100",
     interval_seconds: "60",
   })
+  const [initialAccountPoints, setInitialAccountPoints] = useState("1000")
+  const [initialAccountPointsLoading, setInitialAccountPointsLoading] = useState(false)
+  const [initialAccountPointsSaving, setInitialAccountPointsSaving] = useState(false)
   const [streamSettingsLoading, setStreamSettingsLoading] = useState(false)
   const [streamSettingsSaving, setStreamSettingsSaving] = useState(false)
+  const [runningMemeSpeedModifier, setRunningMemeSpeedModifier] = useState("1.0")
+  const [runningMemeSpeedLoading, setRunningMemeSpeedLoading] = useState(false)
+  const [runningMemeSpeedSaving, setRunningMemeSpeedSaving] = useState(false)
   const isActiveTimeout = (timeoutUntil: string | null) => {
     if (!timeoutUntil) return false
     const expiresAt = Date.parse(timeoutUntil)
@@ -568,6 +1401,9 @@ export default function AnnoyTheStreamer() {
   const nextTimeoutDeadline = timeoutDeadlines.length ? Math.min(...timeoutDeadlines) : null
 
   const socketRef = useRef<Socket | null>(null)
+  const localAudioContextRef = useRef<AudioContext | null>(null)
+  const localAudioElementsRef = useRef(new Set<HTMLAudioElement>())
+  const playedLocalJumpscareIdsRef = useRef(new Set<string>())
   const chatBoxRef = useRef<HTMLDivElement>(null)
   const chatInputRef = useRef<HTMLInputElement>(null)
   const previewAudioRef = useRef<HTMLAudioElement | null>(null)
@@ -578,6 +1414,8 @@ export default function AnnoyTheStreamer() {
     amount: number
     requestId: string
   } | null>(null)
+  const pointBalanceBaselineRef = useRef<number | null>(null)
+  const pointAnimationIdRef = useRef(0)
 
   const acceptPointBalance = useCallback((value: unknown) => {
     if (!isValidPointBalance(value)) {
@@ -585,6 +1423,16 @@ export default function AnnoyTheStreamer() {
       setPointsLoading(false)
       return
     }
+    const previousBalance = pointBalanceBaselineRef.current
+    if (previousBalance !== null && previousBalance !== value) {
+      const animationId = pointAnimationIdRef.current + 1
+      pointAnimationIdRef.current = animationId
+      setPointAnimations((animations) => [
+        ...animations,
+        { id: animationId, amount: value - previousBalance },
+      ])
+    }
+    pointBalanceBaselineRef.current = value
     setCurrentPoints(value)
     setPointsError(false)
     setPointsLoading(false)
@@ -593,7 +1441,18 @@ export default function AnnoyTheStreamer() {
   const permission = (name: string) => currentPermissions?.capabilities[name] === true
   const isAdmin = permission("admin_console")
   const canInspectUsers = permission("inspect_users")
+  const canInspectChatUsers =
+    canInspectUsers || ["user", "vip"].includes(currentRank.toLowerCase())
+  const isPublicUserInspection = Boolean(
+    !canInspectUsers &&
+    userInfo &&
+    userInfo.username.toLowerCase() !== username.toLowerCase(),
+  )
   const canManageTimeouts = permission("manage_timeouts")
+  useEffect(() => {
+    if (!sessionRestored) return
+    setAdminView(isAdmin ? "admin" : "users")
+  }, [isAdmin, sessionRestored])
   const activeTheme = adminThemePreview ?? shopThemePreview ?? themeOptions.find((themeOption) => themeOption.asset_id === activeThemeId) ?? STANDARD_THEME
   const renderThemeSwatch = (themeOption: ThemeOption, sizeClass: string, extraClass = "") => (
     <span
@@ -653,10 +1512,9 @@ export default function AnnoyTheStreamer() {
   const displayedUsageCost = (action: string) => getUsageCost(action)
   const canAffordAction = (action: string) =>
     currentPoints !== null && getUsageCost(action) >= 0 && currentPoints >= getUsageCost(action)
-  const actionButtonText = (label: string, action: string) => {
-    if (isAdmin || isFreeAction(action)) return label
+  const actionButtonText = (action: string) => {
     const cost = displayedUsageCost(action)
-    return cost < 0 ? `${label} · Unavailable` : `${label} · ${cost}❖`
+    return cost < 0 ? "Unavailable" : `${cost}❖`
   }
   const canAffordSound = (sound: SoundAsset) =>
     isFreeAction("soundmeme") ||
@@ -680,6 +1538,18 @@ export default function AnnoyTheStreamer() {
       : current)
   }
 
+  const updateButtonPressPrice = (value: number) => {
+    setPointPricing((current) => current
+      ? {
+          ...current,
+          catalog: {
+            ...current.catalog,
+            button: { press: value },
+          },
+        }
+      : current)
+  }
+
   const updateSoundPlayDefault = (value: number) => {
     setPointPricing((current) => current
       ? {
@@ -687,6 +1557,36 @@ export default function AnnoyTheStreamer() {
           catalog: {
             ...current.catalog,
             sound: { ...current.catalog.sound, play_default: value },
+          },
+        }
+      : current)
+  }
+
+  const updateRunningMemeDefault = (
+    field: "purchase_default" | "use_default",
+    value: number,
+  ) => {
+    setPointPricing((current) => current
+      ? {
+          ...current,
+          catalog: {
+            ...current.catalog,
+            running_meme: { ...current.catalog.running_meme, [field]: value },
+          },
+        }
+      : current)
+  }
+
+  const updateRunningMemeRandomUse = (value: number) => {
+    setPointPricing((current) => current
+      ? {
+          ...current,
+          catalog: {
+            ...current.catalog,
+            running_meme: {
+              ...current.catalog.running_meme,
+              random: { ...current.catalog.running_meme.random, use: value },
+            },
           },
         }
       : current)
@@ -993,6 +1893,17 @@ export default function AnnoyTheStreamer() {
     event.preventDefault()
     const file = assetType === "sound" ? adminSoundFile : adminEmojiFile
     const sourceUrl = assetType === "sound" ? adminSoundUrl.trim() : adminEmojiUrl.trim()
+    const soundUsePrice = assetType === "sound" ? adminSoundPlayPrice.trim() : ""
+    if (
+      soundUsePrice
+      && (!/^\d+$/.test(soundUsePrice) || !Number.isSafeInteger(Number(soundUsePrice)))
+    ) {
+      setAdminAssetUploadErrors((current) => ({
+        ...current,
+        [assetType]: "Use price must be a non-negative whole number.",
+      }))
+      return
+    }
     if (file && sourceUrl) {
       setAdminAssetUploadErrors((current) => ({
         ...current,
@@ -1032,6 +1943,33 @@ export default function AnnoyTheStreamer() {
         setAdminSoundName("")
         setAdminSoundLoudness("")
         setAdminSoundPrice("")
+        setAdminSoundPlayPrice("")
+        if (soundUsePrice) {
+          try {
+            const assetId = result.asset?.asset_id
+            if (typeof assetId !== "string" || !assetId) {
+              throw new Error("The upload response did not include the sound ID.")
+            }
+            const priceResponse = await fetch(`/api/admin/assets/sound/${assetId}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ play_price: Number(soundUsePrice) }),
+            })
+            const priceResult = await priceResponse.json()
+            if (!priceResponse.ok) {
+              throw new Error(priceResult.message || "Could not save the use price.")
+            }
+          } catch (error) {
+            await loadAdminAssets("sound")
+            await fetchShopCatalog().then(setShopAssets)
+            await refreshOwnedAssetLists()
+            throw new Error(
+              `Sound uploaded, but its use price could not be saved: ${
+                error instanceof Error ? error.message : "Unknown error"
+              }`,
+            )
+          }
+        }
       } else {
         setAdminEmojiFile(null)
         setAdminEmojiUrl("")
@@ -1150,59 +2088,98 @@ export default function AnnoyTheStreamer() {
             className="space-y-2 px-3 pb-3"
             onSubmit={(event) => void uploadAdminAsset(assetType, event)}
           >
-          <Input
-            value={isSound ? adminSoundName : adminEmojiName}
-            onChange={(event) => isSound
-              ? setAdminSoundName(event.target.value)
-              : setAdminEmojiName(event.target.value)}
-            placeholder={isSound ? "Sound Name" : "emojiname"}
-            aria-label={isSound ? "Sound name" : "Emoji name"}
-            required
-          />
-          {isSound && (
+          <label className="block space-y-1 text-xs">
+            <span>{isSound ? "Sound name" : "Emoji name"}</span>
             <Input
-              type="text"
-              inputMode="decimal"
-              value={adminSoundLoudness}
-              onChange={(event) => setAdminSoundLoudness(event.target.value)}
-              onBlur={() => {
-                if (!adminSoundLoudness.trim()) return
-                const value = Number(adminSoundLoudness)
-                if (Number.isFinite(value)) setAdminSoundLoudness(value.toFixed(2))
-              }}
-              placeholder="1.00"
-              aria-label="New sound loudness"
+              value={isSound ? adminSoundName : adminEmojiName}
+              onChange={(event) => isSound
+                ? setAdminSoundName(event.target.value)
+                : setAdminEmojiName(event.target.value)}
+              placeholder={isSound ? "Sound Name" : "emojiname"}
+              aria-label={isSound ? "Sound name" : "Emoji name"}
+              required
             />
-          )}
-          <Input
-            type="number"
-            min={-1}
-            step={1}
-            value={isSound ? adminSoundPrice : adminEmojiPrice}
-            onChange={(event) => isSound
-              ? setAdminSoundPrice(event.target.value)
-              : setAdminEmojiPrice(event.target.value)}
-            placeholder={String(defaultPrice ?? "")}
-            aria-label={`${isSound ? "Sound" : "Emoji"} price exception`}
-          />
-          <div className="space-y-1">
-            <div className="flex gap-2">
+          </label>
+          {isSound && (
+            <label className="block space-y-1 text-xs">
+              <span>Loudness</span>
               <Input
-                type="url"
-                value={isSound ? adminSoundUrl : adminEmojiUrl}
-                onChange={(event) => {
-                  if (isSound) {
-                    setAdminSoundUrl(event.target.value)
-                    if (event.target.value) setAdminSoundFile(null)
-                  } else {
-                    setAdminEmojiUrl(event.target.value)
-                    if (event.target.value) setAdminEmojiFile(null)
-                  }
+                type="text"
+                inputMode="decimal"
+                value={adminSoundLoudness}
+                onChange={(event) => setAdminSoundLoudness(event.target.value)}
+                onBlur={() => {
+                  if (!adminSoundLoudness.trim()) return
+                  const value = Number(adminSoundLoudness)
+                  if (Number.isFinite(value)) setAdminSoundLoudness(value.toFixed(2))
                 }}
-                placeholder="URL..."
-                className="h-7 flex-1 sm:h-8"
-                aria-label={`${isSound ? "Sound" : "Emoji"} file URL`}
+                placeholder="1.00"
+                aria-label="New sound loudness"
               />
+            </label>
+          )}
+          {isSound ? (
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block min-w-0 space-y-1 text-xs">
+                <span>Purchase price</span>
+                <Input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={adminSoundPrice}
+                  onChange={(event) => setAdminSoundPrice(event.target.value)}
+                  placeholder={String(defaultPrice ?? "")}
+                  aria-label="Sound purchase price"
+                />
+              </label>
+              <label className="block min-w-0 space-y-1 text-xs">
+                <span>Use price</span>
+                <Input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={adminSoundPlayPrice}
+                  onChange={(event) => setAdminSoundPlayPrice(event.target.value)}
+                  placeholder={String(pointPricing?.catalog.sound.play_default ?? 10)}
+                  aria-label="Sound use price"
+                />
+              </label>
+            </div>
+          ) : (
+            <label className="block space-y-1 text-xs">
+              <span>Price</span>
+              <Input
+                type="number"
+                min={0}
+                step={1}
+                value={adminEmojiPrice}
+                onChange={(event) => setAdminEmojiPrice(event.target.value)}
+                placeholder={String(defaultPrice ?? "")}
+                aria-label="Emoji price"
+              />
+            </label>
+          )}
+          <div className="space-y-1">
+            <div className="flex items-end gap-2">
+              <label className="min-w-0 flex-1 space-y-1 text-xs">
+                <span>File URL</span>
+                <Input
+                  type="url"
+                  value={isSound ? adminSoundUrl : adminEmojiUrl}
+                  onChange={(event) => {
+                    if (isSound) {
+                      setAdminSoundUrl(event.target.value)
+                      if (event.target.value) setAdminSoundFile(null)
+                    } else {
+                      setAdminEmojiUrl(event.target.value)
+                      if (event.target.value) setAdminEmojiFile(null)
+                    }
+                  }}
+                  placeholder="URL..."
+                  className="h-7 w-full sm:h-8"
+                  aria-label={`${isSound ? "Sound" : "Emoji"} file URL`}
+                />
+              </label>
               <div className="relative">
                 <Input
                   type="file"
@@ -1269,7 +2246,7 @@ export default function AnnoyTheStreamer() {
             <p className="text-xs text-muted-foreground">No uploaded assets.</p>
           )}
           <form
-            className="flex gap-2"
+            className="flex items-end gap-2"
             onSubmit={(event) => {
               event.preventDefault()
               const match = assets.find((asset) =>
@@ -1286,7 +2263,8 @@ export default function AnnoyTheStreamer() {
               }))
             }}
           >
-            <div className="min-w-0 flex-1 pr-2">
+            <label className="min-w-0 flex-1 space-y-1 text-xs">
+              <span>Find {isSound ? "sound" : "emoji"} by name</span>
               <Input
                 value={adminAssetLookup[assetType]}
                 onChange={(event) => {
@@ -1297,7 +2275,7 @@ export default function AnnoyTheStreamer() {
                 placeholder={isSound ? "Sound Name" : "emojiname"}
                 aria-label={`Find ${isSound ? "sound" : "emoji"} by name`}
               />
-            </div>
+            </label>
             <Button type="submit" disabled={adminAssetsLoading}>Load</Button>
           </form>
           {selectedAsset && selectedDraft && (() => {
@@ -1309,62 +2287,92 @@ export default function AnnoyTheStreamer() {
                   {!isSound && <img src={asset.url} alt="" className="h-8 w-8 rounded object-contain" />}
                   <span className="min-w-0 flex-1 truncate text-xs">{asset.file}</span>
                 </div>
-                <Input
-                  value={isSound ? draft.display_name : draft.name}
-                  onChange={(event) => setAdminAssetDrafts((current) => ({
-                    ...current,
-                    [asset.asset_id]: {
-                      ...draft,
-                      [isSound ? "display_name" : "name"]: event.target.value,
-                    },
-                  }))}
-                  placeholder={isSound ? "Sound Name" : "emojiname"}
-                  aria-label={`${isSound ? "Sound name" : "Emoji name"} for ${asset.name}`}
-                />
-                {isSound && (
+                <label className="block space-y-1 text-xs">
+                  <span>{isSound ? "Display name" : "Emoji name"}</span>
                   <Input
-                    type="number"
-                    min={0}
-                    max={2}
-                    step="0.01"
-                    value={draft.loudness}
+                    value={isSound ? draft.display_name : draft.name}
                     onChange={(event) => setAdminAssetDrafts((current) => ({
                       ...current,
-                      [asset.asset_id]: { ...draft, loudness: event.target.value },
+                      [asset.asset_id]: {
+                        ...draft,
+                        [isSound ? "display_name" : "name"]: event.target.value,
+                      },
                     }))}
-                    placeholder="1.00"
-                    aria-label={`Loudness for ${asset.name}`}
+                    placeholder={isSound ? "Sound Name" : "emojiname"}
+                    aria-label={`${isSound ? "Sound name" : "Emoji name"} for ${asset.name}`}
                   />
+                </label>
+                {isSound && (
+                  <label className="block space-y-1 text-xs">
+                    <span>Loudness</span>
+                    <Input
+                      type="number"
+                      min={0}
+                      max={2}
+                      step="0.01"
+                      value={draft.loudness}
+                      onChange={(event) => setAdminAssetDrafts((current) => ({
+                        ...current,
+                        [asset.asset_id]: { ...draft, loudness: event.target.value },
+                      }))}
+                      placeholder="1.00"
+                      aria-label={`Loudness for ${asset.name}`}
+                    />
+                  </label>
                 )}
-                <Input
-                  type="number"
-                  min={-1}
-                  step={1}
-                  value={draft.price}
-                  onChange={(event) => setAdminAssetDrafts((current) => ({
-                    ...current,
-                    [asset.asset_id]: { ...draft, price: event.target.value },
-                  }))}
-                  placeholder={selectedPricePlaceholder}
-                  aria-label={`Price exception for ${asset.name}`}
-                />
-                {isSound && (
-                  <Input
-                    type="number"
-                    min={0}
-                    step={1}
-                    value={draft.play_price}
-                    onChange={(event) => setAdminAssetDrafts((current) => ({
-                      ...current,
-                      [asset.asset_id]: { ...draft, play_price: event.target.value },
-                    }))}
-                    placeholder={String(
-                      asset.play_default_price ??
-                      pointPricing?.catalog.sound.play_default ??
-                      10,
-                    )}
-                    aria-label={`Play price exception for ${asset.name}`}
-                  />
+                {isSound ? (
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="block min-w-0 space-y-1 text-xs">
+                      <span>Purchase price</span>
+                      <Input
+                        type="number"
+                        min={-1}
+                        step={1}
+                        value={draft.price}
+                        onChange={(event) => setAdminAssetDrafts((current) => ({
+                          ...current,
+                          [asset.asset_id]: { ...draft, price: event.target.value },
+                        }))}
+                        placeholder={selectedPricePlaceholder}
+                        aria-label={`Purchase price for ${asset.name}`}
+                      />
+                    </label>
+                    <label className="block min-w-0 space-y-1 text-xs">
+                      <span>Use price</span>
+                      <Input
+                        type="number"
+                        min={0}
+                        step={1}
+                        value={draft.play_price}
+                        onChange={(event) => setAdminAssetDrafts((current) => ({
+                          ...current,
+                          [asset.asset_id]: { ...draft, play_price: event.target.value },
+                        }))}
+                        placeholder={String(
+                          asset.play_default_price ??
+                          pointPricing?.catalog.sound.play_default ??
+                          10,
+                        )}
+                        aria-label={`Use price for ${asset.name}`}
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <label className="block space-y-1 text-xs">
+                    <span>Price</span>
+                    <Input
+                      type="number"
+                      min={-1}
+                      step={1}
+                      value={draft.price}
+                      onChange={(event) => setAdminAssetDrafts((current) => ({
+                        ...current,
+                        [asset.asset_id]: { ...draft, price: event.target.value },
+                      }))}
+                      placeholder={selectedPricePlaceholder}
+                      aria-label={`Price for ${asset.name}`}
+                    />
+                  </label>
                 )}
                 <div className="grid grid-cols-2 gap-2 pt-2">
                   <Button
@@ -1422,60 +2430,6 @@ export default function AnnoyTheStreamer() {
       : current)
   }
 
-  const updateProposalItemReward = (
-    proposalType: "sound" | "emoji",
-    key: string,
-    value: number,
-  ) => {
-    setPointPricing((current) => current
-      ? {
-          ...current,
-          proposal_rewards: {
-            ...current.proposal_rewards,
-            [proposalType]: {
-              ...current.proposal_rewards[proposalType],
-              items: { ...current.proposal_rewards[proposalType].items, [key]: value },
-            },
-          },
-        }
-      : current)
-  }
-
-  const updateEditedProposalItemReward = (
-    proposalType: "sound" | "emoji",
-    key: string,
-    rawValue: string,
-  ) => {
-    const inputKey = `proposal-${proposalType}:${key}`
-    setEditedCatalogPrices((current) => ({ ...current, [inputKey]: rawValue }))
-    const price = parsePointPrice(rawValue)
-    if (price === null) return
-    setPricingError("")
-    updateProposalItemReward(proposalType, key, price)
-  }
-
-  const removeProposalItemReward = (proposalType: "sound" | "emoji", key: string) => {
-    setEditedCatalogPrices((current) => {
-      const updated = { ...current }
-      delete updated[`proposal-${proposalType}:${key}`]
-      return updated
-    })
-    setPointPricing((current) => {
-      if (!current) return current
-      const items = { ...current.proposal_rewards[proposalType].items }
-      delete items[key]
-      return {
-        ...current,
-        proposal_rewards: {
-          ...current.proposal_rewards,
-          [proposalType]: { ...current.proposal_rewards[proposalType], items },
-        },
-      }
-    })
-  }
-
-  const normalizeProposalItemName = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "")
-
   const updateAssetLimit = (
     assetType: "sound" | "emoji",
     field: "max_px" | "max_px_admin" | "max_length" | "max_length_admin",
@@ -1508,6 +2462,604 @@ export default function AnnoyTheStreamer() {
       setPricingLoading(false)
     }
   }, [])
+
+  const loadObsTarget = useCallback(async () => {
+    setObsTargetLoading(true)
+    setObsTargetError("")
+    setObsTargetNotice("")
+    try {
+      const [scenesResponse, targetResponse] = await Promise.all([
+        fetch("/api/admin/obs/scenes"),
+        fetch("/api/admin/obs/target"),
+      ])
+      const [scenesResult, targetResult] = await Promise.all([
+        scenesResponse.json(),
+        targetResponse.json(),
+      ])
+      if (!scenesResponse.ok || !Array.isArray(scenesResult.cameras)) {
+        throw new Error(scenesResult.message || "Could not load OBS cameras")
+      }
+      if (!targetResponse.ok) {
+        throw new Error(targetResult.message || "Could not load the OBS camera selection")
+      }
+      const cameras = scenesResult.cameras as ObsCameraItem[]
+      setObsCameras(cameras)
+      const target = targetResult.target as ObsCameraItem | null
+      const targetKey = target
+        ? JSON.stringify([target.scene_name, target.scene_item_id, target.source_name])
+        : ""
+      setObsTargetKey(cameras.some((camera) =>
+        JSON.stringify([camera.scene_name, camera.scene_item_id, camera.source_name]) === targetKey,
+      ) ? targetKey : "")
+    } catch (error) {
+      setObsTargetError(error instanceof Error ? error.message : "Could not load OBS cameras")
+    } finally {
+      setObsTargetLoading(false)
+    }
+  }, [])
+
+  const loadObsVideos = useCallback(async () => {
+    setObsVideoLoading(true)
+    setObsVideoError("")
+    try {
+      const response = await fetch("/api/admin/obs/videos")
+      const result = await response.json()
+      if (!response.ok || !Array.isArray(result.videos)) {
+        throw new Error(result.message || "Could not load OBS videos")
+      }
+      setObsVideos(result.videos as ObsVideo[])
+    } catch (error) {
+      setObsVideoError(error instanceof Error ? error.message : "Could not load OBS videos")
+    } finally {
+      setObsVideoLoading(false)
+    }
+  }, [])
+
+  const loadObsFilterPresets = useCallback(async () => {
+    setObsFilterSaving(true)
+    setObsFilterError("")
+    try {
+      const response = await fetch("/api/admin/obs/filter-presets")
+      const result = await response.json()
+      if (!response.ok || !Array.isArray(result.presets)) {
+        throw new Error(result.message || "Could not load camera filter presets")
+      }
+      setObsFilterPresets(result.presets as ObsFilterPreset[])
+    } catch (error) {
+      setObsFilterError(error instanceof Error ? error.message : "Could not load camera filter presets")
+    } finally {
+      setObsFilterSaving(false)
+    }
+  }, [])
+
+  const loadJumpscarePresets = useCallback(async () => {
+    setJumpscarePresetLoading(true)
+    setJumpscarePresetError("")
+    try {
+      const response = await fetch("/api/admin/obs/jumpscare-presets")
+      const result = await response.json()
+      if (!response.ok || !Array.isArray(result.presets)) {
+        throw new Error(result.message || "Could not load jumpscares")
+      }
+      setJumpscarePresets(result.presets as JumpscarePreset[])
+    } catch (error) {
+      setJumpscarePresetError(error instanceof Error ? error.message : "Could not load jumpscares")
+    } finally {
+      setJumpscarePresetLoading(false)
+    }
+  }, [])
+
+  const saveJumpscarePreset = async () => {
+    const name = jumpscarePresetName.trim()
+    if (!name || (!jumpscarePresetFile && !jumpscarePresetUrl.trim())) {
+      setJumpscarePresetError("Enter a name and choose an image file or URL.")
+      return
+    }
+    if (jumpscarePresetFile && jumpscarePresetUrl.trim()) {
+      setJumpscarePresetError("Choose an image file or URL, not both.")
+      return
+    }
+    setJumpscarePresetSaving(true)
+    setJumpscarePresetError("")
+    setJumpscarePresetNotice("")
+    try {
+      const formData = new FormData()
+      formData.set("name", name)
+      if (jumpscarePresetFile) formData.set("file", jumpscarePresetFile)
+      else formData.set("source_url", jumpscarePresetUrl.trim())
+      const response = await fetch("/api/admin/obs/jumpscare-presets", {
+        method: "POST",
+        body: formData,
+      })
+      const result = await response.json()
+      if (!response.ok || !result.preset) {
+        throw new Error(result.message || "Could not add jumpscare")
+      }
+      setJumpscarePresetName("")
+      setJumpscarePresetUrl("")
+      setJumpscarePresetFile(null)
+      setJumpscarePresetNotice(`${result.preset.name} added.`)
+      await loadJumpscarePresets()
+      setShopAssets(await fetchShopCatalog())
+    } catch (error) {
+      setJumpscarePresetError(error instanceof Error ? error.message : "Could not add jumpscare")
+    } finally {
+      setJumpscarePresetSaving(false)
+    }
+  }
+
+  const updateJumpscarePreset = async (preset: JumpscarePreset) => {
+    const name = jumpscarePresetEditName.trim()
+    if (!name || (jumpscarePresetEditFile && jumpscarePresetEditUrl.trim())) {
+      setJumpscarePresetManageError(
+        !name ? "Enter a jumpscare name." : "Choose an image file or URL, not both.",
+      )
+      return
+    }
+    setJumpscarePresetSaving(true)
+    setJumpscarePresetManageError("")
+    setJumpscarePresetNotice("")
+    try {
+      const formData = new FormData()
+      formData.set("name", name)
+      if (jumpscarePresetEditFile) formData.set("file", jumpscarePresetEditFile)
+      else if (jumpscarePresetEditUrl.trim()) formData.set("source_url", jumpscarePresetEditUrl.trim())
+      const response = await fetch(
+        `/api/admin/obs/jumpscare-presets/${encodeURIComponent(preset.name)}`,
+        { method: "PATCH", body: formData },
+      )
+      const result = await response.json()
+      if (!response.ok || !result.preset) {
+        throw new Error(result.message || "Could not update jumpscare")
+      }
+      setSelectedJumpscarePresetName(result.preset.name)
+      setJumpscarePresetLookup(result.preset.name)
+      setJumpscarePresetEditName(result.preset.name)
+      setJumpscarePresetEditUrl("")
+      setJumpscarePresetEditFile(null)
+      setJumpscarePresetNotice(`${result.preset.name} updated.`)
+      await loadJumpscarePresets()
+      setShopAssets(await fetchShopCatalog())
+    } catch (error) {
+      setJumpscarePresetManageError(error instanceof Error ? error.message : "Could not update jumpscare")
+    } finally {
+      setJumpscarePresetSaving(false)
+    }
+  }
+
+  const removeJumpscarePreset = async (preset: JumpscarePreset) => {
+    setJumpscarePresetSaving(true)
+    setJumpscarePresetManageError("")
+    setJumpscarePresetNotice("")
+    try {
+      const response = await fetch(
+        `/api/admin/obs/jumpscare-presets/${encodeURIComponent(preset.name)}`,
+        { method: "DELETE" },
+      )
+      const result = await response.json()
+      if (!response.ok || result.status !== "ok") {
+        throw new Error(result.message || "Could not remove jumpscare")
+      }
+      setSelectedJumpscarePresetName(null)
+      setJumpscarePresetLookup("")
+      setJumpscarePresetNotice(`${preset.name} removed.`)
+      await loadJumpscarePresets()
+      setShopAssets(await fetchShopCatalog())
+    } catch (error) {
+      setJumpscarePresetManageError(error instanceof Error ? error.message : "Could not remove jumpscare")
+    } finally {
+      setJumpscarePresetSaving(false)
+    }
+  }
+
+  const saveObsFilterPreset = async () => {
+    setObsFilterSaving(true)
+    setObsFilterError("")
+    setObsFilterNotice("")
+    try {
+      const response = await fetch("/api/admin/obs/filter-presets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: obsFilterPresetName, settings: obsFilterDraft }),
+      })
+      const result = await response.json()
+      if (!response.ok || !result.preset) {
+        throw new Error(result.message || "Could not save camera filter preset")
+      }
+      setObsFilterNotice("Filter saved.")
+      setObsFilterPresetName("")
+      setObsFilterDraft(DEFAULT_OBS_FILTER_PARAMETERS)
+      await loadObsFilterPresets()
+      setShopAssets(await fetchShopCatalog())
+    } catch (error) {
+      setObsFilterError(error instanceof Error ? error.message : "Could not save camera filter preset")
+    } finally {
+      setObsFilterSaving(false)
+    }
+  }
+
+  const updateObsFilterPreset = async (preset: ObsFilterPreset) => {
+    setObsFilterSaving(true)
+    setObsFilterManageError("")
+    setObsFilterNotice("")
+    try {
+      const response = await fetch(`/api/admin/obs/filter-presets/${encodeURIComponent(preset.name)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: obsFilterEditName, settings: obsFilterEditDraft }),
+      })
+      const result = await response.json()
+      if (!response.ok || !result.preset) {
+        throw new Error(result.message || "Could not update camera filter preset")
+      }
+      setSelectedObsFilterName(result.preset.name)
+      setObsFilterLookup(result.preset.name)
+      setObsFilterNotice("Filter updated.")
+      await loadObsFilterPresets()
+      setShopAssets(await fetchShopCatalog())
+    } catch (error) {
+      setObsFilterManageError(error instanceof Error ? error.message : "Could not update camera filter preset")
+    } finally {
+      setObsFilterSaving(false)
+    }
+  }
+
+  const removeObsFilterPreset = async (preset: ObsFilterPreset) => {
+    setObsFilterSaving(true)
+    setObsFilterManageError("")
+    setObsFilterNotice("")
+    try {
+      const response = await fetch(`/api/admin/obs/filter-presets/${encodeURIComponent(preset.name)}`, {
+        method: "DELETE",
+      })
+      const result = await response.json()
+      if (!response.ok || result.status !== "ok") {
+        throw new Error(result.message || "Could not remove camera filter preset")
+      }
+      setSelectedObsFilterName(null)
+      setObsFilterLookup("")
+      setObsFilterNotice("Filter removed.")
+      await loadObsFilterPresets()
+      setShopAssets(await fetchShopCatalog())
+    } catch (error) {
+      setObsFilterManageError(error instanceof Error ? error.message : "Could not remove camera filter preset")
+    } finally {
+      setObsFilterSaving(false)
+    }
+  }
+
+  const resetObsCameraFilter = async () => {
+    setObsFilterSaving(true)
+    setObsFilterError("")
+    setObsFilterNotice("")
+    try {
+      const response = await fetch("/api/admin/obs/filter/reset", { method: "POST" })
+      const result = await response.json()
+      if (!response.ok || result.status !== "ok") {
+        throw new Error(result.message || "Could not reset OBS camera filter")
+      }
+      setObsFilterNotice("Default camera filter restored.")
+    } catch (error) {
+      setObsFilterError(error instanceof Error ? error.message : "Could not reset OBS camera filter")
+    } finally {
+      setObsFilterSaving(false)
+    }
+  }
+
+  const addObsVideo = async () => {
+    const name = obsVideoName.trim()
+    if (!name) {
+      setObsVideoError("Enter a video name.")
+      return
+    }
+    setObsVideoSaving(true)
+    setObsVideoError("")
+    setObsVideoNotice("")
+    try {
+      const response = await fetch("/api/admin/obs/videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      })
+      const result = await response.json()
+      if (!response.ok || !result.video) {
+        throw new Error(result.message || "Could not add OBS video")
+      }
+      setObsVideoName("")
+      setObsVideoNotice(`${result.video.display_name} added.`)
+      await loadObsVideos()
+      setShopAssets(await fetchShopCatalog())
+    } catch (error) {
+      setObsVideoError(error instanceof Error ? error.message : "Could not add OBS video")
+    } finally {
+      setObsVideoSaving(false)
+    }
+  }
+
+  const removeObsVideo = async (video: ObsVideo) => {
+    if (!window.confirm(
+      `Remove "${video.display_name}" from the website? The OBS source, video file, and visibility will be unchanged.`,
+    )) return
+    setObsVideoSaving(true)
+    setObsVideoError("")
+    setObsVideoNotice("")
+    try {
+      const response = await fetch(`/api/admin/obs/videos/${encodeURIComponent(video.slug)}`, {
+        method: "DELETE",
+      })
+      const result = await response.json()
+      if (!response.ok || result.status !== "ok") {
+        throw new Error(result.message || "Could not remove OBS video")
+      }
+      setObsVideoNotice(`${video.display_name} removed from the website. OBS source, file, and visibility were unchanged.`)
+      await loadObsVideos()
+      setShopAssets(await fetchShopCatalog())
+    } catch (error) {
+      setObsVideoError(error instanceof Error ? error.message : "Could not remove OBS video")
+    } finally {
+      setObsVideoSaving(false)
+    }
+  }
+
+  const saveObsTarget = async () => {
+    const target = obsCameras.find((camera) =>
+      JSON.stringify([camera.scene_name, camera.scene_item_id, camera.source_name]) === obsTargetKey,
+    )
+    if (!target) {
+      setObsTargetError("Select an OBS camera.")
+      return
+    }
+    setObsTargetSaving(true)
+    setObsTargetError("")
+    setObsTargetNotice("")
+    try {
+      const response = await fetch("/api/admin/obs/target", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(target),
+      })
+      const result = await response.json()
+      if (!response.ok || !result.target) {
+        throw new Error(result.message || "Could not save the OBS camera selection")
+      }
+      setObsTargetNotice("OBS camera selection saved.")
+      try {
+        setShopAssets(await fetchShopCatalog())
+      } catch (error) {
+        console.error("OBS reward availability could not be refreshed:", error)
+      }
+    } catch (error) {
+      setObsTargetError(error instanceof Error ? error.message : "Could not save the OBS camera selection")
+    } finally {
+      setObsTargetSaving(false)
+    }
+  }
+
+  const loadRunningMemeAdmin = useCallback(async () => {
+    setRunningMemeLoading(true)
+    setRunningMemeError("")
+    try {
+      const itemsResponse = await fetch("/api/admin/running-memes")
+      const itemsResult = await itemsResponse.json()
+      if (!itemsResponse.ok || !Array.isArray(itemsResult.items)) {
+        throw new Error(itemsResult.message || "Could not load running memes")
+      }
+      setRunningMemePositions(itemsResult.items)
+      setRunningMemePositionDrafts(Object.fromEntries(
+        itemsResult.items.map((item: RunningMemePosition) => [item.id, {
+          display_name: item.display_name,
+          purchase_price: "",
+          use_price: "",
+        }]),
+      ))
+    } catch (error) {
+      setRunningMemeError(error instanceof Error ? error.message : "Could not load running memes")
+    } finally {
+      setRunningMemeLoading(false)
+    }
+  }, [])
+
+  const saveRunningMemePrices = async (
+    runningMemeId: string,
+    purchasePriceValue: string,
+    usePriceValue: string,
+    clearBlankPrices = true,
+  ) => {
+    if (!pointPricing) throw new Error("Pricing is not loaded.")
+    const purchasePrice = purchasePriceValue.trim() === "" ? null : parsePointPrice(purchasePriceValue)
+    const usePrice = usePriceValue.trim() === ""
+      ? null
+      : /^\d+$/.test(usePriceValue) && Number.isSafeInteger(Number(usePriceValue))
+        ? Number(usePriceValue)
+        : NaN
+    if ((purchasePriceValue.trim() !== "" && purchasePrice === null) || (usePriceValue.trim() !== "" && !Number.isSafeInteger(usePrice))) {
+      throw new Error("Enter a purchase price of -1 or more, and a non-negative whole-number use price.")
+    }
+
+    const currentResponse = await fetch("/api/admin/pricing")
+    const currentResult = await currentResponse.json()
+    if (!currentResponse.ok || !currentResult.pricing) {
+      throw new Error(currentResult.message || "Could not load running-meme prices")
+    }
+    const currentPricing = currentResult.pricing as PointPricing
+    const purchaseItems = { ...currentPricing.catalog.running_meme.purchase_items }
+    const useItems = { ...currentPricing.catalog.running_meme.use_items }
+    if (purchasePrice === null && clearBlankPrices) delete purchaseItems[runningMemeId]
+    else if (purchasePrice !== null) purchaseItems[runningMemeId] = purchasePrice
+    if (usePrice === null && clearBlankPrices) delete useItems[runningMemeId]
+    else if (usePrice !== null) useItems[runningMemeId] = usePrice
+    const pricing = {
+      ...currentPricing,
+      catalog: {
+        ...currentPricing.catalog,
+        running_meme: {
+          ...currentPricing.catalog.running_meme,
+          purchase_items: purchaseItems,
+          use_items: useItems,
+        },
+      },
+    }
+    const response = await fetch("/api/admin/pricing", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pricing }),
+    })
+    const result = await response.json()
+    if (!response.ok || !result.pricing) {
+      throw new Error(result.message || "Could not save running-meme prices")
+    }
+    setPointPricing((current) => current
+      ? {
+          ...current,
+          catalog: {
+            ...current.catalog,
+            running_meme: {
+              ...current.catalog.running_meme,
+              purchase_items: result.pricing.catalog.running_meme.purchase_items,
+              use_items: result.pricing.catalog.running_meme.use_items,
+            },
+          },
+        }
+      : result.pricing)
+  }
+
+  const createRunningMeme = async () => {
+    if ((!runningMemeFile && !runningMemeUrl.trim()) || !runningMemeDisplayName.trim()) {
+      setRunningMemeError("Choose an image or enter a URL, and enter a name.")
+      return
+    }
+    if (runningMemeFile && runningMemeUrl.trim()) {
+      setRunningMemeError("Choose a file or enter a URL, not both.")
+      return
+    }
+    const purchasePrice = runningMemePurchasePrice.trim() === "" ? null : parsePointPrice(runningMemePurchasePrice)
+    const usePrice = runningMemeUsePrice.trim() === ""
+      ? null
+      : /^\d+$/.test(runningMemeUsePrice) && Number.isSafeInteger(Number(runningMemeUsePrice))
+        ? Number(runningMemeUsePrice)
+        : NaN
+    if ((runningMemePurchasePrice.trim() !== "" && purchasePrice === null) || (runningMemeUsePrice.trim() !== "" && !Number.isSafeInteger(usePrice))) {
+      setRunningMemeError("Enter a purchase price of -1 or more, and a non-negative whole-number use price.")
+      return
+    }
+    setRunningMemeSaving(true)
+    setRunningMemeError("")
+    setRunningMemeNotice("")
+    try {
+      const uploadData = new FormData()
+      if (runningMemeFile) uploadData.set("file", runningMemeFile)
+      if (runningMemeUrl.trim()) uploadData.set("source_url", runningMemeUrl.trim())
+      const uploadResponse = await fetch("/api/admin/running-memes/assets", {
+        method: "POST",
+        body: uploadData,
+      })
+      const uploadResult = await uploadResponse.json()
+      if (!uploadResponse.ok || !uploadResult.asset?.asset_id) {
+        throw new Error(uploadResult.message || "Could not upload running meme")
+      }
+
+      const response = await fetch("/api/admin/running-memes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          asset_id: uploadResult.asset.asset_id,
+          display_name: runningMemeDisplayName,
+        }),
+      })
+      const result = await response.json()
+      if (!response.ok || !result.item?.id) {
+        throw new Error(result.message || "Could not save running meme")
+      }
+      await saveRunningMemePrices(result.item.id, runningMemePurchasePrice, runningMemeUsePrice, false)
+      setRunningMemeFile(null)
+      if (runningMemeFileInputRef.current) runningMemeFileInputRef.current.value = ""
+      setRunningMemeUrl("")
+      setRunningMemeDisplayName("")
+      setRunningMemePurchasePrice("")
+      setRunningMemeUsePrice("")
+      setRunningMemeNotice(uploadResult.duplicate ? "Existing image added as a running meme." : "Running meme uploaded.")
+      await loadRunningMemeAdmin()
+      const catalog = await fetchShopCatalog()
+      setShopAssets(catalog)
+    } catch (error) {
+      setRunningMemeError(error instanceof Error ? error.message : "Could not save running meme")
+    } finally {
+      setRunningMemeSaving(false)
+    }
+  }
+
+  const updateRunningMemePositionDraft = (
+    positionId: string,
+    field: keyof RunningMemePositionDraft,
+    value: string,
+  ) => {
+    setRunningMemePositionDrafts((current) => ({
+      ...current,
+      [positionId]: {
+        ...current[positionId],
+        [field]: value,
+      },
+    }))
+  }
+
+  const saveRunningMemePosition = async (position: RunningMemePosition) => {
+    const draft = runningMemePositionDrafts[position.id]
+    if (!draft || !draft.display_name.trim()) {
+      setRunningMemeError("Enter a display name.")
+      return
+    }
+    const purchasePrice = draft.purchase_price.trim() === "" ? null : parsePointPrice(draft.purchase_price)
+    const usePrice = draft.use_price.trim() === ""
+      ? null
+      : /^\d+$/.test(draft.use_price) && Number.isSafeInteger(Number(draft.use_price))
+        ? Number(draft.use_price)
+        : NaN
+    if ((draft.purchase_price.trim() !== "" && purchasePrice === null) || (draft.use_price.trim() !== "" && !Number.isSafeInteger(usePrice))) {
+      setRunningMemeError("Enter a purchase price of -1 or more, and a non-negative whole-number use price.")
+      return
+    }
+    setRunningMemeSaving(true)
+    setRunningMemeError("")
+    setRunningMemeNotice("")
+    try {
+      const response = await fetch("/api/admin/running-memes", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          position_id: position.id,
+          display_name: draft.display_name,
+        }),
+      })
+      const result = await response.json()
+      if (!response.ok || !result.item?.id) {
+        throw new Error(result.message || "Could not update running meme")
+      }
+      const updatedPosition = result.item as RunningMemePosition
+      setRunningMemePositions((current) => current.map((item) =>
+        item.id === updatedPosition.id ? updatedPosition : item,
+      ))
+      setRunningMemePositionDrafts((current) => ({
+        ...current,
+        [updatedPosition.id]: {
+          display_name: updatedPosition.display_name,
+          purchase_price: draft.purchase_price,
+          use_price: draft.use_price,
+        },
+      }))
+      try {
+        await saveRunningMemePrices(position.id, draft.purchase_price, draft.use_price)
+      } catch (error) {
+        throw new Error(`Running meme details were saved, but prices were not: ${error instanceof Error ? error.message : "Could not save prices"}`)
+      }
+      const catalog = await fetchShopCatalog()
+      setShopAssets(catalog)
+      setRunningMemeNotice("Running meme updated.")
+    } catch (error) {
+      setRunningMemeError(error instanceof Error ? error.message : "Could not update running meme")
+    } finally {
+      setRunningMemeSaving(false)
+    }
+  }
 
   const savePointPricing = async () => {
     if (!pointPricing) return
@@ -1545,13 +3097,42 @@ export default function AnnoyTheStreamer() {
   }
 
   const fetchShopCatalog = useCallback(async (): Promise<ShopCatalog> => {
-    const response = await fetch("/api/shop/catalog")
+    const response = await fetch("/api/shop/catalog", { cache: "no-store" })
     const result = await response.json()
-    if (!response.ok || !result.emoji || !result.sound || !result.theme || !result.proposal_prices) {
+    if (
+      !response.ok
+      || !result.emoji
+      || !result.sound
+      || !result.theme
+      || !result.running_meme
+      || !Array.isArray(result.obs_rewards)
+      || !Array.isArray(result.obs_videos)
+      || !Array.isArray(result.obs_filter_presets)
+      || !Array.isArray(result.jumpscare_presets)
+      || typeof result.button_price !== "number"
+      || !result.proposal_prices
+    ) {
       throw new Error(result.message || "Could not load the Point Shop")
     }
     setShopProposalPrices(result.proposal_prices)
     return result as ShopCatalog
+  }, [])
+
+  const refreshUsableRunningMemes = useCallback(async () => {
+    const response = await fetch("/api/running-memes/list", { cache: "no-store" })
+    const result = await response.json()
+    if (
+      !response.ok
+      || !Array.isArray(result.items)
+      || !result.random
+      || typeof result.random.available !== "boolean"
+      || typeof result.random.effective_use_price !== "number"
+    ) {
+      throw new Error(result.message || "Could not load usable running memes")
+    }
+    setUsableRunningMemes(result.items as UsableRunningMeme[])
+    setRunningMemeRandom(result.random as RunningMemeRandom)
+    setRunningMemeLoadError("")
   }, [])
 
   const loadAccountTheme = useCallback(async (): Promise<{
@@ -1694,6 +3275,8 @@ export default function AnnoyTheStreamer() {
       })
       .then((result) => {
         if (!result.authenticated) {
+          pointBalanceBaselineRef.current = null
+          setPointAnimations([])
           setCurrentPoints(null)
           setPointsLoading(false)
           return
@@ -1721,8 +3304,27 @@ export default function AnnoyTheStreamer() {
   }, [])
 
   useEffect(() => {
-    if (adminView === "pricing" && isAdmin) void loadPointPricing()
-  }, [adminView, isAdmin, loadPointPricing])
+    if (adminView === "pricing" && isAdmin) {
+      void loadPointPricing()
+      void loadRunningMemeAdmin()
+    }
+    if (adminView === "obs" && isAdmin) {
+      void loadObsTarget()
+      void loadPointPricing()
+    }
+    if (adminView === "video" && isAdmin) void loadObsVideos()
+    if (adminView === "filters" && isAdmin) {
+      void loadObsFilterPresets()
+    }
+    if (adminView === "jumpscares" && isAdmin) {
+      void loadJumpscarePresets()
+      void loadPointPricing()
+    }
+    if (adminView === "running-memes" && isAdmin) {
+      void loadRunningMemeAdmin()
+      void loadPointPricing()
+    }
+  }, [adminView, isAdmin, loadPointPricing, loadRunningMemeAdmin, loadObsTarget, loadObsVideos, loadObsFilterPresets, loadJumpscarePresets])
 
   useEffect(() => {
     fetch("/api/admin/streaming")
@@ -1758,6 +3360,57 @@ export default function AnnoyTheStreamer() {
       cancelled = true
     }
   }, [isAdmin])
+
+  useEffect(() => {
+    if (!isAdmin) return
+    let cancelled = false
+    setInitialAccountPointsLoading(true)
+    fetch("/api/admin/initial-account-points")
+      .then(async (response) => {
+        const result = await response.json()
+        if (!response.ok) throw new Error(result.message || "Could not load initial account points")
+        if (!isValidPointBalance(result.initial_points)) {
+          throw new Error("Initial account points response was invalid")
+        }
+        if (!cancelled) setInitialAccountPoints(String(result.initial_points))
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setAdminError(error instanceof Error ? error.message : "Could not load initial account points")
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setInitialAccountPointsLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [isAdmin])
+
+  useEffect(() => {
+    if (adminView !== "running-memes" || !isAdmin) return
+    let cancelled = false
+    setRunningMemeSpeedLoading(true)
+    fetch("/api/admin/running-memes/settings")
+      .then(async (response) => {
+        const result = await response.json()
+        if (!response.ok || typeof result.speed_modifier !== "number") {
+          throw new Error(result.message || "Could not load running meme speed")
+        }
+        if (!cancelled) setRunningMemeSpeedModifier(result.speed_modifier.toFixed(1))
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setAdminError(error instanceof Error ? error.message : "Could not load running meme speed")
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setRunningMemeSpeedLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [adminView, isAdmin])
 
   useEffect(() => {
     if (!username) {
@@ -1807,12 +3460,40 @@ export default function AnnoyTheStreamer() {
   }, [isChatRestricted])
 
   useEffect(() => {
-    userInfoPanelRef.current = { open: showUserInfoPanel }
+    userInfoPanelRef.current = { ...userInfoPanelRef.current, open: showUserInfoPanel }
   }, [showUserInfoPanel])
 
   useEffect(() => {
     managedUserRef.current = managedUser
   }, [managedUser])
+
+useEffect(() => {
+  if (!isAdmin) return
+  const audioContext = new AudioContext()
+  const localAudioElements = localAudioElementsRef.current
+  localAudioContextRef.current = audioContext
+  const resumeAudio = () => {
+    if (audioContext.state === "suspended") {
+      void audioContext.resume().catch((error: unknown) => {
+        console.error("Local audio context could not be resumed:", error)
+      })
+    }
+  }
+  document.addEventListener("pointerdown", resumeAudio)
+  document.addEventListener("keydown", resumeAudio)
+  return () => {
+    document.removeEventListener("pointerdown", resumeAudio)
+    document.removeEventListener("keydown", resumeAudio)
+    localAudioElements.forEach((audio) => {
+      audio.pause()
+      audio.removeAttribute("src")
+      audio.load()
+    })
+    localAudioElements.clear()
+    localAudioContextRef.current = null
+    void audioContext.close()
+  }
+}, [isAdmin])
 
 // SOCKET CONNECTION
 useEffect(() => {
@@ -1823,7 +3504,7 @@ useEffect(() => {
 
   socketRef.current = io(window.location.origin, {
     query: { username },
-    transports: ['websocket', 'polling'],
+    transports: ['polling', 'websocket'],
     autoConnect: false,
   });
 
@@ -1831,6 +3512,7 @@ useEffect(() => {
 
   const refreshVisibleUserInfo = async (changedUsername?: string) => {
     if (!userInfoPanelRef.current.open || !username ||
+      userInfoPanelRef.current.username.toLowerCase() !== username.toLowerCase() ||
       (changedUsername && changedUsername.toLowerCase() !== username.toLowerCase())) return
     try {
       const response = await fetch("/api/account/profile")
@@ -1850,8 +3532,8 @@ useEffect(() => {
 	  socket.emit('getusers');
 	});
 
-	const localAudioContext = isAdmin ? new AudioContext() : null
-	const localAudioElements = new Set<HTMLAudioElement>()
+	const localAudioContext = isAdmin ? localAudioContextRef.current : null
+	const localAudioElements = localAudioElementsRef.current
 	const playLocalAudio = (src: string, loudness = 1) => {
 	  if (!localAudioContext) return
 	  const audio = new Audio(src)
@@ -1882,6 +3564,16 @@ useEffect(() => {
 	}
 
 	if (isAdmin) {
+	  socket.on('button_press_audio', (event: { action_id?: unknown }) => {
+	    if (typeof event?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(event.action_id)) return
+	    playLocalAudio("/static/sounds/button/button.mp3")
+	  })
+
+	  socket.on('button_reward_audio', (event: { action_id?: unknown }) => {
+	    if (typeof event?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(event.action_id)) return
+	    playLocalAudio("/static/sounds/button/yay.mp3")
+	  })
+
 	  socket.on('playsound', (event: { file?: unknown; loudness?: unknown }) => {
 	    if (
 	      typeof event?.file !== "string"
@@ -1896,9 +3588,23 @@ useEffect(() => {
 	    playLocalAudio(`/static/sounds/soundboard/${encodeURIComponent(event.file)}.mp3`, loudness)
 	  })
 
-	  socket.on('tts_generated', (event: { _id?: unknown }) => {
+	  socket.on('jumpscare_local_audio', (event: { job_id?: unknown }) => {
+	    if (
+	      typeof event?.job_id !== "string"
+	      || !/^[a-f\d]{24}$/i.test(event.job_id)
+	      || playedLocalJumpscareIdsRef.current.has(event.job_id)
+	    ) return
+	    playedLocalJumpscareIdsRef.current.add(event.job_id)
+	    playLocalAudio('/static/sounds/jumpscare/jumpscare.mp3')
+	  })
+
+	  socket.on('tts_generated', (event: { _id?: unknown; filepath?: unknown }) => {
 	    if (typeof event?._id !== "string" || !/^[a-f\d]{24}$/i.test(event._id)) return
-	    playLocalAudio(`/static/sounds/tts/${event._id}_tts.mp3`)
+	    const legacyFilepath = `static/sounds/tts/${event._id}_tts.mp3`
+	    const piperFilepath = `static/sounds/tts/${event._id}_tts.wav`
+	    const filepath = event.filepath === undefined ? legacyFilepath : event.filepath
+	    if (filepath !== legacyFilepath && filepath !== piperFilepath) return
+	    playLocalAudio(`/${filepath}`)
 	  })
 	}
 
@@ -1941,6 +3647,22 @@ useEffect(() => {
     }
   });
 
+  socket.on('chat_message_deleted', (event: { messageId: string }) => {
+    if (!event?.messageId) return
+    setChatMessages((messages) =>
+      messages.map((message) =>
+        message.id === event.messageId
+          ? {
+              id: message.id,
+              system: true,
+              message: "message deleted",
+              deleted: true,
+            }
+          : message,
+      ),
+    )
+  })
+
   socket.on('chat_message_rejected', (result: { message: string; text?: string }) => {
     if (result.text) setChatInput((current) => current || result.text || "")
     setChatError(result.message || "Your message could not be sent")
@@ -1950,7 +3672,11 @@ useEffect(() => {
     setChatMessages(msgs);
   });
 
-  socket.on('asset_catalog_changed', (event: { asset_type: "sound" | "emoji" | "theme" }) => {
+  socket.on('chat_events_changed', () => {
+    void refreshChatEvents()
+  })
+
+  socket.on('asset_catalog_changed', (event: { asset_type: "sound" | "emoji" | "theme" | "running_meme" }) => {
     void refreshOwnedAssetLists().catch((error) => {
       console.error("Could not refresh usable assets:", error)
     })
@@ -1964,6 +3690,14 @@ useEffect(() => {
         .catch((error) => {
           console.error("Could not refresh themes:", error)
         })
+    }
+    if (event?.asset_type === "running_meme") {
+      void refreshUsableRunningMemes().catch((error) => {
+        setRunningMemeLoadError(
+          error instanceof Error ? error.message : "Could not refresh usable running memes",
+        )
+        console.error("Could not refresh usable running memes:", error)
+      })
     }
   })
 
@@ -2016,10 +3750,22 @@ useEffect(() => {
       ...ranks,
       [change.username]: { rank: change.rank, rank_color: change.rank_color },
     }));
-    if (change.username === username) {
+    if (change.username.toLowerCase() === username.toLowerCase()) {
       setCurrentRank(change.rank);
       setCurrentPermissions(change.permissions ?? null)
       if (change.usage_costs) setUsageCosts(change.usage_costs)
+    }
+    const managedUsername = managedUserRef.current?.username
+    if (managedUsername?.toLowerCase() === change.username.toLowerCase()) {
+      void fetch(`/api/admin/users/${encodeURIComponent(managedUsername)}`)
+        .then(async (response) => {
+          const result = await response.json()
+          if (!response.ok || !result.user) throw new Error(result.message || "Could not refresh managed user rank")
+          setManagedUser((current) =>
+            current?.username.toLowerCase() === change.username.toLowerCase() ? result.user : current,
+          )
+        })
+        .catch((error) => console.error("Could not refresh managed user rank:", error))
     }
   });
 
@@ -2040,14 +3786,8 @@ useEffect(() => {
 
   return () => {
     socket.disconnect();
-    localAudioElements.forEach((audio) => {
-      audio.pause()
-      audio.removeAttribute("src")
-      audio.load()
-    })
-    if (localAudioContext) void localAudioContext.close()
   };
-}, [username, isAdmin, fetchShopCatalog, refreshAccountThemes, refreshCurrentPoints, refreshPublicEmojiUrls, refreshOwnedAssetLists, loadAdminBadges]);
+}, [username, isAdmin, fetchShopCatalog, refreshAccountThemes, refreshCurrentPoints, refreshPublicEmojiUrls, refreshOwnedAssetLists, refreshUsableRunningMemes, loadAdminBadges, refreshChatEvents]);
 
 // CHAT
 useEffect(() => {
@@ -2151,9 +3891,33 @@ useEffect(() => {
 }, [username, currentPermissions])
 
 useEffect(() => {
-  setShopAssets({ emoji: [], sound: [], theme: [] })
+  setUsableRunningMemes([])
+  setRunningMemeRandom({
+    id: "random",
+    available: false,
+    icon: "/img/run/random.png",
+    effective_use_price: -1,
+  })
+  setRunningMemeLoadError("")
+  if (!username) return
+
+  let cancelled = false
+  void refreshUsableRunningMemes().catch((error) => {
+    if (cancelled) return
+    setRunningMemeLoadError(
+      error instanceof Error ? error.message : "Could not load usable running memes",
+    )
+    console.error("Could not load usable running memes:", error)
+  })
+  return () => {
+    cancelled = true
+  }
+}, [refreshUsableRunningMemes, username, currentPermissions])
+
+useEffect(() => {
+  setShopAssets({ emoji: [], sound: [], theme: [], running_meme: [], obs_rewards: [], obs_videos: [], obs_filter_presets: [], jumpscare_presets: [], button_price: null })
   setShopError("")
-  if (!username || isAdmin) {
+  if (!username) {
     setShopLoading(false)
     return
   }
@@ -2176,7 +3940,7 @@ useEffect(() => {
   return () => {
     cancelled = true
   }
-}, [fetchShopCatalog, username, isAdmin])
+}, [fetchShopCatalog, username, currentPermissions])
 
 useEffect(() => {
   if (!username) {
@@ -2228,47 +3992,79 @@ useEffect(() => {
   // STATE: Meme + TTS inputs
   const [faceMemeTop, setFaceMemeTop] = useState("")
   const [faceMemeBottom, setFaceMemeBottom] = useState("")
-  const [normalMemeImage, setNormalMemeImage] = useState("")
-  const [normalMemeFile, setNormalMemeFile] = useState<File | null>(null)
-  const [normalMemeFileData, setNormalMemeFileData] = useState<string | null>(null)
-  const [normalMemeTop, setNormalMemeTop] = useState("")
-  const [normalMemeBottom, setNormalMemeBottom] = useState("")
+  const [imageMemeImage, setImageMemeImage] = useState("")
+  const [imageMemeFile, setImageMemeFile] = useState<File | null>(null)
+  const [imageMemeFileData, setImageMemeFileData] = useState<string | null>(null)
+  const [imageMemeTop, setImageMemeTop] = useState("")
+  const [imageMemeBottom, setImageMemeBottom] = useState("")
   const [ttsText, setTtsText] = useState("")
   const [ttsLanguage, setTtsLanguage] = useState("en")
 
   const filteredSounds = sounds.filter((s) => s.title.toLowerCase().includes(soundSearch.toLowerCase()))
-  const filteredShopAssets = (category: "emoji" | "sound" | "theme") => {
+  const filteredRunningMemes = usableRunningMemes.filter((meme) =>
+    meme.display_name.toLowerCase().includes(runningMemeSearch.trim().toLowerCase()),
+  )
+  const filteredShopAssets = (category: "emoji" | "sound" | "theme" | "running_meme") => {
     const query = (
       category === "emoji"
         ? emojiShopSearch
         : category === "sound"
           ? soundShopSearch
-          : themeShopSearch
+          : category === "theme"
+            ? themeShopSearch
+            : runningMemeShopSearch
     ).trim().toLowerCase()
     const statusOrder = { available: 0, owned: 1, unavailable: 2 }
-    return shopAssets[category]
+    const filtered = shopAssets[category]
       .filter((asset) => `${asset.title ?? ""} ${asset.name}`.toLowerCase().includes(query))
-      .sort((left, right) =>
+    if (category === "running_meme") return filtered
+    return filtered.sort((left, right) =>
         statusOrder[left.status] - statusOrder[right.status]
         || left.name.localeCompare(right.name, undefined, { sensitivity: "base" })
         || left.name.localeCompare(right.name),
-      )
+    )
   }
   const editableStaffRoleIds = currentPermissions?.capabilities.edit_staff_role_ids
-  const assignableRankOptions = rankOptions.filter((option) =>
-    option.staff === false && permission("assign_non_staff_rank")
-    || option.staff === true
-      && Array.isArray(editableStaffRoleIds)
-      && editableStaffRoleIds.includes(option.id),
-  )
+  const isAdminRankManager = permission("admin_console")
+  const moderatorRankNames = ["vip", "user"]
+  const rankPowerOrder = [
+    "greawerling moderator",
+    "moderator",
+    "greawerling",
+    "vip",
+    "user",
+  ]
+  const assignableRankOptions = rankOptions
+    .filter((option) =>
+      !option.rank_immutable
+      && (isAdminRankManager
+        ? option.staff === false && permission("assign_non_staff_rank")
+          || option.staff === true
+            && Array.isArray(editableStaffRoleIds)
+            && editableStaffRoleIds.includes(option.id)
+        : option.staff === false
+          && moderatorRankNames.includes(option.rank.toLowerCase())
+          && permission("assign_non_staff_rank")),
+    )
+    .sort((left, right) => {
+      const leftOrder = rankPowerOrder.indexOf(left.rank.toLowerCase())
+      const rightOrder = rankPowerOrder.indexOf(right.rank.toLowerCase())
+      if (leftOrder < 0) return rightOrder < 0 ? 0 : 1
+      if (rightOrder < 0) return -1
+      return leftOrder - rightOrder
+    })
   const canChangeManagedUserRank = Boolean(
     managedUser
     && permission("manage_ranks")
     && assignableRankOptions.length > 0
     && !managedUser.rank_immutable
-    && (managedUser.staff
-      ? Array.isArray(editableStaffRoleIds) && editableStaffRoleIds.includes(managedUser.rank_id)
-      : managedUser.staff === false && permission("edit_non_staff_rank"))
+    && (isAdminRankManager
+      ? managedUser.staff
+        ? Array.isArray(editableStaffRoleIds) && editableStaffRoleIds.includes(managedUser.rank_id)
+        : managedUser.staff === false && permission("edit_non_staff_rank")
+      : managedUser.staff === false
+        && moderatorRankNames.includes(managedUser.rank.toLowerCase())
+        && permission("edit_non_staff_rank"))
     && (
       managedUser.username.toLowerCase() !== username.toLowerCase()
       || permission("edit_self")
@@ -2284,8 +4080,10 @@ useEffect(() => {
   )
 
   useEffect(() => {
-    if (!isAdmin) setAdminView("users")
-  }, [isAdmin])
+    if ((adminView === "polls" && !permission("panel_access")) || (!isAdmin && adminView !== "polls")) {
+      setAdminView("users")
+    }
+  }, [adminView, currentPermissions, isAdmin])
 
   // --- Authentication + Admin logic ---
   const joinAsUsername = (name: string, rank: string, permissions: RolePermissions | null) => {
@@ -2498,6 +4296,8 @@ useEffect(() => {
       setPasswordConfirmation("")
       setCurrentRank("User")
       setCurrentPermissions(null)
+      pointBalanceBaselineRef.current = null
+      setPointAnimations([])
       setCurrentPoints(null)
       setPointsLoading(false)
       setPointsError(false)
@@ -2573,27 +4373,42 @@ useEffect(() => {
   }
 
   const inspectChatUser = (targetUsername: string) => {
-    if (!canInspectUsers) return
-    setLookupUsername(targetUsername)
-    setAdminView("users")
-    void loadManagedUserByUsername(targetUsername)
-    if (permission("admin_console")) void loadAdminBadges()
+    if (canInspectUsers) {
+      setLookupUsername(targetUsername)
+      setAdminView("users")
+      void loadManagedUserByUsername(targetUsername)
+      if (permission("admin_console")) void loadAdminBadges()
+      return
+    }
+    if (
+      !["user", "vip"].includes(currentRank.toLowerCase()) ||
+      targetUsername.toLowerCase() === username.toLowerCase()
+    ) return
+    setShowUserInfoPanel(true)
+    void loadUserInfo(targetUsername)
   }
 
   const loadUserInfo = async (targetUsername: string) => {
-    if (!username || targetUsername.toLowerCase() !== username.toLowerCase()) return
+    if (!username || !targetUsername.trim()) return
+    const isSelf = targetUsername.toLowerCase() === username.toLowerCase()
+    userInfoPanelRef.current.username = targetUsername.trim()
     setUserInfoLoading(true)
     setUserInfoError("")
-    setUserRecoveryToken("")
-    setUserRecoveryError("")
-    setUserRecoveryNotice("")
-    setUserRecoveryCopyNotice("")
+    if (isSelf) {
+      setUserRecoveryToken("")
+      setUserRecoveryError("")
+      setUserRecoveryNotice("")
+      setUserRecoveryCopyNotice("")
+    }
     try {
-      const response = await fetch("/api/account/profile")
+      const endpoint = isSelf
+        ? "/api/account/profile"
+        : `/api/admin/users/${encodeURIComponent(targetUsername.trim())}`
+      const response = await fetch(endpoint)
       const result = await response.json()
       if (!response.ok || !result.user) throw new Error(result.message || "Could not load profile")
       setUserInfo(result.user)
-      setUserBadgeSelection(result.user.visible_badge_id ?? "")
+      if (isSelf) setUserBadgeSelection(result.user.visible_badge_id ?? "")
     } catch (error) {
       setUserInfo(null)
       setUserInfoError(error instanceof Error ? error.message : "Could not load profile")
@@ -2605,7 +4420,7 @@ useEffect(() => {
   const toggleUserInfoPanel = () => {
     const opening = !showUserInfoPanel
     setShowUserInfoPanel(opening)
-    if (opening && (!userInfo || userInfo.username !== username)) void loadUserInfo(username)
+    if (opening && !userInfo) void loadUserInfo(username)
   }
 
   const saveUserBadgeSelection = async () => {
@@ -2732,7 +4547,15 @@ useEffect(() => {
         body: JSON.stringify(body),
       })
       const result = await response.json()
-      if (!response.ok) throw new Error(result.message || "User update failed")
+      if (
+        !response.ok
+        || !result.user
+        || typeof result.user !== "object"
+        || Array.isArray(result.user)
+      ) {
+        throw new Error(result.message || "User update failed")
+      }
+      const updatedUser: ManagedUser = { ...managedUser, ...result.user }
       if (operation === "points") {
         const pending = pendingPointAdjustment.current
         const amount = body.amount
@@ -2745,21 +4568,21 @@ useEffect(() => {
         }
         if (pending?.requestId === body.request_id) pendingPointAdjustment.current = null
       }
-      setManagedUser(result.user)
+      setManagedUser(updatedUser)
       setUserInfo((current) =>
-        current?.username === result.user.username
+        current?.username === updatedUser.username
           ? { ...current, ...result.user }
           : current,
       )
-      if (result.user.username === username) acceptPointBalance(result.user.points)
-      if (result.user.username === username) {
+      if (updatedUser.username === username) acceptPointBalance(updatedUser.points)
+      if (updatedUser.username === username) {
         setCurrentModerationStatus({
-          chat_timeout_until: result.user.chat_timeout_until,
+          chat_timeout_until: updatedUser.chat_timeout_until,
         })
       }
-      if (operation === "rank") setRankSelection(result.user.rank)
-      if (result.user.username === username) {
-        setCurrentRank(result.user.rank)
+      if (operation === "rank") setRankSelection(updatedUser.rank)
+      if (updatedUser.username === username) {
+        setCurrentRank(updatedUser.rank)
         if (result.permissions) setCurrentPermissions(result.permissions)
         if (result.usage_costs) setUsageCosts(result.usage_costs)
       }
@@ -2830,6 +4653,339 @@ useEffect(() => {
       setAdminError(error instanceof Error ? error.message : "Could not save stream settings")
     } finally {
       setStreamSettingsSaving(false)
+    }
+  }
+
+  const saveInitialAccountPointSettings = async () => {
+    const points = Number(initialAccountPoints)
+    if (!initialAccountPoints.trim() || !isValidPointBalance(points)) {
+      setAdminError("Initial account points must be a non-negative whole number within the safe integer range.")
+      return
+    }
+    setInitialAccountPointsSaving(true)
+    setAdminError("")
+    setAdminNotice("")
+    try {
+      const response = await fetch("/api/admin/initial-account-points", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ initial_points: points }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || "Could not save initial account points")
+      if (!isValidPointBalance(result.initial_points)) {
+        throw new Error("Initial account points response was invalid")
+      }
+      setInitialAccountPoints(String(result.initial_points))
+      setAdminNotice("Initial account points saved for new accounts.")
+    } catch (error) {
+      setAdminError(error instanceof Error ? error.message : "Could not save initial account points")
+    } finally {
+      setInitialAccountPointsSaving(false)
+    }
+  }
+
+  const saveRunningMemeSpeedSettings = async () => {
+    const speedModifier = Number(runningMemeSpeedModifier)
+    if (!runningMemeSpeedModifier.trim() || !Number.isFinite(speedModifier) || speedModifier < 0 || speedModifier > 10) {
+      setAdminError("Running meme speed modifier must be from 0 to 10.")
+      return
+    }
+    setRunningMemeSpeedSaving(true)
+    setAdminError("")
+    setRunningMemeSpeedNotice("")
+    try {
+      const response = await fetch("/api/admin/running-memes/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ speed_modifier: speedModifier }),
+      })
+      const result = await response.json()
+      if (!response.ok || typeof result.speed_modifier !== "number") {
+        throw new Error(result.message || "Could not save running meme speed")
+      }
+      setRunningMemeSpeedModifier(result.speed_modifier.toFixed(1))
+      setRunningMemeSpeedNotice("Running meme speed modifier saved.")
+    } catch (error) {
+      setAdminError(error instanceof Error ? error.message : "Could not save running meme speed")
+    } finally {
+      setRunningMemeSpeedSaving(false)
+    }
+  }
+
+  const backfillHistoricalMemeArchives = async () => {
+    setAdminError("")
+    setMemeArchiveBackfillNotice("")
+    setMemeArchiveBackfillRunning(true)
+    const counts = {
+      normalmeme: 0,
+      facemememe: 0,
+      skipped: 0,
+      failed: 0,
+    }
+    const failureDetails: string[] = []
+    let omittedFailureDetails = 0
+    const updateBackfillStatus = (completed = false) => {
+      setMemeArchiveBackfillNotice(
+        `${completed ? "Archived memes" : "Archiving memes"}:\n${counts.normalmeme} Image Memes\n${counts.facemememe} Face Memes\n${counts.skipped} Memes skipped\n${counts.failed} Memes failed`
+        + (failureDetails.length
+          ? `\nFailure details:\n${failureDetails.map((detail) => `- ${detail}`).join("\n")}`
+            + (omittedFailureDetails ? `\n- ${omittedFailureDetails} more failures not shown` : "")
+          : ""),
+      )
+    }
+    const recordFailure = (kind: "normalmeme" | "facemememe", error: unknown) => {
+      counts.failed += 1
+      if (failureDetails.length < 12) {
+        const label = kind === "normalmeme" ? "Image Memes" : "Face Memes"
+        const message = error instanceof Error
+          ? error.message
+          : typeof error === "string" ? error : "Unexpected error"
+        failureDetails.push(`${label}: ${message.slice(0, 200)}`)
+      } else {
+        omittedFailureDetails += 1
+      }
+      updateBackfillStatus()
+    }
+
+    updateBackfillStatus()
+
+    for (const kind of ["normalmeme", "facemememe"] as const) {
+      let cursor = ""
+      let scanning = true
+      while (scanning) {
+        let nextResult: {
+          item: {
+            id: string
+            image?: string
+            toptext?: string
+            bottomtext?: string
+            skipped?: boolean
+            error?: string
+          } | null
+          cursor: string
+          skipped: number
+          done: boolean
+        } | null = null
+        while (true) {
+          const query = new URLSearchParams({ kind, after: cursor })
+          try {
+            const nextResponse = await fetch(`/api/admin/meme-archives/backfill/next?${query}`)
+            const result = await nextResponse.json()
+            if (!nextResponse.ok) {
+              throw new Error(result.message || "Historical meme archives could not be scanned")
+            }
+            nextResult = result
+            break
+          } catch (error) {
+            console.error(`Historical ${kind} archive scan failed`, error)
+            recordFailure(kind, error)
+            scanning = false
+            break
+          }
+        }
+        if (!scanning) break
+        if (!nextResult) {
+          recordFailure(kind, "The archive scan returned no result")
+          scanning = false
+          break
+        }
+        counts.skipped += Number(nextResult.skipped) || 0
+        const item = nextResult.item
+        if (typeof nextResult.cursor !== "string") {
+          recordFailure(kind, "The archive scan returned an invalid cursor")
+          break
+        }
+        if (!item) {
+          if (nextResult.done) {
+            scanning = false
+            updateBackfillStatus()
+            continue
+          }
+          if (nextResult.cursor === cursor) {
+            recordFailure(kind, "The archive scan did not advance")
+            break
+          }
+          cursor = nextResult.cursor
+          updateBackfillStatus()
+          continue
+        }
+        if (!item.id || nextResult.cursor === cursor) {
+          recordFailure(kind, "The archive scan returned an invalid item")
+          break
+        }
+        cursor = nextResult.cursor
+        if (item.skipped) {
+          counts.skipped += 1
+          updateBackfillStatus()
+          continue
+        }
+        if (item.error) {
+          recordFailure(kind, item.error)
+          continue
+        }
+
+        try {
+          const image = kind === "normalmeme"
+            ? await captureImageMemeArchive(item.image || "", item.toptext || "", item.bottomtext || "")
+            : await captureFaceMemeArchive(item.toptext || "", item.bottomtext || "")
+          const form = new FormData()
+          form.set("kind", kind)
+          form.set("action_id", item.id)
+          form.set("image", image, `${item.id}.png`)
+          const saveResponse = await fetch("/api/admin/meme-archives/backfill/save", {
+            method: "POST",
+            body: form,
+          })
+          const saveResult = await saveResponse.json()
+          if (!saveResponse.ok) {
+            throw new Error(saveResult.message || "Rendered meme archive could not be saved")
+          }
+          if (saveResult.duplicate) {
+            counts.skipped += 1
+          } else {
+            counts[kind] += 1
+          }
+        } catch (error) {
+          console.error(`Historical ${kind} archive failed`, error)
+          recordFailure(kind, error)
+        }
+        updateBackfillStatus()
+      }
+    }
+    updateBackfillStatus(true)
+    setMemeArchiveBackfillRunning(false)
+  }
+
+  const createChatEvent = async () => {
+    const choices = chatEventChoices.split(/\r?\n/).map((choice) => choice.trim()).filter(Boolean)
+    setChatEventError("")
+    setChatEventNotice("")
+    if (chatEventKind === "poll" && chatEventMultipleChoice && choices.length < 3) {
+      setChatEventError("Multi choice polls require at least three choices.")
+      return
+    }
+    setChatEventSaving(true)
+    try {
+      const response = await fetch("/api/chat-events", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: chatEventKind,
+          question: chatEventQuestion,
+          choices,
+          multiple_choice: chatEventKind === "poll" && chatEventMultipleChoice,
+          duration_seconds: Number(chatEventDuration),
+        }),
+      })
+      const result = await response.json()
+      if (!response.ok || !result.event) throw new Error(result.message || "Could not create poll or bet")
+      setChatEvents((events) => [result.event, ...events.filter((event) => event.id !== result.event.id)])
+      setSelectedChatEventId(result.event.id)
+      setChatEventCollapsed(false)
+      setChatEventQuestion("")
+      setChatEventNotice(`${chatEventKind === "poll" ? "Poll" : "Bet"} created.`)
+      await refreshChatEvents()
+    } catch (error) {
+      setChatEventError(error instanceof Error ? error.message : "Could not create poll or bet")
+    } finally {
+      setChatEventSaving(false)
+    }
+  }
+
+  const voteInChatEvent = async (event: ChatEvent, choiceIds: string[]) => {
+    if (choiceIds.length === 0) {
+      setChatEventInteractionError("Select at least one option before confirming.")
+      return
+    }
+    setChatEventInteractionError("")
+    try {
+      const response = await fetch(`/api/chat-events/${encodeURIComponent(event.id)}/vote`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(event.multiple_choice
+          ? { choice_ids: choiceIds }
+          : { choice_id: choiceIds[0] }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || "Could not submit vote")
+      setChatEventSelectedVoteChoices((current) => ({ ...current, [event.id]: [] }))
+      await refreshChatEvents()
+    } catch (error) {
+      setChatEventInteractionError(error instanceof Error ? error.message : "Could not submit vote")
+    }
+  }
+
+  const stakeOnChatEvent = async (event: ChatEvent, choiceId?: string) => {
+    if (!choiceId) {
+      setChatEventInteractionError("Select an option before confirming your stake.")
+      return
+    }
+    const amount = Number(chatEventStakeAmount)
+    if (!Number.isSafeInteger(amount) || amount < 1) {
+      setChatEventInteractionError("Enter a stake of at least 1 point.")
+      return
+    }
+    const requestKey = `${event.id}:${username.toLowerCase()}`
+    const requestId = chatStakeRequestIdsRef.current[requestKey] || crypto.randomUUID()
+    chatStakeRequestIdsRef.current[requestKey] = requestId
+    setChatEventInteractionError("")
+    try {
+      const response = await fetch(`/api/chat-events/${encodeURIComponent(event.id)}/stake`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ choice_id: choiceId, amount, request_id: requestId }),
+      })
+      const result = await response.json()
+      if (!response.ok) {
+        if (typeof result.points === "number") acceptPointBalance(result.points)
+        throw new Error(result.message || "Could not place stake")
+      }
+      delete chatStakeRequestIdsRef.current[requestKey]
+      if (typeof result.points === "number") acceptPointBalance(result.points)
+      await Promise.all([refreshChatEvents(), refreshCurrentPoints()])
+    } catch (error) {
+      setChatEventInteractionError(error instanceof Error ? error.message : "Could not place stake")
+      await refreshChatEvents()
+      await refreshCurrentPoints()
+    }
+  }
+
+  const resolveChatBet = async (event: ChatEvent, outcome: string) => {
+    setChatEventError("")
+    try {
+      const response = await fetch(`/api/admin/chat-events/${encodeURIComponent(event.id)}/resolve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ outcome }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || "Could not resolve bet")
+      setChatEventNotice("Bet resolved.")
+      await refreshChatEvents()
+      await refreshCurrentPoints()
+    } catch (error) {
+      setChatEventError(error instanceof Error ? error.message : "Could not resolve bet")
+      await refreshChatEvents()
+    }
+  }
+
+  const rollbackPreviousBet = async () => {
+    if (!previousBetSettlement) return
+    setChatEventError("")
+    try {
+      const response = await fetch(
+        `/api/admin/chat-events/${encodeURIComponent(previousBetSettlement.id)}/rollback`,
+        { method: "POST" },
+      )
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || "Could not roll back bet")
+      setChatEventNotice("Bet settlement rolled back.")
+      await refreshChatEvents()
+      await refreshCurrentPoints()
+    } catch (error) {
+      setChatEventError(error instanceof Error ? error.message : "Could not roll back bet")
+      await refreshChatEvents()
     }
   }
 
@@ -3171,11 +5327,19 @@ useEffect(() => {
 	}
 
 	const deleteMessage = (id: string) => {
-	  // Client-side optimistic delete (server doesn't support yet)
-	  setChatMessages((prev) => prev.filter((m) => m.id !== id))
-	  if (socketRef.current?.connected) {
-		socketRef.current.emit("delete_message", { messageId: id })
-	  }
+	  if (!socketRef.current?.connected) {
+      setChatError("Chat is not connected. The message was not deleted.")
+      return
+    }
+		socketRef.current.emit(
+      "delete_message",
+      { messageId: id },
+      (result: { status?: string; message?: string }) => {
+        if (result?.status !== "ok") {
+          setChatError(result?.message || "The message could not be deleted.")
+        }
+      },
+    )
 	}
 
 	const insertEmoji = (emoji: string) => {
@@ -3187,12 +5351,42 @@ useEffect(() => {
     message: string,
     literalEmojis: string[] = [],
     messageUser?: string,
+    mentionRanks?: ChatMessage["mention_ranks"],
   ) => {
-	  const parts = message.split(/(:\w+:)/g)
+	  const parts = message.split(/(https?:\/\/[^\s<>"']+|www\.[^\s<>"']+|:\w+:|@[\w]+)/gi)
     const ownedEmojiNames = new Set(usableEmojis.map((emoji) => emoji.name))
 	  return parts.map((part, idx) => {
 		const emojiName = part.replace(/:/g, "")
 		const senderNowOwnsEmoji = messageUser === username && ownedEmojiNames.has(emojiName)
+    if (/^(https?:\/\/|www\.)/i.test(part)) {
+      const trailingPunctuation = part.match(/[.,!?;:)\]}]+$/)?.[0] ?? ""
+      const linkText = trailingPunctuation
+        ? part.slice(0, -trailingPunctuation.length)
+        : part
+      const href = linkText.toLowerCase().startsWith("www.")
+        ? `https://${linkText}`
+        : linkText
+      try {
+        const parsedUrl = new URL(href)
+        if (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") {
+          return (
+            <span key={idx}>
+              <a
+                href={parsedUrl.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-primary underline underline-offset-2"
+              >
+                {linkText}
+              </a>
+              {trailingPunctuation}
+            </span>
+          )
+        }
+      } catch {
+        return <span key={idx}>{part}</span>
+      }
+    }
 		if (
       emojiUrls[emojiName]
       && (!literalEmojis.includes(emojiName) || senderNowOwnsEmoji)
@@ -3206,7 +5400,25 @@ useEffect(() => {
 			/>
 		  )
 		} else if (part.startsWith("@")) {
-		  return <span key={idx} className="mention-tag">{part}</span>
+      const mentionedUsername = part.slice(1).toLowerCase()
+      const mentionRank = mentionRanks?.[mentionedUsername]
+      const onlineMention = Object.entries(onlineUserRanks).find(
+        ([onlineUsername]) => onlineUsername.toLowerCase() === mentionedUsername,
+      )?.[1]
+      const rankColor = mentionRank?.rank_color ?? onlineMention?.rank_color
+		  return (
+        <span
+          key={idx}
+          className="mention-tag"
+          style={{
+            backgroundColor: rankColor
+              ? `color-mix(in srgb, ${rankColor} 28%, transparent)`
+              : undefined,
+          }}
+        >
+          {part}
+        </span>
+      )
 		} else {
 		  return <span key={idx}>{part}</span>
 		}
@@ -3243,7 +5455,7 @@ useEffect(() => {
     }
   }
 
-  const submitPaidUse = async (action: string, formData: FormData) => {
+  const submitPaidUse = async (action: string, formData: FormData): Promise<PaidUseResult | null> => {
     const requestId = getPaidUseRequestId(action)
     formData.append("request_id", requestId)
     setActionError("")
@@ -3264,10 +5476,25 @@ useEffect(() => {
       }
       acceptPointBalance(result.points)
       clearPaidUseRequestId(action)
-      return true
+      return result
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Action could not be sent")
-      return false
+      return null
+    }
+  }
+
+  const saveFaceMemeArchive = async (archive: PendingFaceMemeArchive) => {
+    const renderedImage = await captureFaceMemeArchive(archive.toptext, archive.bottomtext)
+    const archiveForm = new FormData()
+    archiveForm.set("request_id", archive.request_id)
+    archiveForm.set("image", renderedImage, `${archive.request_id}.png`)
+    const response = await fetch("/api/facememe/archive", {
+      method: "POST",
+      body: archiveForm,
+    })
+    const result = await response.json().catch(() => null)
+    if (!response.ok || result?.status !== "ok") {
+      throw new Error(result?.message || `Facememe archive request failed (HTTP ${response.status})`)
     }
   }
 
@@ -3278,33 +5505,73 @@ useEffect(() => {
     setActionError("")
 	  const formData = new FormData()
 	  formData.append("user", username)
+    formData.append("meme_action_type", "facemememe")
 	  formData.append("top_text_facememe", faceMemeTop)
 	  formData.append("bottom_text_facememe", faceMemeBottom)
-    if (!await submitPaidUse("facemememe", formData)) return
+    const result = await submitPaidUse("facemememe", formData)
+    if (!result) return
+    if (result.facememe_archive) {
+      try {
+        await saveFaceMemeArchive(result.facememe_archive)
+      } catch (error) {
+        console.error("Facememe was sent, but its archive could not be saved:", error)
+        const detail = error instanceof Error ? error.message : "Unknown archive error"
+        setActionError(`Facememe was sent, but its archive could not be saved: ${detail}`)
+      }
+    }
 	  setFaceMemeTop("")
 	  setFaceMemeBottom("")
 	}
 
-	// NormalMeme
-	const handleNormalMemeSubmit = async (e: React.FormEvent) => {
+	// Image Meme
+	const handleImageMemeSubmit = async (e: React.FormEvent) => {
 	  e.preventDefault()
     if (isChatRestricted) return
     setActionError("")
-    if (normalMemeFile && !normalMemeFileData) {
+    if (imageMemeFile && !imageMemeFileData) {
       setActionError("Wait for the selected image to finish loading")
       return
     }
 	  const formData = new FormData()
 	  formData.append("user", username)
-    formData.append("image_normalmeme", normalMemeFileData || normalMemeImage)
-	  formData.append("top_text_normalmeme", normalMemeTop)
-	  formData.append("bottom_text_normalmeme", normalMemeBottom)
-    if (!await submitPaidUse("normalmeme", formData)) return
-	  setNormalMemeImage("")
-	  setNormalMemeFile(null)
-    setNormalMemeFileData(null)
-	  setNormalMemeTop("")
-	  setNormalMemeBottom("")
+    formData.append("meme_action_type", "normalmeme")
+    formData.append("image_normalmeme", imageMemeFileData || imageMemeImage)
+	  formData.append("top_text_normalmeme", imageMemeTop)
+	  formData.append("bottom_text_normalmeme", imageMemeBottom)
+    const result = await submitPaidUse("normalmeme", formData)
+    if (!result) return
+    if (result.normalmeme_archive) {
+      try {
+        const archive = result.normalmeme_archive
+        const renderedImage = await captureImageMemeArchive(
+          archive.image,
+          archive.toptext,
+          archive.bottomtext,
+        )
+        const archiveForm = new FormData()
+        archiveForm.set("request_id", archive.request_id)
+        archiveForm.set("image", renderedImage, `${archive.request_id}.png`)
+        const archiveResponse = await fetch("/api/imagememe/archive", {
+          method: "POST",
+          body: archiveForm,
+        })
+        const archiveResult = await archiveResponse.json().catch(() => null)
+        if (!archiveResponse.ok || archiveResult?.status !== "ok") {
+          throw new Error(
+            archiveResult?.message || `Image Meme archive request failed (HTTP ${archiveResponse.status})`,
+          )
+        }
+      } catch (error) {
+        console.error("Image Meme was sent, but its archive could not be saved:", error)
+        const detail = error instanceof Error ? error.message : "Unknown archive error"
+        setActionError(`Image Meme was sent, but its archive could not be saved: ${detail}`)
+      }
+    }
+	  setImageMemeImage("")
+	  setImageMemeFile(null)
+    setImageMemeFileData(null)
+	  setImageMemeTop("")
+	  setImageMemeBottom("")
 	}
 
 	// TTSMeme
@@ -3328,17 +5595,17 @@ useEffect(() => {
     const file = e.target.files?.[0]
     e.currentTarget.value = ""
     if (!file) return
-    setNormalMemeFile(file)
-    setNormalMemeFileData(null)
-    setNormalMemeImage("")
+    setImageMemeFile(file)
+    setImageMemeFileData(null)
+    setImageMemeImage("")
     const reader = new FileReader()
     reader.onload = (event) => {
       if (typeof event.target?.result === "string") {
-        setNormalMemeFileData(event.target.result)
+        setImageMemeFileData(event.target.result)
       }
     }
     reader.onerror = () => {
-      setNormalMemeFileData(null)
+      setImageMemeFileData(null)
       setActionError("The selected image could not be read")
     }
     reader.readAsDataURL(file)
@@ -3375,6 +5642,28 @@ useEffect(() => {
     )
 	};
 
+  const playRunningMeme = (assetId: string) => {
+    if (isChatRestricted) return
+    const socket = socketRef.current
+    if (!socket?.connected) {
+      setActionError("Running-meme request could not be sent. Check the chat connection and retry.")
+      return
+    }
+    setActionError("")
+    socket.emit(
+      "run_running_meme",
+      { asset_id: assetId, request_id: crypto.randomUUID() },
+      (result?: { status?: string; code?: string; message?: string; points?: number }) => {
+        if (result?.status !== "ok") {
+          if (typeof result?.points === "number") acceptPointBalance(result.points)
+          setActionError(result?.message || "Running-meme request could not be confirmed. Retry it.")
+          return
+        }
+        acceptPointBalance(result.points)
+      },
+    )
+  }
+
   const toggleSoundFavorite = async (sound: SoundAsset) => {
     setActionError("")
     try {
@@ -3391,6 +5680,25 @@ useEffect(() => {
     }
   }
 
+  const toggleRunningMemeFavorite = async (
+    asset: Pick<ShopAsset, "asset_id" | "name" | "favorite">,
+  ) => {
+    setShopError("")
+    try {
+      const response = await fetch("/api/running-memes/favorites", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ asset_id: asset.asset_id, favorite: !asset.favorite }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || "Could not update running-meme favorite")
+      setShopAssets(await fetchShopCatalog())
+      await refreshUsableRunningMemes()
+    } catch (error) {
+      setShopError(error instanceof Error ? error.message : "Could not update running-meme favorite")
+    }
+  }
+
   const previewShopSound = (sound: ShopAsset) => {
     previewAudioRef.current?.pause()
     const audio = new Audio(sound.url)
@@ -3402,7 +5710,10 @@ useEffect(() => {
     })
   }
 
-  const purchaseShopAsset = async (assetType: "sound" | "emoji" | "theme", asset: ShopAsset) => {
+  const purchaseShopAsset = async (
+    assetType: "sound" | "emoji" | "theme" | "running_meme",
+    asset: ShopAsset,
+  ) => {
     const requestKey = `${assetType}:${asset.asset_id}`
     let requestId = pendingShopRequestIds.current[requestKey]
     if (!requestId) {
@@ -3469,7 +5780,9 @@ useEffect(() => {
       setShopNotice(
         assetType === "theme"
           ? `${asset.title || asset.name} theme purchased.`
-          : `${asset.title || asset.name} added to your ${assetType === "sound" ? "soundboard" : "emojis"}.`,
+          : assetType === "running_meme"
+            ? `${asset.title || asset.name} running meme purchased.`
+            : `${asset.title || asset.name} added to your ${assetType === "sound" ? "soundboard" : "emojis"}.`,
       )
 
       try {
@@ -3482,6 +5795,7 @@ useEffect(() => {
           setActiveThemeId(accountTheme.selected_theme_id)
         } else {
           await refreshOwnedAssetLists()
+          if (assetType === "running_meme") await refreshUsableRunningMemes()
         }
       } catch (error) {
         setShopError(error instanceof Error ? error.message : "Purchased asset lists could not be refreshed")
@@ -3492,6 +5806,784 @@ useEffect(() => {
     } finally {
       setPurchasingAssetId(null)
     }
+  }
+
+  const pressShopButton = async () => {
+    if (buttonPressing) return
+
+    const requestKey = "button_press"
+    const storageKey = `ats-shop-purchase:${username}:${requestKey}`
+    let requestId = pendingShopRequestIds.current[requestKey]
+    if (!requestId) {
+      try {
+        requestId = sessionStorage.getItem(storageKey) || ""
+      } catch {
+        requestId = ""
+      }
+    }
+    if (!requestId) requestId = crypto.randomUUID()
+    pendingShopRequestIds.current[requestKey] = requestId
+    try {
+      sessionStorage.setItem(storageKey, requestId)
+    } catch {
+      // The in-memory request ID still protects retries during this page session.
+    }
+
+    setButtonPressing(true)
+    setShopError("")
+    setShopNotice("")
+    try {
+      const response = await fetch("/api/shop/button/press", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ request_id: requestId }),
+      })
+      const result = await response.json()
+      if (!response.ok || result.status !== "ok") {
+        if (!["button_press_pending", "point_action_pending"].includes(result.code)) {
+          delete pendingShopRequestIds.current[requestKey]
+          try {
+            sessionStorage.removeItem(storageKey)
+          } catch {
+            // Storage is optional; the backend remains authoritative.
+          }
+        }
+        throw new Error(result.message || "Button press could not be completed")
+      }
+
+      acceptPointBalance(result.points)
+      if (typeof result.rank === "string") setCurrentRank(result.rank)
+      if (result.usage_costs && typeof result.usage_costs === "object") {
+        setUsageCosts(result.usage_costs)
+      }
+      delete pendingShopRequestIds.current[requestKey]
+      try {
+        sessionStorage.removeItem(storageKey)
+      } catch {
+        // Storage is optional; the backend remains authoritative.
+      }
+    } catch (error) {
+      setShopError(error instanceof Error ? error.message : "Button press could not be completed")
+    } finally {
+      setButtonPressing(false)
+    }
+  }
+
+  const buttonAlreadyPressed = ["greawerling", "greawerling moderator"].includes(currentRank.toLowerCase())
+
+  const purchaseObsReward = async (
+    reward: ObsReward,
+    options: {
+      x_ratio?: number
+      y_ratio?: number
+      degrees?: number
+      video_slug?: string
+      preset_name?: string
+      filter_settings?: ObsFilterParameters
+    } = {},
+    expectedPrice = reward.price,
+  ) => {
+    const cameraStateAfterPurchase = reward.id === "camera_off"
+      ? false
+      : reward.id === "camera_on"
+        ? true
+        : null
+    const previousCameraState = obsCameraEnabled
+    if (cameraStateAfterPurchase !== null) setObsCameraEnabled(cameraStateAfterPurchase)
+
+    const filterKey = options.preset_name
+      ? `preset:${options.preset_name}`
+      : options.filter_settings
+        ? `manual:${JSON.stringify(options.filter_settings)}`
+        : ""
+    const requestKey = `obs:${reward.id}:${options.x_ratio ?? ""}:${options.y_ratio ?? ""}:${options.degrees ?? ""}:${options.video_slug ?? ""}${filterKey ? `:${filterKey}` : ""}`
+    let requestId = pendingShopRequestIds.current[requestKey]
+    if (!requestId) {
+      try {
+        requestId = sessionStorage.getItem(`ats-shop-purchase:${username}:${requestKey}`) || ""
+      } catch {
+        requestId = ""
+      }
+    }
+    if (!requestId) requestId = createRequestId()
+    pendingShopRequestIds.current[requestKey] = requestId
+    try {
+      sessionStorage.setItem(`ats-shop-purchase:${username}:${requestKey}`, requestId)
+    } catch {
+      // The in-memory request ID still protects retries during this page session.
+    }
+
+    setPurchasingAssetId(requestKey)
+    setObsRewardError("")
+    try {
+      const response = await fetch("/api/shop/obs/reward", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: reward.id,
+          expected_price: expectedPrice,
+          request_id: requestId,
+          ...options,
+        }),
+      })
+      const result = await response.json()
+      if (!response.ok || result.status !== "ok") {
+        if (cameraStateAfterPurchase !== null) setObsCameraEnabled(previousCameraState)
+        if (
+          response.status === 402
+          || result.code === "price_changed"
+          || result.code === "request_id_conflict"
+          || result.code === "action_unavailable"
+          || result.code === "obs_unavailable"
+          || result.code === "camera_filter_active"
+          || result.code === "camera_filter_busy"
+        ) {
+          delete pendingShopRequestIds.current[requestKey]
+          try {
+            sessionStorage.removeItem(`ats-shop-purchase:${username}:${requestKey}`)
+          } catch {
+            // Storage is optional; the backend remains authoritative.
+          }
+        }
+        if (result.code === "price_changed" || result.code === "action_unavailable" || result.code === "camera_filter_active") {
+          try {
+            setShopAssets(await fetchShopCatalog())
+          } catch (error) {
+            console.error("Updated OBS reward availability could not be loaded:", error)
+          }
+        }
+        throw new Error(result.message || "OBS reward could not be purchased")
+      }
+
+      acceptPointBalance(result.points)
+      if (["applied", "expired", "uncertain"].includes(result.execution_state)) {
+        delete pendingShopRequestIds.current[requestKey]
+        try {
+          sessionStorage.removeItem(`ats-shop-purchase:${username}:${requestKey}`)
+        } catch {
+          // Storage is optional; the backend remains authoritative.
+        }
+      }
+      try {
+        setShopAssets(await fetchShopCatalog())
+      } catch (error) {
+        console.error("OBS reward status could not be refreshed:", error)
+      }
+    } catch (error) {
+      if (cameraStateAfterPurchase !== null) setObsCameraEnabled(previousCameraState)
+      setObsRewardError(error instanceof Error ? error.message : "OBS reward could not be purchased")
+    } finally {
+      setPurchasingAssetId(null)
+    }
+  }
+
+  const purchaseJumpscareReward = async (reward: ObsReward, presetName?: string) => {
+    const expectedPrice = presetName
+      ? reward.preset_price ?? reward.price
+      : reward.custom_price ?? reward.price
+    if (presetName) {
+      if (!shopAssets.jumpscare_presets.some((preset) => preset.name === presetName)) {
+        setObsRewardError("Choose an available saved jumpscare.")
+        return
+      }
+    } else if ((!jumpscarePhotoFile && !jumpscarePhotoUrl.trim()) || (jumpscarePhotoFile && jumpscarePhotoUrl.trim())) {
+      setObsRewardError("Choose a photo file or enter an image URL.")
+      return
+    }
+    const requestId = createRequestId()
+    pendingJumpscarePurchases.current += 1
+    setObsRewardError("")
+    try {
+      const formData = new FormData()
+      formData.set("request_id", requestId)
+      formData.set("expected_price", String(expectedPrice))
+      if (presetName) formData.set("preset_name", presetName)
+      else if (jumpscarePhotoFile) formData.set("file", jumpscarePhotoFile)
+      else formData.set("source_url", jumpscarePhotoUrl.trim())
+      const response = await fetch("/api/shop/obs/jumpscare", {
+        method: "POST",
+        body: formData,
+      })
+      const result = await response.json()
+      if (!response.ok || result.status !== "ok") {
+        throw new Error(result.message || "Jumpscare reward could not be purchased")
+      }
+      acceptPointBalance(result.points)
+    } catch (error) {
+      setObsRewardError(error instanceof Error ? error.message : "Jumpscare reward could not be purchased")
+    } finally {
+      pendingJumpscarePurchases.current -= 1
+      if (pendingJumpscarePurchases.current === 0) {
+        await refreshCurrentPoints()
+      }
+    }
+  }
+
+  const renderObsRewardControls = (category: "camera" | "jumpscare" | "video") => {
+    const pendingCameraPowerAction = purchasingAssetId?.startsWith("obs:camera_off:")
+      ? "Turning off"
+      : purchasingAssetId?.startsWith("obs:camera_on:")
+        ? "Turning on"
+        : null
+    const rewardInfoClass = "flex min-h-5 items-center justify-between text-xs font-medium text-foreground"
+    const selectedCameraRewardId = obsCameraAction === "zoom"
+      ? "resize"
+      : obsCameraAction === "flip"
+        ? obsFlipDirection === "horizontal" ? "flip_horizontal" : "flip_vertical"
+        : obsCameraAction === "rotate"
+          ? "rotate"
+          : obsCameraAction === "power"
+            ? obsCameraEnabled === null ? null : obsCameraEnabled ? "camera_off" : "camera_on"
+            : "camera_filter"
+    return (
+    <ScrollArea className="h-full min-h-0 flex-1 [&>[data-radix-scroll-area-viewport]>div]:h-full">
+      <div
+        className="flex h-full min-h-0 flex-col gap-2"
+        data-testid={
+          category === "camera"
+            ? "chaos-obs-rewards"
+            : category === "jumpscare"
+              ? "chaos-jumpscare-rewards"
+              : "chaos-obs-videos"
+        }
+      >
+        {obsRewardError && <p role="alert" className="text-xs text-destructive">{obsRewardError}</p>}
+        {category === "camera" && (
+          <label className="block space-y-1 text-xs">
+            <span>Camera action</span>
+            <select
+              aria-label="OBS camera action"
+              value={obsCameraAction}
+              onChange={(event) => setObsCameraAction(event.target.value as typeof obsCameraAction)}
+              className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs sm:h-8"
+            >
+              <option value="zoom">Zoom</option>
+              <option value="flip">Flip</option>
+              <option value="rotate">Rotate</option>
+              <option value="power">Turn on/off</option>
+              <option value="filter">Filter</option>
+            </select>
+          </label>
+        )}
+        {shopAssets.obs_rewards.filter((reward) =>
+          category === "camera"
+          && reward.id === selectedCameraRewardId
+          && !["camera_filter", "jumpscare", "video_show", "video_hide", "video_show_all", "video_hide_all"].includes(reward.id),
+        ).map((reward) => {
+          const ratio = Number(obsZoomRatio)
+          const minimumRatio = obsZoomAxis === "x" ? reward.minimum_x_ratio : reward.minimum_y_ratio
+          const maximumRatio = obsZoomAxis === "x" ? reward.maximum_x_ratio : reward.maximum_y_ratio
+          const widthRatio = obsZoomAxis === "x" ? ratio : 1
+          const heightRatio = obsZoomAxis === "y" ? ratio : 1
+          const degrees = Number(obsRotationDegrees)
+          const requestKey = `obs:${reward.id}:${reward.id === "resize" ? widthRatio : ""}:${reward.id === "resize" ? heightRatio : ""}:${reward.id === "rotate" ? obsRotationDegrees : ""}:`
+          const options = reward.id === "resize"
+            ? { x_ratio: widthRatio, y_ratio: heightRatio }
+            : reward.id === "rotate"
+              ? { degrees }
+              : {}
+          const optionsValid = reward.id === "resize"
+            ? Number.isFinite(widthRatio)
+              && ratio >= minimumRatio
+              && ratio <= maximumRatio
+            : reward.id !== "rotate" || [90, 180, 270].includes(degrees)
+          const isCameraPowerReward = reward.id === "camera_off" || reward.id === "camera_on"
+          const isPurchasing = purchasingAssetId === requestKey
+            || (isCameraPowerReward && cameraPowerPurchasePending)
+          return (
+            <div key={reward.id} className="flex min-h-0 flex-1 flex-col gap-2">
+              {reward.id === "resize" && (
+                <>
+                  <label className="block space-y-1 text-xs">
+                    <span>Zoom by</span>
+                    <select
+                      aria-label="OBS camera zoom dimension"
+                      value={obsZoomAxis}
+                      onChange={(event) => setObsZoomAxis(event.target.value as "x" | "y")}
+                      className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs sm:h-8"
+                    >
+                      <option value="x">Width</option>
+                      <option value="y">Height</option>
+                    </select>
+                  </label>
+                  <label className="block space-y-1 text-xs">
+                    <span>Ratio (0.5–5×)</span>
+                    <Input
+                      aria-label={`OBS camera ${obsZoomAxis === "x" ? "width" : "height"} ratio`}
+                      type="number"
+                      min={minimumRatio}
+                      max={maximumRatio}
+                      step={0.1}
+                      value={obsZoomRatio}
+                      onChange={(event) => setObsZoomRatio(event.target.value)}
+                      onBlur={(event) => {
+                        const value = Number(event.currentTarget.value)
+                        if (Number.isFinite(value) && value >= minimumRatio && value <= maximumRatio) {
+                          setObsZoomRatio(value.toFixed(1))
+                        }
+                      }}
+                    />
+                  </label>
+                </>
+              )}
+              {["flip_horizontal", "flip_vertical"].includes(reward.id) && (
+                <label className="block space-y-1 text-xs">
+                  <span>Direction</span>
+                  <select
+                    aria-label="OBS camera flip direction"
+                    value={obsFlipDirection}
+                    onChange={(event) => setObsFlipDirection(event.target.value as "horizontal" | "vertical")}
+                    className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs sm:h-8"
+                  >
+                    <option value="horizontal">Horizontal</option>
+                    <option value="vertical">Vertical</option>
+                  </select>
+                </label>
+              )}
+              {reward.id === "rotate" && (
+                <label className="block space-y-1 text-xs">
+                  <span>Rotation</span>
+                  <select
+                    aria-label="OBS camera rotation"
+                    value={obsRotationDegrees}
+                    onChange={(event) => setObsRotationDegrees(event.target.value)}
+                    className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                  >
+                    <option value="90">90°</option>
+                    <option value="180">180°</option>
+                    <option value="270">270°</option>
+                  </select>
+                </label>
+              )}
+              <div className={rewardInfoClass} aria-live={isCameraPowerReward ? "polite" : undefined}>
+                <span>
+                  {isCameraPowerReward
+                    ? pendingCameraPowerAction ?? (reward.id === "camera_off" ? "Turn off" : "Turn on")
+                    : ""}
+                </span>
+                <span>
+                  {reward.status !== "available"
+                    ? "Unavailable"
+                    : reward.duration_seconds === null
+                      ? ""
+                      : `${reward.duration_seconds}s`}
+                </span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                className="mt-auto h-7 w-full text-xs sm:h-8 sm:text-sm"
+                aria-label={
+                  isCameraPowerReward && pendingCameraPowerAction
+                    ? `${pendingCameraPowerAction} camera`
+                    : `Purchase ${reward.id.replace(/_/g, " ")} for ${reward.price} points`
+                }
+                disabled={
+                  reward.status !== "available"
+                  || !optionsValid
+                  || currentPoints === null
+                  || currentPoints < reward.price
+                  || purchasingAssetId === requestKey
+                  || (isCameraPowerReward && cameraPowerPurchasePending)
+                }
+                onClick={() => void purchaseObsReward(reward, options)}
+              >
+                {isPurchasing
+                  ? "Submitting..."
+                  : reward.status === "unavailable"
+                    ? "Unavailable"
+                    : `${reward.price}❖`}
+              </Button>
+            </div>
+          )
+        })}
+        {category === "camera"
+          && !shopAssets.obs_rewards.some((reward) => reward.id === selectedCameraRewardId)
+          && (
+          <p className="py-4 text-center text-xs text-muted-foreground">
+            {obsCameraAction === "power" && obsCameraEnabled === null
+              ? "Camera status unavailable."
+              : "OBS rewards are not available."}
+          </p>
+          )}
+        {category === "camera" && obsCameraAction === "filter" && shopAssets.obs_rewards.find((reward) => reward.id === "camera_filter") && (() => {
+          const reward = shopAssets.obs_rewards.find((item) => item.id === "camera_filter")!
+          const selectedPrice = obsFilterMode === "preset"
+            ? reward.preset_price ?? reward.price
+            : reward.custom_price ?? reward.price
+          const selectedPreset = shopAssets.obs_filter_presets.find(
+            (preset) => preset.name === selectedObsFilterPreset,
+          )
+          const filterSettings = obsFilterMode === "manual"
+            ? obsFilterManual
+            : selectedPreset?.settings ?? DEFAULT_OBS_FILTER_PARAMETERS
+          const validSettings = Object.entries(filterSettings).every(([key, value]) => {
+            if (key === "color" || key === "color_add") {
+              return typeof value === "string" && /^#[0-9A-Fa-f]{6}$/.test(value)
+            }
+            const ranges: Record<string, [number, number]> = {
+              gamma: [-3, 3],
+              contrast: [-4, 4],
+              brightness: [-1, 1],
+              saturation: [-1, 5],
+              hue_shift: [-180, 180],
+              opacity: [0, 1],
+            }
+            const range = ranges[key]
+            return typeof value === "number"
+              && Boolean(range)
+              && Number.isFinite(value)
+              && value >= range[0]
+              && value <= range[1]
+          })
+          const requestKey = `obs:camera_filter:::::${obsFilterMode === "preset" ? `preset:${selectedObsFilterPreset}` : `manual:${JSON.stringify(obsFilterManual)}`}`
+          return (
+            <div className="flex min-h-0 flex-1 flex-col gap-2" data-testid="obs-camera-filter">
+              <label className="block space-y-1 text-xs">
+                <span>Filter</span>
+                <select
+                  aria-label="Camera filter mode"
+                  value={obsFilterMode}
+                  onChange={(event) => setObsFilterMode(event.target.value as "preset" | "manual")}
+                  className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs sm:h-8"
+                >
+                  <option value="preset">Preset</option>
+                  <option value="manual">Manual</option>
+                </select>
+              </label>
+              {obsFilterMode === "preset" ? (
+                <label className="block space-y-1 text-xs">
+                  <span>Preset</span>
+                  <select
+                    aria-label="Camera filter preset"
+                    value={selectedObsFilterPreset}
+                    onChange={(event) => setSelectedObsFilterPreset(event.target.value)}
+                    className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs sm:h-8"
+                  >
+                    {shopAssets.obs_filter_presets.map((preset) => (
+                      <option key={preset.name} value={preset.name}>{preset.name}</option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <ObsFilterFields
+                  value={obsFilterManual}
+                  onChange={setObsFilterManual}
+                  ariaPrefix="Camera filter"
+                />
+              )}
+              <div className="space-y-1">
+                <span className="text-xs font-medium">Preview</span>
+                <canvas
+                  ref={setObsFilterPreviewCanvas}
+                  aria-label="Camera filter preview using the supplied image"
+                  className="w-full rounded border"
+                />
+                {obsFilterPreviewError && (
+                  <p role="alert" className="text-xs text-destructive">{obsFilterPreviewError}</p>
+                )}
+              </div>
+              <div className={rewardInfoClass}>
+                <span />
+                <span>
+                  {reward.status !== "available" || selectedPrice < 0
+                    ? "Unavailable"
+                    : `${reward.duration_seconds}s`}
+                </span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                className="mt-auto h-7 w-full text-xs sm:h-8 sm:text-sm"
+                aria-label={`Purchase camera filter for ${selectedPrice} points`}
+                disabled={
+                  reward.status !== "available"
+                  || (obsFilterMode === "preset" && !selectedPreset)
+                  || !validSettings
+                  || currentPoints === null
+                  || currentPoints < selectedPrice
+                  || purchasingAssetId === requestKey
+                  || selectedPrice < 0
+                }
+                onClick={() => void purchaseObsReward(
+                  reward,
+                  obsFilterMode === "preset"
+                    ? { preset_name: selectedObsFilterPreset }
+                    : { filter_settings: obsFilterManual },
+                  selectedPrice,
+                )}
+              >
+                {purchasingAssetId === requestKey
+                  ? "Submitting..."
+                  : reward.status === "unavailable" || selectedPrice < 0
+                    ? "Unavailable"
+                    : `${selectedPrice}❖`}
+              </Button>
+            </div>
+          )
+        })()}
+        {category === "jumpscare" && shopAssets.obs_rewards.find((reward) => reward.id === "jumpscare") && (() => {
+          const reward = shopAssets.obs_rewards.find((item) => item.id === "jumpscare")!
+          const selectedPrice = jumpscareMode === "select"
+            ? reward.preset_price ?? reward.price
+            : reward.custom_price ?? reward.price
+          const hasPhoto = jumpscareMode === "select"
+            ? shopAssets.jumpscare_presets.some((preset) => preset.name === selectedJumpscarePreset)
+            : Boolean(jumpscarePhotoFile) !== Boolean(jumpscarePhotoUrl.trim())
+          return (
+            <div className="flex min-h-0 flex-1 flex-col gap-2">
+              <label className="block space-y-1 text-xs">
+                <span>Jumpscare</span>
+                <select
+                  aria-label="Jumpscare"
+                  value={jumpscareMode}
+                  onChange={(event) => setJumpscareMode(event.target.value as "select" | "custom")}
+                  className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs sm:h-8"
+                >
+                  <option value="select">Select</option>
+                  <option value="custom">Custom</option>
+                </select>
+              </label>
+              {jumpscareMode === "select" ? (
+                <label className="block space-y-1 text-xs">
+                  <span>Select</span>
+                  <select
+                    aria-label="Select jumpscare"
+                    value={selectedJumpscarePreset}
+                    onChange={(event) => setSelectedJumpscarePreset(event.target.value)}
+                    className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs sm:h-8"
+                  >
+                    <option value="">Select</option>
+                    {shopAssets.jumpscare_presets.map((preset) => (
+                      <option key={preset.name} value={preset.name}>{preset.name}</option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <div className="w-full min-w-0 overflow-hidden">
+                  <label className="mb-1 block text-xs font-medium">Image</label>
+                  <div className="flex w-full min-w-0 gap-2">
+                    <Input
+                      type="url"
+                      aria-label="Jumpscare photo URL"
+                      placeholder="URL..."
+                      value={jumpscarePhotoUrl}
+                      className="h-7 flex-1 text-xs sm:h-8 sm:text-sm"
+                      onChange={(event) => {
+                        setJumpscarePhotoUrl(event.target.value)
+                        if (event.target.value) {
+                          setJumpscarePhotoFile(null)
+                          if (jumpscarePhotoInputRef.current) jumpscarePhotoInputRef.current.value = ""
+                        }
+                      }}
+                    />
+                    <div className="relative">
+                      <Input
+                        ref={jumpscarePhotoInputRef}
+                        type="file"
+                        accept="image/jpeg,image/png,image/gif,image/webp,image/bmp"
+                        aria-label="Jumpscare photo file"
+                        className="hidden"
+                        onChange={(event) => {
+                          const file = event.currentTarget.files?.[0] ?? null
+                          event.currentTarget.value = ""
+                          setJumpscarePhotoFile(file)
+                          if (file) setJumpscarePhotoUrl("")
+                        }}
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        aria-label="Choose jumpscare photo file"
+                        className="h-7 w-7 bg-transparent sm:h-8 sm:w-8"
+                        onClick={() => jumpscarePhotoInputRef.current?.click()}
+                      >
+                        <Upload className="h-3 w-3" />
+                      </Button>
+                    </div>
+                  </div>
+                  {jumpscarePhotoFile && (
+                    <div className="mt-1 flex w-full min-w-0 items-center gap-2 overflow-hidden text-xs">
+                      <p className="min-w-0 flex-1 truncate text-muted-foreground">
+                        {jumpscarePhotoFile.name.length > 32
+                          ? `${jumpscarePhotoFile.name.slice(0, 29)}...`
+                          : jumpscarePhotoFile.name}
+                      </p>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 shrink-0 px-2 sm:h-8"
+                        onClick={() => setJumpscarePhotoFile(null)}
+                      >
+                        Clear file
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
+              {(reward.status !== "available" || selectedPrice < 0) && (
+                <div className={rewardInfoClass}>
+                  <span />
+                  <span>Unavailable</span>
+                </div>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                className="mt-auto h-7 w-full text-xs sm:h-8 sm:text-sm"
+                aria-label={`Purchase jumpscare for ${selectedPrice} points`}
+                disabled={
+                  reward.status !== "available"
+                  || !hasPhoto
+                  || currentPoints === null
+                  || currentPoints < selectedPrice
+                  || selectedPrice < 0
+                }
+                onClick={() => void purchaseJumpscareReward(
+                  reward,
+                  jumpscareMode === "select" ? selectedJumpscarePreset : undefined,
+                )}
+              >
+                {reward.status === "unavailable" || selectedPrice < 0
+                  ? "Unavailable"
+                  : `${selectedPrice}❖`}
+              </Button>
+            </div>
+          )
+        })()}
+        {category === "video" && (
+          <section className="flex min-h-0 flex-1 flex-col gap-2">
+            {(() => {
+              const videos = shopAssets.obs_videos
+              if (videos.length === 0) {
+                return (
+                  <p className="py-2 text-center text-xs text-muted-foreground">
+                    No OBS videos are available.
+                  </p>
+                )
+              }
+              const isAll = selectedObsVideoSlug === "__all__"
+              const video = shopAssets.obs_videos.find((item) => item.slug === selectedObsVideoSlug)
+                ?? videos[0]
+              const visibilityKnown = isAll
+                ? videos.every((item) => typeof item.visible === "boolean")
+                : typeof video?.visible === "boolean"
+              const allVisible = videos.every((item) => item.visible === true)
+              const noneVisible = videos.every((item) => item.visible === false)
+              const showAllReward = shopAssets.obs_rewards.find((item) => item.id === "video_show_all")
+              const hideAllReward = shopAssets.obs_rewards.find((item) => item.id === "video_hide_all")
+              const showAllRequestKey = showAllReward ? `obs:${showAllReward.id}::::all` : ""
+              const hideAllRequestKey = hideAllReward ? `obs:${hideAllReward.id}::::all` : ""
+              if (!isAll && !video) return null
+              const action = video?.visible === true ? "Hide" : "Show"
+              const reward = isAll
+                ? null
+                : shopAssets.obs_rewards.find((item) => item.id === (video?.visible ? "video_hide" : "video_show"))
+              if (!isAll && !reward) return null
+              const requestKey = reward ? `obs:${reward.id}::::${video?.slug}` : ""
+              return (
+                <div className="flex min-h-0 flex-1 flex-col gap-2">
+                  <label className="block space-y-1 text-xs">
+                    <span>Video</span>
+                    <select
+                      aria-label="OBS video"
+                      value={isAll ? "__all__" : video?.slug ?? ""}
+                      onChange={(event) => setSelectedObsVideoSlug(event.target.value)}
+                      className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs sm:h-8"
+                    >
+                      <option value="__all__">All</option>
+                      {videos.map((option) => (
+                        <option key={option.slug} value={option.slug}>{option.display_name}</option>
+                      ))}
+                    </select>
+                  </label>
+                  {isAll ? (
+                    <div className="mt-auto flex gap-2">
+                      {!allVisible && showAllReward && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-7 flex-1 text-xs sm:h-8"
+                          aria-label={`Show all videos for ${showAllReward.price} points`}
+                          disabled={
+                            !visibilityKnown
+                            || showAllReward.status !== "available"
+                            || currentPoints === null
+                            || currentPoints < showAllReward.price
+                            || purchasingAssetId === showAllRequestKey
+                          }
+                          onClick={() => void purchaseObsReward(showAllReward, {})}
+                        >
+                          {purchasingAssetId === showAllRequestKey
+                            ? "Submitting..."
+                            : showAllReward.status === "unavailable"
+                              ? "Unavailable"
+                              : `Show all · ${showAllReward.price}❖`}
+                        </Button>
+                      )}
+                      {!noneVisible && hideAllReward && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-7 flex-1 text-xs sm:h-8"
+                          aria-label={`Hide all videos for ${hideAllReward.price} points`}
+                          disabled={
+                            !visibilityKnown
+                            || hideAllReward.status !== "available"
+                            || currentPoints === null
+                            || currentPoints < hideAllReward.price
+                            || purchasingAssetId === hideAllRequestKey
+                          }
+                          onClick={() => void purchaseObsReward(hideAllReward, {})}
+                        >
+                          {purchasingAssetId === hideAllRequestKey
+                            ? "Submitting..."
+                            : hideAllReward.status === "unavailable"
+                              ? "Unavailable"
+                              : `Hide all · ${hideAllReward.price}❖`}
+                        </Button>
+                      )}
+                    </div>
+                  ) : (
+                    reward && video && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="mt-auto h-7 w-full text-xs sm:h-8"
+                        aria-label={
+                          visibilityKnown
+                            ? `${action} ${video.display_name} for ${reward.price} points`
+                            : `${video.display_name} visibility unavailable`
+                        }
+                        disabled={
+                          !visibilityKnown
+                          || reward.status !== "available"
+                          || currentPoints === null
+                          || currentPoints < reward.price
+                          || purchasingAssetId === requestKey
+                        }
+                        onClick={() => void purchaseObsReward(reward, { video_slug: video.slug })}
+                      >
+                        {!visibilityKnown
+                          ? "Unavailable"
+                          : purchasingAssetId === requestKey
+                            ? "Submitting..."
+                            : reward.status === "unavailable"
+                              ? "Unavailable"
+                              : `${action} · ${reward.price}❖`}
+                      </Button>
+                    )
+                  )}
+                </div>
+              )
+            })()}
+          </section>
+        )}
+      </div>
+    </ScrollArea>
+    )
   }
 
   const submitAssetProposal = async (event: React.FormEvent<HTMLFormElement>, assetType: "emoji" | "sound") => {
@@ -3570,6 +6662,9 @@ useEffect(() => {
     )
   }
 
+  const selectedChatEvent =
+    chatEvents.find((event) => event.id === selectedChatEventId) ?? chatEvents[0] ?? null
+
 if (!sessionRestored) {
   return (
     <div className="min-h-screen gradient-bg flex items-center justify-center p-4">
@@ -3608,7 +6703,7 @@ if (!username) {
                 autoComplete="username"
                 value={usernameInput}
                 onChange={(event) => setUsernameInput(event.target.value)}
-                className="text-lg"
+                  className="h-8 text-lg"
                 required
               />
               <label className="sr-only" htmlFor="login-password">Password</label>
@@ -3621,9 +6716,9 @@ if (!username) {
                 autoComplete="current-password"
                 value={passwordInput}
                 onChange={(event) => setPasswordInput(event.target.value)}
-                className="text-lg"
+                className="h-8 text-lg"
               />
-              <Button type="submit" className="w-full" size="lg">
+              <Button type="submit" className="w-full h-8" size="lg">
                 Login
               </Button>
             </form>}
@@ -3633,7 +6728,7 @@ if (!username) {
                 <Button
                   type="button"
                   variant="outline"
-                  className="flex-1"
+                  className="flex-1 h-8"
                   onClick={() => {
                     setRegistrationUsername((current) => current || usernameInput)
                     setShowRegistrationForm(true)
@@ -3645,7 +6740,7 @@ if (!username) {
                 <Button
                   type="button"
                   variant="outline"
-                  className="flex-1"
+                  className="flex-1 h-8"
                   onClick={() => {
                     setPasswordResetUsername(usernameInput || registrationUsername)
                     setShowRegistrationForm(false)
@@ -3674,7 +6769,7 @@ if (!username) {
                   autoComplete="username"
                   value={registrationUsername}
                   onChange={(event) => setRegistrationUsername(event.target.value)}
-                  className="text-lg"
+                  className="h-8 text-lg"
                   required
                 />
                 <Input
@@ -3683,7 +6778,7 @@ if (!username) {
                   placeholder="Email address"
                   value={emailInput}
                   onChange={(event) => setEmailInput(event.target.value)}
-                  className="text-lg"
+                  className="h-8 text-lg"
                   autoComplete="email"
                   required
                 />
@@ -3694,7 +6789,7 @@ if (!username) {
                   placeholder="Create password"
                   value={registrationPassword}
                   onChange={(event) => setRegistrationPassword(event.target.value)}
-                  className="text-lg"
+                  className="h-8 text-lg"
                   autoComplete="new-password"
                   required
                 />
@@ -3704,18 +6799,18 @@ if (!username) {
                   placeholder="Confirm password"
                   value={passwordConfirmation}
                   onChange={(event) => setPasswordConfirmation(event.target.value)}
-                  className="text-lg"
+                  className="h-8 text-lg"
                   autoComplete="new-password"
                   required
                 />
-                <Button type="submit" className="w-full" size="lg">
+                <Button type="submit" className="w-full h-8" size="lg">
                   Register
                 </Button>
                 </form>
                 <Button
                   type="button"
                   variant="outline"
-                  className="w-full"
+                  className="w-full h-8"
                   onClick={() => {
                     setShowRegistrationForm(false)
                     setAuthError("")
@@ -3763,7 +6858,7 @@ if (!username) {
                       setResetPasswordConfirmation("")
                       setResetEmailInput("")
                     }}
-                    className="text-lg"
+                    className="h-8 text-lg"
                     required
                   />
                   {passwordResetAccount && (
@@ -3776,7 +6871,7 @@ if (!username) {
                         autoComplete="email"
                         value={resetEmailInput}
                         onChange={(event) => setResetEmailInput(event.target.value)}
-                        className="text-lg"
+                        className="h-8 text-lg"
                         required
                       />
                     ) : (
@@ -3789,7 +6884,7 @@ if (!username) {
                           autoComplete="new-password"
                           value={resetPasswordInput}
                           onChange={(event) => setResetPasswordInput(event.target.value)}
-                          className="text-lg"
+                          className="h-8 text-lg"
                           required
                         />
                         <Input
@@ -3800,13 +6895,13 @@ if (!username) {
                           autoComplete="new-password"
                           value={resetPasswordConfirmation}
                           onChange={(event) => setResetPasswordConfirmation(event.target.value)}
-                          className="text-lg"
+                          className="h-8 text-lg"
                           required
                         />
                       </>
                     )
                   )}
-                  <Button type="submit" className="w-full" size="lg">
+                  <Button type="submit" className="w-full h-8" size="lg">
                     {passwordResetAccount
                       ? passwordResetAccount.recoveryType === "email"
                         ? "Change email"
@@ -3817,7 +6912,7 @@ if (!username) {
                 <Button
                   type="button"
                   variant="outline"
-                  className="w-full"
+                  className="w-full h-8"
                   onClick={() => {
                     setPasswordResetMode(false)
                     setAuthError("")
@@ -3842,6 +6937,7 @@ if (!username) {
   // ----------------------------
   return (
     <div
+      data-standard-control-sizing
       data-chat-only={isChatOnly}
       className="relative isolate min-h-screen gradient-bg p-2 sm:p-4"
       style={{ background: activeTheme.primary_color }}
@@ -3877,6 +6973,7 @@ if (!username) {
                   type="button"
                   variant="outline"
                   size="icon"
+                  data-control-size-exempt
                   className="absolute right-0 top-0 bg-transparent"
                   aria-label="Choose theme"
                   title="Choose theme"
@@ -3888,7 +6985,7 @@ if (!username) {
                 <div>
                   <h2 className="text-sm font-semibold">Choose a theme</h2>
                 </div>
-                <div className="grid max-h-64 grid-cols-[repeat(5,2.25rem)] justify-center gap-1.5 overflow-y-auto">
+                <div className="grid max-h-64 grid-cols-[repeat(5,2.25rem)] justify-center gap-1.5 overflow-y-auto scrollbar-outset">
                   {themeOptions.filter((themeOption) => themeOption.owned).map((themeOption) => (
                     <button
                       key={themeOption.asset_id}
@@ -3949,13 +7046,35 @@ if (!username) {
               </Button>
             </div>
             <div className="text-xs text-muted-foreground" aria-live="polite">
-              {currentPoints !== null
-                ? `${currentPoints}❖`
-                : pointsLoading
-                  ? "Loading ❖..."
-                  : pointsError
-                    ? "❖ unavailable"
-                    : ""}
+              <span className="relative inline-block">
+                {currentPoints !== null
+                  ? `${currentPoints}❖`
+                  : pointsLoading
+                    ? "Loading ❖..."
+                    : pointsError
+                      ? "❖ unavailable"
+                      : ""}
+                {pointAnimations.map((animation) => (
+                  <span
+                    key={animation.id}
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute left-full top-0 z-10 ml-2 whitespace-nowrap font-semibold ${
+                      animation.amount > 0
+                        ? "point-gain-animation text-emerald-500"
+                        : "point-loss-animation text-red-500"
+                    }`}
+                    onAnimationEnd={() => {
+                      setPointAnimations((current) =>
+                        current.filter((item) => item.id !== animation.id),
+                      )
+                    }}
+                  >
+                    {animation.amount > 0
+                      ? `+${animation.amount}`
+                      : `-${Math.abs(animation.amount)}`}
+                  </span>
+                ))}
+              </span>
             </div>
           </div>
           {logoutError && <p role="alert" className="mt-2 text-sm text-destructive">{logoutError}</p>}
@@ -3964,28 +7083,67 @@ if (!username) {
         <div data-chat-layout className="relative flex flex-col md:grid md:grid-cols-1 lg:grid lg:grid-cols-[repeat(auto-fit,320px)] gap-3 sm:gap-4 lg:items-start lg:justify-center">
           {/* --- Left Column: Send Chaos --- */}
           <div className="relative z-10 order-1 md:order-1 lg:order-3">
-            <Card className={`card-hover relative flex flex-col h-auto max-h-[80dvh] overflow-hidden lg:h-[calc(100dvh_-_18rem)] lg:max-h-none lg:overflow-visible lg:!transition-[transform,box-shadow] ${isChatRestricted ? "opacity-60 grayscale" : ""}`}>
+            <Card className={`card-hover relative flex flex-col h-[780px] max-h-[120dvh] overflow-hidden md:h-[975px] lg:h-[calc(100dvh_-_18rem)] lg:max-h-none lg:overflow-visible lg:!transition-[transform,box-shadow] ${isChatRestricted ? "opacity-60 grayscale" : ""}`}>
               <CardHeader className="pb-2 sm:pb-3 flex-shrink-0">
-                <CardTitle className="text-base sm:text-lg">Send Your Chaos</CardTitle>
-                <CardDescription className="text-xs">Choose your weapon</CardDescription>
+                <CardTitle className="text-base sm:text-lg">Annoy the Streamer</CardTitle>
+                <CardDescription className="text-xs">Make it unwatchable</CardDescription>
               </CardHeader>
               <fieldset
                 disabled={isChatRestricted}
-                className="min-h-0 min-w-0 flex-1 overflow-y-auto border-0 p-3 sm:p-6 lg:overflow-hidden disabled:pointer-events-none"
+                className="min-h-0 min-w-0 flex-1 overflow-y-auto scrollbar-outset border-0 p-3 sm:p-6 lg:overflow-hidden disabled:pointer-events-none"
               >
-                <Tabs value={activeTab} onValueChange={setActiveTab} className="flex flex-col lg:h-full">
-                  <TabsList data-columns="4" className="joined-tabs grid w-full grid-cols-4 mb-3 sm:mb-4 h-8 sm:h-10 flex-shrink-0">
-                    <TabsTrigger value="facememe" className="gap-1 text-[10px] sm:text-xs px-1">
-                      <MessageSquare className="h-3 w-3" /> <span className="hidden sm:inline">Face</span>
+                <Tabs
+                  value={activeTab}
+                  onValueChange={(value) => {
+                    setActiveTab(value)
+                    if (value === "obs_videos") {
+                      setShopError("")
+                      void fetchShopCatalog()
+                        .then(setShopAssets)
+                        .catch((error) => {
+                          setShopError(
+                            error instanceof Error ? error.message : "Could not load the Point Shop",
+                          )
+                          console.error("Could not refresh OBS videos:", error)
+                        })
+                    }
+                  }}
+                  className="flex h-full min-h-0 flex-col"
+                >
+                  <TabsList data-columns="3" className="joined-tabs flex w-full flex-wrap justify-center mb-3 sm:mb-4 h-auto flex-shrink-0">
+                    <TabsTrigger value="facememe" className="basis-1/3 gap-1 text-[10px] sm:text-xs px-1">
+                      <MessageSquare className="h-3 w-3" /> <span>Face</span>
                     </TabsTrigger>
-                    <TabsTrigger value="normalmeme" className="gap-1 text-[10px] sm:text-xs px-1">
-                      <ImageIcon className="h-3 w-3" /> <span className="hidden sm:inline">Image</span>
+                    <TabsTrigger value="imagememe" className="basis-1/3 gap-1 text-[10px] sm:text-xs px-1">
+                      <ImageIcon className="h-3 w-3" /> <span>Image</span>
                     </TabsTrigger>
-                    <TabsTrigger value="tts" className="gap-1 text-[10px] sm:text-xs px-1">
-                      <Mic className="h-3 w-3" /> <span className="hidden sm:inline">TTS</span>
+                    {username && (
+                      <TabsTrigger value="jumpscare" className="basis-1/3 gap-1 text-[10px] sm:text-xs px-1">
+                        <ImageIcon className="h-3 w-3" />
+                        <span>Jumpscare</span>
+                      </TabsTrigger>
+                    )}
+                    <TabsTrigger value="soundboard" className="basis-1/3 gap-1 text-[10px] sm:text-xs px-1">
+                      <Volume2 className="h-3 w-3" /> <span>Sounds</span>
                     </TabsTrigger>
-                    <TabsTrigger value="soundboard" className="gap-1 text-[10px] sm:text-xs px-1">
-                      <Volume2 className="h-3 w-3" /> <span className="hidden sm:inline">Sounds</span>
+                    <TabsTrigger value="running_meme" className="basis-1/3 gap-1 text-[10px] sm:text-xs px-1">
+                      <Footprints className="h-3 w-3" />
+                      Run
+                    </TabsTrigger>
+                    {username && (
+                      <TabsTrigger value="obs_rewards" className="basis-1/3 gap-1 text-[10px] sm:text-xs px-1">
+                        <Aperture className="h-3 w-3" />
+                        <span>OBS</span>
+                      </TabsTrigger>
+                    )}
+                    {username && (
+                      <TabsTrigger value="obs_videos" className="basis-1/3 gap-1 text-[10px] sm:text-xs px-1">
+                        <Film className="h-3 w-3" />
+                        <span>Video</span>
+                      </TabsTrigger>
+                    )}
+                    <TabsTrigger value="tts" className="basis-1/3 gap-1 text-[10px] sm:text-xs px-1">
+                      <Mic className="h-3 w-3" /> <span>TTS</span>
                     </TabsTrigger>
                   </TabsList>
 
@@ -4038,35 +7196,36 @@ if (!username) {
                           </div>
                         )}
                       </div>
-                      <Button type="submit" disabled={!canAffordAction("facemememe")} className="w-full h-7 sm:h-8 text-xs sm:text-sm mt-3 md:mt-3 lg:mt-auto disabled:grayscale">
-                        {actionButtonText("Send Face Meme", "facemememe")}
+                              <Button type="submit" aria-label="Send Face Meme" disabled={!canAffordAction("facemememe")} className="w-full h-7 sm:h-8 text-xs sm:text-sm mt-3 md:mt-3 lg:mt-auto disabled:grayscale">
+                                {actionButtonText("facemememe")}
                       </Button>
                     </form>
                   </TabsContent>
 
-                  {/* --- Normal Meme Tab --- */}
-                  <TabsContent value="normalmeme" className="space-y-2 sm:space-y-3 mt-0 flex flex-col lg:flex-1 lg:min-h-0">
-                    <form autoComplete="off" onSubmit={handleNormalMemeSubmit} className="flex flex-col lg:h-full">
+                  {/* --- Image Meme Tab --- */}
+                  <TabsContent value="imagememe" className="space-y-2 sm:space-y-3 mt-0 flex flex-col lg:flex-1 lg:min-h-0">
+                    <form autoComplete="off" onSubmit={handleImageMemeSubmit} className="flex flex-col lg:h-full">
                       <div className="min-h-0 flex-1 space-y-2 sm:space-y-3">
                         <div>
                           <label className="text-xs font-medium mb-1 block">Image</label>
                           <div className="flex gap-2">
                             <Input
                               type="url"
-                              value={normalMemeImage}
+                              value={imageMemeImage}
                               onChange={(e) => {
-                                setNormalMemeImage(e.target.value)
+                                setImageMemeImage(e.target.value)
                                 if (e.target.value) {
-                                  setNormalMemeFile(null)
-                                  setNormalMemeFileData(null)
+                                  setImageMemeFile(null)
+                                  setImageMemeFileData(null)
                                 }
                               }}
                               placeholder="URL..."
                               className="h-7 sm:h-8 text-xs sm:text-sm flex-1"
-                              aria-label="Normal meme image URL"
+                              aria-label="Image Meme image URL"
                             />
                             <div className="relative">
                               <Input
+                                ref={runningMemeFileInputRef}
                                 type="file"
                                 accept="image/*"
                                 onChange={handleFileUpload}
@@ -4089,10 +7248,10 @@ if (!username) {
                               </Button>
                             </div>
                           </div>
-                          {normalMemeFile && (
+                          {imageMemeFile && (
                             <div className="mt-1 flex min-w-0 items-center gap-2 text-xs">
                               <p className="min-w-0 flex-1 truncate text-muted-foreground">
-                                {normalMemeFile.name}
+                                {imageMemeFile.name}
                               </p>
                               <Button
                                 type="button"
@@ -4100,8 +7259,8 @@ if (!username) {
                                 size="sm"
                                 className="h-7 shrink-0 px-2 sm:h-8"
                                 onClick={() => {
-                                  setNormalMemeFile(null)
-                                  setNormalMemeFileData(null)
+                                  setImageMemeFile(null)
+                                  setImageMemeFileData(null)
                                 }}
                               >
                                 Clear file
@@ -4112,8 +7271,8 @@ if (!username) {
                         <div>
                           <label className="text-xs font-medium mb-1 block">Top Text</label>
                           <Input
-                            value={normalMemeTop}
-                            onChange={(e) => setNormalMemeTop(e.target.value)}
+                            value={imageMemeTop}
+                            onChange={(e) => setImageMemeTop(e.target.value)}
                             placeholder="Top text..."
                             className="h-7 sm:h-8 text-xs sm:text-sm"
                           />
@@ -4121,13 +7280,13 @@ if (!username) {
                         <div>
                           <label className="text-xs font-medium mb-1 block">Bottom Text</label>
                           <Input
-                            value={normalMemeBottom}
-                            onChange={(e) => setNormalMemeBottom(e.target.value)}
+                            value={imageMemeBottom}
+                            onChange={(e) => setImageMemeBottom(e.target.value)}
                             placeholder="Bottom text..."
                             className="h-7 sm:h-8 text-xs sm:text-sm"
                           />
                         </div>
-                        {(normalMemeImage || normalMemeFileData || normalMemeTop || normalMemeBottom) && (
+                        {(imageMemeImage || imageMemeFileData || imageMemeTop || imageMemeBottom) && (
                           <div className="space-y-1">
                             <div className="flex items-center justify-between">
                               <label className="text-xs font-medium">Preview</label>
@@ -4137,29 +7296,29 @@ if (!username) {
                                 size="sm"
                                 className="h-7 px-2"
                                 onClick={() => {
-                                  setNormalMemeImage("")
-                                  setNormalMemeFile(null)
-                                  setNormalMemeFileData(null)
-                                  setNormalMemeTop("")
-                                  setNormalMemeBottom("")
+                                  setImageMemeImage("")
+                                  setImageMemeFile(null)
+                                  setImageMemeFileData(null)
+                                  setImageMemeTop("")
+                                  setImageMemeBottom("")
                                 }}
                               >
                                 Clear meme
                               </Button>
                             </div>
                             <div className="w-full max-w-[400px] mx-auto aspect-[4/3] overflow-hidden border rounded">
-                              <NormalMemeArtwork
+                              <ImageMemeArtwork
                                 preview
-                                image={normalMemeFileData || normalMemeImage}
-                                toptext={normalMemeTop}
-                                bottomtext={normalMemeBottom}
+                                image={imageMemeFileData || imageMemeImage}
+                                toptext={imageMemeTop}
+                                bottomtext={imageMemeBottom}
                               />
                             </div>
                           </div>
                         )}
                       </div>
-                      <Button type="submit" disabled={!canAffordAction("normalmeme")} className="w-full h-7 sm:h-8 text-xs sm:text-sm mt-3 md:mt-3 lg:mt-auto disabled:grayscale">
-                        {actionButtonText("Send Image Meme", "normalmeme")}
+                      <Button type="submit" aria-label="Send Image Meme" disabled={!canAffordAction("normalmeme")} className="w-full h-7 sm:h-8 text-xs sm:text-sm mt-3 md:mt-3 lg:mt-auto disabled:grayscale">
+                        {actionButtonText("normalmeme")}
                       </Button>
                     </form>
                   </TabsContent>
@@ -4186,35 +7345,28 @@ if (!username) {
                             className="w-full h-7 sm:h-8 rounded-md border border-input bg-background px-2 py-1 text-xs sm:text-sm"
                           >
                             <option value="en">English</option>
-                            <option value="es">Spanish</option>
-                            <option value="fr">French</option>
-                            <option value="de">German</option>
-                            <option value="it">Italian</option>
-                            <option value="pt">Portuguese</option>
                             <option value="pl">Polish</option>
-                            <option value="ru">Russian</option>
+                            <option value="de">German</option>
+                            <option value="fr">French</option>
+                            <option value="es">Spanish</option>
+                            <option value="it">Italian</option>
                             <option value="ja">Japanese</option>
-                            <option value="ko">Korean</option>
                             <option value="zh">Chinese</option>
-                            <option value="ar">Arabic</option>
+                            <option value="ko">Korean</option>
                             <option value="hi">Hindi</option>
-                            <option value="tr">Turkish</option>
-                            <option value="nl">Dutch</option>
-                            <option value="sv">Swedish</option>
-                            <option value="no">Norwegian</option>
-                            <option value="da">Danish</option>
-                            <option value="fi">Finnish</option>
+                            <option value="ru">Russian</option>
+                            <option value="cs">Czech</option>
                           </select>
                         </div>
                       </div>
-                      <Button type="submit" disabled={!canAffordAction("tts")} className="w-full h-7 sm:h-8 text-xs sm:text-sm mt-3 md:mt-3 lg:mt-auto disabled:grayscale">
-                        {actionButtonText("Send TTS", "tts")}
+                      <Button type="submit" aria-label="Send TTS" disabled={!canAffordAction("tts")} className="w-full h-7 sm:h-8 text-xs sm:text-sm mt-3 md:mt-3 lg:mt-auto disabled:grayscale">
+                        {actionButtonText("tts")}
                       </Button>
                     </form>
                   </TabsContent>
-                  {/* --- Soundboard Tab --- */}
+                  {/* --- Sound Tab --- */}
 <TabsContent value="soundboard" className="mt-0 flex flex-col lg:flex-1 lg:min-h-0">
-  <ScrollArea className="pr-3 lg:flex-1 lg:max-h-full lg:overflow-y-auto">
+  <ScrollArea className="lg:flex-1 lg:max-h-full lg:overflow-y-auto">
     <div className="mb-2">
       <Input
         value={soundSearch}
@@ -4250,7 +7402,7 @@ if (!username) {
             onClick={() => void toggleSoundFavorite(sound)}
             className="h-8 w-8 shrink-0 text-primary hover:text-primary/80"
           >
-            <Star className={`h-3 w-3 ${sound.favorite ? "fill-primary" : ""}`} />
+            <Star className={`h-3 w-3 ${sound.favorite ? "fill-primary text-primary" : ""}`} />
           </Button>
         </div>
       ))}
@@ -4263,14 +7415,126 @@ if (!username) {
   </ScrollArea>
 </TabsContent>
 
+                  <TabsContent value="running_meme" className="mt-0 flex min-h-0 flex-col lg:flex-1">
+                    <Input
+                      value={runningMemeSearch}
+                      onChange={(event) => setRunningMemeSearch(event.target.value)}
+                      placeholder="Search running memes..."
+                      aria-label="Search running memes"
+                      className="mb-2 h-7 flex-shrink-0 text-xs sm:h-8 sm:text-sm"
+                    />
+                    <ScrollArea className="min-h-0 flex-1">
+                      {runningMemeLoadError && (
+                        <p role="alert" className="py-2 text-xs text-destructive">
+                          {runningMemeLoadError}
+                        </p>
+                      )}
+                      {runningMemeRandom.available && (
+                        <div className="mb-2 flex items-center gap-2 rounded-md border p-2">
+                          <img
+                            src={runningMemeRandom.icon}
+                            alt=""
+                            className="h-8 w-8 flex-shrink-0 object-fill"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-medium">Random</p>
+                            <p className="text-[10px] text-muted-foreground">
+                              {runningMemeRandom.effective_use_price < 0
+                                ? "Unavailable"
+                                : `${runningMemeRandom.effective_use_price}❖`}
+                            </p>
+                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={
+                              runningMemeRandom.effective_use_price < 0
+                              || currentPoints === null
+                              || currentPoints < runningMemeRandom.effective_use_price
+                            }
+                            onClick={() => playRunningMeme("random")}
+                            aria-label="Run random running meme"
+                            className="h-7 gap-1 px-2 text-[10px] sm:text-xs"
+                          >
+                            <Footprints className="h-3 w-3" />
+                          </Button>
+                        </div>
+                      )}
+                      {filteredRunningMemes.map((meme) => (
+                        <div key={meme.id} className="mb-2 flex items-center gap-2 rounded-md border p-2">
+                          <img
+                            src={meme.url}
+                            alt={meme.display_name}
+                            className="h-8 w-8 flex-shrink-0 object-fill"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-medium">{meme.display_name}</p>
+                            <p className="text-[10px] text-muted-foreground">
+                              {meme.effective_use_price < 0
+                                ? "Unavailable"
+                                : `${meme.effective_use_price}❖`}
+                            </p>
+                          </div>
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            aria-label={`${meme.favorite ? "Remove" : "Add"} ${meme.display_name} ${meme.favorite ? "from" : "to"} favorites`}
+                            aria-pressed={meme.favorite}
+                            onClick={() => void toggleRunningMemeFavorite(meme)}
+                            className="h-7 w-7 flex-shrink-0"
+                          >
+                            <Star className={`h-3.5 w-3.5 ${meme.favorite ? "fill-primary text-primary" : ""}`} />
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={
+                              meme.effective_use_price < 0
+                              || currentPoints === null
+                              || currentPoints < meme.effective_use_price
+                            }
+                            onClick={() => playRunningMeme(meme.id)}
+                            aria-label={`Run ${meme.display_name}`}
+                            className="h-7 gap-1 px-2 text-[10px] sm:text-xs"
+                          >
+                            <Footprints className="h-3 w-3" />
+                          </Button>
+                        </div>
+                      ))}
+                      {!runningMemeLoadError && !runningMemeRandom.available && filteredRunningMemes.length === 0 && (
+                        <p className="py-4 text-center text-xs text-muted-foreground">
+                          {usableRunningMemes.length === 0
+                            ? "No running memes available."
+                            : "No running memes match your search."}
+                        </p>
+                      )}
+                    </ScrollArea>
+                  </TabsContent>
 
-                </Tabs>
+                  {username && (
+                    <TabsContent value="obs_rewards" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
+                     {renderObsRewardControls("camera")}
+                    </TabsContent>
+                  )}
+                  {username && (
+                   <TabsContent value="jumpscare" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
+                     {renderObsRewardControls("jumpscare")}
+                   </TabsContent>
+                  )}
+                  {username && (
+                    <TabsContent value="obs_videos" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
+                      {renderObsRewardControls("video")}
+                    </TabsContent>
+                  )}
+
+              </Tabs>
               </fieldset>
               {actionError && (
                 <p
                   role="alert"
                   title={actionError}
-                  className="pointer-events-none absolute inset-x-3 bottom-0.5 truncate text-[10px] leading-3 text-destructive sm:inset-x-6 sm:bottom-1.5"
+                  className="pointer-events-auto absolute inset-x-3 bottom-0.5 whitespace-normal break-words text-[10px] leading-3 text-destructive sm:inset-x-6 sm:bottom-1.5"
                 >
                   {actionError}
                 </p>
@@ -4280,23 +7544,35 @@ if (!username) {
 
           {username && permission("panel_access") && (
           <div className="relative z-10 order-3 md:order-3 lg:order-1">
-            <Card className="card-hover flex flex-col h-auto max-h-[80dvh] overflow-hidden lg:h-[calc(100dvh_-_18rem)] lg:max-h-none lg:overflow-visible lg:!transition-[transform,box-shadow]">
+            <Card className="card-hover flex flex-col h-auto max-h-[120dvh] overflow-hidden lg:h-[calc(100dvh_-_18rem)] lg:max-h-none lg:overflow-visible lg:!transition-[transform,box-shadow]">
               <CardHeader className="pb-2 sm:pb-3 flex-shrink-0">
                 <CardTitle className="text-base sm:text-lg">{isAdmin ? "Admin" : "Moderation"}</CardTitle>
                 <CardDescription className="text-xs">{isAdmin ? "Manage users and account settings" : "Inspect users and manage chat moderation"}</CardDescription>
               </CardHeader>
-              <CardContent data-chaos-control-sizing className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-6 lg:overflow-hidden">
-                <Tabs value={adminView} onValueChange={(value) => setAdminView(value as "users" | "admin" | "pricing" | "soundboard" | "emoji" | "themes" | "badges")} className="flex flex-col lg:h-full">
+              <CardContent data-chaos-control-sizing className="min-h-0 flex-1 overflow-y-auto scrollbar-outset p-3 sm:p-6 lg:overflow-hidden">
+                <Tabs value={adminView} onValueChange={(value) => {
+                  if (value !== "running-memes") setRunningMemeSpeedNotice("")
+                  if (value !== adminView) {
+                    setAdminNotice("")
+                    setAdminError("")
+                  }
+                  setAdminView(value as "users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares")
+                }} className="flex flex-col lg:h-full">
                   <TabsList
-                    data-columns={isAdmin ? "3" : "1"}
-                    className={`joined-tabs grid w-full ${isAdmin ? "grid-cols-3" : "grid-cols-1"} mb-3 sm:mb-4 h-auto flex-shrink-0`}
+                    data-columns={isAdmin ? "3" : "2"}
+                    className={`joined-tabs grid w-full justify-items-center ${isAdmin ? "grid-cols-3" : "grid-cols-2"} mb-3 sm:mb-4 h-auto flex-shrink-0`}
                   >
-                    <TabsTrigger value="users" className="gap-1 text-[10px] sm:text-xs px-1">
-                      <Users className="h-3 w-3" /> Users
-                    </TabsTrigger>
                     {permission("admin_console") && (
                       <TabsTrigger value="admin" className="gap-1 text-[10px] sm:text-xs px-1">
                         <Shield className="h-3 w-3" /> Admin
+                      </TabsTrigger>
+                    )}
+                    <TabsTrigger value="users" className="gap-1 text-[10px] sm:text-xs px-1">
+                      <Users className="h-3 w-3" /> Users
+                    </TabsTrigger>
+                    {permission("panel_access") && (
+                      <TabsTrigger value="polls" className="gap-1 text-[10px] sm:text-xs px-1">
+                        <BarChart3 className="h-3 w-3" /> Polls
                       </TabsTrigger>
                     )}
                     {permission("admin_console") && (
@@ -4305,8 +7581,13 @@ if (!username) {
                       </TabsTrigger>
                     )}
                     {permission("admin_console") && (
-                      <TabsTrigger value="soundboard" className="gap-1 text-[10px] sm:text-xs px-1">
-                        <Music className="h-3 w-3 shrink-0" /> Soundboard
+                      <TabsTrigger value="obs" className="gap-1 text-[10px] sm:text-xs px-1">
+                        <Aperture className="h-3 w-3" /> OBS
+                      </TabsTrigger>
+                    )}
+                    {permission("admin_console") && (
+                      <TabsTrigger value="badges" className="gap-1 text-[10px] sm:text-xs px-1">
+                        <Award className="h-3 w-3" /> Badges
                       </TabsTrigger>
                     )}
                     {permission("admin_console") && (
@@ -4315,17 +7596,37 @@ if (!username) {
                       </TabsTrigger>
                     )}
                     {permission("admin_console") && (
-                      <TabsTrigger value="themes" className="gap-1 text-[10px] sm:text-xs px-1">
-                        <Palette className="h-3 w-3" /> Themes
+                      <TabsTrigger value="soundboard" className="gap-1 text-[10px] sm:text-xs px-1">
+                        <Music className="h-3 w-3 shrink-0" /> Sound
                       </TabsTrigger>
                     )}
                     {permission("admin_console") && (
-                      <TabsTrigger value="badges" className="gap-1 text-[10px] sm:text-xs px-1">
-                        <Award className="h-3 w-3" /> Badges
+                      <TabsTrigger value="running-memes" className="gap-1 text-[10px] sm:text-xs px-1">
+                        <Footprints className="h-3 w-3" /> Run
+                      </TabsTrigger>
+                    )}
+                    {permission("admin_console") && (
+                      <TabsTrigger value="filters" className="gap-1 text-[10px] sm:text-xs px-1">
+                        <SlidersHorizontal className="h-3 w-3" /> Filters
+                      </TabsTrigger>
+                    )}
+                    {permission("admin_console") && (
+                      <TabsTrigger value="jumpscares" className="gap-1 text-[10px] sm:text-xs px-1">
+                        <ImageIcon className="h-3 w-3" /> Jumpscare
+                      </TabsTrigger>
+                    )}
+                    {permission("admin_console") && (
+                      <TabsTrigger value="video" className="gap-1 text-[10px] sm:text-xs px-1">
+                        <Film className="h-3 w-3" /> Video
+                      </TabsTrigger>
+                    )}
+                    {permission("admin_console") && (
+                      <TabsTrigger value="themes" className="col-start-2 gap-1 text-[10px] sm:text-xs px-1">
+                        <Palette className="h-3 w-3" /> Themes
                       </TabsTrigger>
                     )}
                   </TabsList>
-                  <TabsContent value="users" className="mt-0 space-y-3 lg:flex-1 lg:min-h-0 lg:overflow-y-auto">
+                  <TabsContent value="users" className="mt-0 space-y-3 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:scrollbar-outset">
                     <div className="space-y-3">
                   {adminView === "users" ? (
                     <>
@@ -4367,40 +7668,42 @@ if (!username) {
                           </div>
                           {permission("admin_console") && (
                             <form
-                              className="flex items-end gap-2"
+                              className="space-y-2"
                               onSubmit={(event) => {
                                 event.preventDefault()
                                 void changeBadgeForInspectedUser("grant")
                               }}
                             >
-                              <label className="min-w-0 flex-1 space-y-1 text-xs">
+                              <label className="block w-full space-y-1 text-xs">
                                 <span>Badge</span>
                                 <Input
                                   value={adminBadgeGrantName}
                                   onChange={(event) => setAdminBadgeGrantName(event.target.value)}
                                   placeholder="Badge name"
-                                  className="h-8"
+                                  className="h-8 w-full"
                                   aria-label="Badge name to grant to inspected user"
                                 />
                               </label>
-                              <Button type="submit" variant="outline" size="sm" className="h-8" disabled={!adminBadgeGrantName.trim() || adminBadgeGranting}>
-                                {adminBadgeGranting ? "Granting…" : "Grant"}
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                className="h-8"
-                                disabled={!adminBadgeGrantName.trim() || adminBadgeGranting}
-                                onClick={() => void changeBadgeForInspectedUser("remove")}
-                              >
-                                {adminBadgeGranting ? "Removing…" : "Remove"}
-                              </Button>
+                              <div className="grid grid-cols-2 gap-2">
+                                <Button type="submit" variant="outline" size="sm" className="h-8 w-full" disabled={!adminBadgeGrantName.trim() || adminBadgeGranting}>
+                                  {adminBadgeGranting ? "Granting…" : "Grant"}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-8 w-full"
+                                  disabled={!adminBadgeGrantName.trim() || adminBadgeGranting}
+                                  onClick={() => void changeBadgeForInspectedUser("remove")}
+                                >
+                                  {adminBadgeGranting ? "Removing…" : "Remove"}
+                                </Button>
+                              </div>
                             </form>
                           )}
                           {permission("adjust_points") && <form
                             autoComplete="off"
-                            className="flex items-end gap-2"
+                            className="grid min-w-0 grid-cols-2 items-end gap-2"
                             onSubmit={(event) => {
                               event.preventDefault()
                               const amount = Number(pointsAdjustment)
@@ -4438,11 +7741,11 @@ if (!username) {
                               }
                             }}
                           >
-                            <label className="flex-1 space-y-1 text-xs">
+                            <label className="min-w-0 space-y-1 text-xs">
                               <span>Adjust points</span>
-                              <Input type="number" step="1" value={pointsAdjustment} onChange={(event) => setPointsAdjustment(event.target.value)} placeholder="0" aria-label="Point adjustment (default 0)" />
+                              <Input type="number" step="1" value={pointsAdjustment} onChange={(event) => setPointsAdjustment(event.target.value)} placeholder="0" className="w-full" aria-label="Point adjustment" />
                             </label>
-                            <Button type="submit" variant="outline">Adjust</Button>
+                            <Button type="submit" variant="outline" className="h-9 w-full">Adjust</Button>
                           </form>}
                           {canChangeManagedUserRank && <div className="space-y-1">
                             <label htmlFor="user-rank" className="text-xs">Rank</label>
@@ -4493,7 +7796,7 @@ if (!username) {
                                 }}
                               >
                                 <label className="min-w-0 flex-1 space-y-1 text-xs">
-                                  <span>Chat timeout (seconds)</span>
+                                  <span>Chat timeout</span>
                                   <Input
                                     type="number"
                                     min="1"
@@ -4582,17 +7885,12 @@ if (!username) {
                       </div>
                     )}
                   </TabsContent>
-                  {permission("admin_console") && <TabsContent value="admin" className="mt-0 lg:flex-1 lg:min-h-0 lg:overflow-y-auto">
+                  {permission("admin_console") && <TabsContent value="admin" className="mt-0 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:scrollbar-outset">
                     <div className="space-y-4">
-                      <div className="flex items-center gap-3">
-                        <Button variant={isStreaming ? "destructive" : "default"} onClick={() => void toggleStreaming()}>
+                      <div className="space-y-2">
+                        <Button className="w-full" variant={isStreaming ? "destructive" : "default"} onClick={() => void toggleStreaming()}>
                           {isStreaming ? "Stop streaming" : "Start streaming"}
                         </Button>
-                        <span className="text-sm text-muted-foreground">
-                          {isStreaming
-                            ? "Point awards are on. Saved settings apply next stream."
-                            : "Point awards are off."}
-                        </span>
                       </div>
                       <div className="grid max-w-md grid-cols-2 gap-3">
                         <label className="space-y-1 text-xs">
@@ -4611,8 +7909,8 @@ if (!username) {
                             }))}
                           />
                         </label>
-                        <label className="space-y-1 text-xs">
-                          <span>Interval (seconds)</span>
+                        <label className="block space-y-1 text-xs">
+                          <span>Interval</span>
                           <Input
                             aria-label="Stream point interval in seconds"
                             type="number"
@@ -4630,21 +7928,166 @@ if (!username) {
                       </div>
                       <Button
                         variant="outline"
+                        className="w-full"
                         disabled={streamSettingsLoading || streamSettingsSaving}
                         onClick={() => void saveStreamPointSettings()}
                       >
-                        {streamSettingsSaving ? "Saving..." : "Save point settings"}
+                        {streamSettingsSaving ? "Saving..." : "Save interval settings"}
                       </Button>
+                      <div className="space-y-2 border-t pt-4">
+                        <label className="block max-w-md space-y-1 text-xs">
+                          <span>Initial points for new accounts</span>
+                          <Input
+                            aria-label="Initial points for new accounts"
+                            type="number"
+                            min={0}
+                            max={Number.MAX_SAFE_INTEGER}
+                            step={1}
+                            disabled={initialAccountPointsLoading || initialAccountPointsSaving}
+                            value={initialAccountPoints}
+                            onChange={(event) => setInitialAccountPoints(event.target.value)}
+                          />
+                        </label>
+                        <Button
+                          variant="outline"
+                          className="w-full"
+                          disabled={initialAccountPointsLoading || initialAccountPointsSaving}
+                          onClick={() => void saveInitialAccountPointSettings()}
+                        >
+                          {initialAccountPointsSaving ? "Saving..." : "Save initial settings"}
+                        </Button>
+                      </div>
+                      <div className="space-y-2 border-t pt-4">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="w-full"
+                          disabled={memeArchiveBackfillRunning}
+                          onClick={() => void backfillHistoricalMemeArchives()}
+                        >
+                          {memeArchiveBackfillRunning ? "Archiving memes..." : "Archive memes"}
+                        </Button>
+                        {memeArchiveBackfillNotice && (
+                          <p role="status" className="whitespace-pre-line text-sm text-muted-foreground">
+                            {memeArchiveBackfillNotice}
+                          </p>
+                        )}
+                      </div>
                     </div>
                   </TabsContent>}
-                  {permission("admin_console") && <TabsContent value="pricing" className="mt-0 lg:flex-1 lg:min-h-0 lg:overflow-y-auto">
+                  {permission("panel_access") && (
+                    <TabsContent value="polls" className="mt-0 space-y-3 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:scrollbar-outset">
+                      <div className="space-y-4">
+                        <h3 className="text-sm font-semibold">Polls and point bets</h3>
+                        <label className="block space-y-1 text-xs">
+                          <span>Type</span>
+                          <select
+                            aria-label="Poll or bet type"
+                            value={chatEventKind}
+                            onChange={(event) => {
+                              const kind = event.target.value as "poll" | "bet"
+                              setChatEventKind(kind)
+                              if (kind === "bet") {
+                                setChatEventMultipleChoice(false)
+                                setChatEventChoices("Yes\nNo")
+                              }
+                            }}
+                            className="h-8 w-full rounded-md border border-input bg-background px-2 text-sm"
+                          >
+                            <option value="poll">Poll</option>
+                            <option value="bet">Bet</option>
+                          </select>
+                        </label>
+                        <label className="block space-y-1 text-xs">
+                          <span>Question</span>
+                          <Input
+                            value={chatEventQuestion}
+                            maxLength={240}
+                            onChange={(event) => setChatEventQuestion(event.target.value)}
+                            aria-label="Poll or bet question"
+                          />
+                        </label>
+                        <label className="block space-y-1 text-xs">
+                          <span>Choices</span>
+                          <Textarea
+                            value={chatEventChoices}
+                            onChange={(event) => {
+                              const value = event.target.value
+                              setChatEventChoices(value)
+                            }}
+                            rows={3}
+                            maxLength={800}
+                            style={{ minHeight: "100px" }}
+                            aria-label="Poll or bet choices"
+                          />
+                        </label>
+                        <div className="grid grid-cols-2 gap-2">
+                          {chatEventKind === "poll" && (
+                            <label className="block space-y-1 text-xs">
+                              <span>Multi choice</span>
+                              <select
+                                aria-label="Multi choice"
+                                value={chatEventMultipleChoice ? "yes" : "no"}
+                                onChange={(event) => setChatEventMultipleChoice(event.target.value === "yes")}
+                                className="h-8 w-full rounded-md border border-input bg-background px-2 text-sm"
+                              >
+                                <option value="no">No</option>
+                                <option value="yes">Yes</option>
+                              </select>
+                            </label>
+                          )}
+                          <label className={`block space-y-1 text-xs ${chatEventKind === "bet" ? "col-span-2" : ""}`}>
+                            <span>Duration</span>
+                            <Input
+                              type="number"
+                              min={1}
+                              max={86_400}
+                              step={1}
+                              value={chatEventDuration}
+                              onChange={(event) => setChatEventDuration(event.target.value)}
+                              aria-label="Poll or bet duration"
+                            />
+                          </label>
+                        </div>
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="w-full"
+                          disabled={chatEventSaving}
+                          onClick={() => void createChatEvent()}
+                        >
+                          {chatEventSaving ? "Creating..." : `Create ${chatEventKind}`}
+                        </Button>
+                        {chatEventKind === "bet" && isAdmin
+                          && !chatEvents.some((event) => event.kind === "bet" && event.status === "active")
+                          && (
+                            previousBetSettlement?.settlement?.state === "applied"
+                            || previousBetSettlement?.settlement?.state === "rolling_back"
+                          ) && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="w-full"
+                            onClick={() => void rollbackPreviousBet()}
+                          >
+                            {previousBetSettlement?.settlement?.state === "rolling_back" ? "Continue rollback" : "Rollback Bet"}
+                          </Button>
+                        )}
+                        {chatEventNotice && <p role="status" className="text-xs text-muted-foreground">{chatEventNotice}</p>}
+                        {chatEventError && <p role="alert" className="text-xs text-destructive">{chatEventError}</p>}
+                      </div>
+                    </TabsContent>
+                  )}
+                  {permission("admin_console") && <TabsContent value="pricing" className="mt-0 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:scrollbar-outset">
                     {pricingLoading && <p className="text-sm text-muted-foreground">Loading...</p>}
                     {pointPricing && (
-                      <div className="space-y-4">
-                        <section className="space-y-2">
-                          <h3 className="text-sm font-semibold">Send Your Chaos</h3>
-                          <div className="grid grid-cols-2 gap-2 pt-2">
-                            {SEND_YOUR_CHAOS_ACTIONS.map(({ key, label }) => (
+                      <div className="flex flex-col gap-3">
+                        <details className="order-1 pt-3">
+                          <summary className="cursor-pointer text-sm font-semibold">Annoy the Streamer</summary>
+                          <section className="space-y-2 pt-3">
+                          <div className="grid grid-cols-2 gap-2">
+                            {ANNOY_THE_STREAMER_ACTIONS.map(({ key, label }) => (
                               <label key={key} className="space-y-1 text-xs">
                                 <span>{label}</span>
                                 <Input
@@ -4659,9 +8102,28 @@ if (!username) {
                               </label>
                             ))}
                           </div>
-                        </section>
+                          </section>
+                        </details>
 
-                        <details className="border-t pt-3">
+                        <details className="order-8 border-t pt-3">
+                          <summary className="cursor-pointer text-sm font-semibold">Button</summary>
+                          <section className="space-y-2 pt-3">
+                          <label className="block space-y-1 text-xs">
+                            <span>Press price</span>
+                            <Input
+                              aria-label="Button press price"
+                              type="number"
+                              min={-1}
+                              step={1}
+                              value={pointPricing.catalog.button.press}
+                              onChange={(event) => updateButtonPressPrice(event.target.valueAsNumber)}
+                              className="[appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                            />
+                          </label>
+                          </section>
+                        </details>
+
+                        <details className="order-2 border-t pt-3">
                           <summary className="cursor-pointer text-sm font-semibold">Emoji</summary>
                           <section className="space-y-2 pt-3">
                           <label className="block space-y-1 text-xs">
@@ -4697,9 +8159,9 @@ if (!username) {
                                   setNewEmojiItem("")
                                 }}
                               >
-                                <Input value={newEmojiItem} onChange={(event) => setNewEmojiItem(event.target.value)} placeholder="Emoji name" aria-label="New emoji exception name" className="w-full" />
+                                <Input value={newEmojiItem} onChange={(event) => setNewEmojiItem(event.target.value)} placeholder="Emoji name" aria-label="New emoji name" className="w-full" />
                                 <div className="flex items-center gap-2">
-                                  <Input type="number" min={-1} step={1} value={newEmojiItemPrice} onChange={(event) => setNewEmojiItemPrice(event.target.value)} placeholder="100" aria-label="New emoji exception price (default 100)" className="w-full [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none" />
+                                  <Input type="number" min={-1} step={1} value={newEmojiItemPrice} onChange={(event) => setNewEmojiItemPrice(event.target.value)} placeholder="100" aria-label="New emoji price" className="w-full [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none" />
                                   <Button type="submit" variant="outline">Add</Button>
                                 </div>
                               </form>
@@ -4716,7 +8178,7 @@ if (!username) {
                                     onChange={(event) => updateEditedCatalogItemPrice("emoji", item, event.target.value)}
                                     className="w-24 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                                   />
-                                  <Button type="button" variant="ghost" size="icon" aria-label={`Remove ${item} emoji exception`} onClick={() => removeCatalogItemPrice("emoji", item)}>
+                                  <Button type="button" variant="ghost" size="icon" aria-label={`Remove ${item} emoji price`} onClick={() => removeCatalogItemPrice("emoji", item)}>
                                     <Trash2 className="h-3 w-3" />
                                   </Button>
                                 </div>
@@ -4725,7 +8187,7 @@ if (!username) {
                           </details>
 
                           <label className="block space-y-1 text-xs">
-                            <span>Add your own</span>
+                            <span>add your own</span>
                             <Input
                               aria-label="Add your own emoji price"
                               type="number"
@@ -4737,9 +8199,9 @@ if (!username) {
                             />
                           </label>
                           <label className="block space-y-1 text-xs">
-                            <span>Add your own (exclusive)</span>
+                            <span>Exclusive add-your-own price</span>
                             <Input
-                              aria-label="Add your own exclusive emoji price"
+                              aria-label="Exclusive emoji proposal price"
                               type="number"
                               min={-1}
                               step={1}
@@ -4747,72 +8209,6 @@ if (!username) {
                               onChange={(event) => updateProposalExclusive("emoji", event.target.valueAsNumber)}
                             />
                           </label>
-                          <details className="rounded-md border px-3 py-2">
-                            <summary className="cursor-pointer text-xs font-medium">
-                              Proposal reward exceptions ({Object.keys(pointPricing.proposal_rewards.emoji.items).length})
-                            </summary>
-                            <div className="space-y-2 pt-2">
-                              <form
-                                autoComplete="off"
-                                className="flex flex-col gap-2"
-                                onSubmit={(event) => {
-                                  event.preventDefault()
-                                  const item = normalizeProposalItemName(newEmojiProposalItem)
-                                  const price = parsePointPrice(newEmojiProposalItemPrice)
-                                  if (!item || Object.prototype.hasOwnProperty.call(pointPricing.proposal_rewards.emoji.items, item) || price === null) {
-                                    setPricingError("Enter a new emoji name and a valid proposal reward of -1 or a non-negative whole number.")
-                                    return
-                                  }
-                                  updateProposalItemReward("emoji", item, price)
-                                  setNewEmojiProposalItem("")
-                                  setNewEmojiProposalItemPrice("")
-                                }}
-                              >
-                                <Input
-                                  value={newEmojiProposalItem}
-                                  onChange={(event) => setNewEmojiProposalItem(event.target.value)}
-                                  placeholder="Emoji name"
-                                  aria-label="New emoji proposal reward name"
-                                  className="w-full"
-                                />
-                                <div className="flex items-center gap-2">
-                                  <Input
-                                    type="number"
-                                    min={-1}
-                                    step={1}
-                                    value={newEmojiProposalItemPrice}
-                                    onChange={(event) => setNewEmojiProposalItemPrice(event.target.value)}
-                                    aria-label="New emoji proposal reward"
-                                    className="w-full [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-                                  />
-                                  <Button type="submit" variant="outline">Add</Button>
-                                </div>
-                              </form>
-                              {Object.entries(pointPricing.proposal_rewards.emoji.items).map(([item, price]) => (
-                                <div key={item} className="flex items-center gap-2">
-                                  <span className="min-w-0 flex-1 truncate text-xs">{item}</span>
-                                  <Input
-                                    aria-label={`${item} emoji proposal reward`}
-                                    type="number"
-                                    min={-1}
-                                    step={1}
-                                    value={editedCatalogPrices[`proposal-emoji:${item}`] ?? String(price)}
-                                    onChange={(event) => updateEditedProposalItemReward("emoji", item, event.target.value)}
-                                    className="w-24 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-                                  />
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="icon"
-                                    aria-label={`Remove ${item} emoji proposal reward`}
-                                    onClick={() => removeProposalItemReward("emoji", item)}
-                                  >
-                                    <Trash2 className="h-3 w-3" />
-                                  </Button>
-                                </div>
-                              ))}
-                            </div>
-                          </details>
                           <div className="grid grid-cols-2 gap-2">
                             <label className="space-y-1 text-xs">
                               <span>Max px</span>
@@ -4827,9 +8223,9 @@ if (!username) {
                               />
                             </label>
                             <label className="space-y-1 text-xs">
-                              <span>Max px (admin)</span>
+                              <span>Admin max px</span>
                               <Input
-                                aria-label="Emoji max px admin"
+                                aria-label="Admin emoji max px"
                                 type="number"
                                 min={1}
                                 max={8192}
@@ -4842,8 +8238,8 @@ if (!username) {
                           </section>
                         </details>
 
-                        <details className="border-t pt-3">
-                          <summary className="cursor-pointer text-sm font-semibold">Soundboard</summary>
+                        <details className="order-3 border-t pt-3">
+                          <summary className="cursor-pointer text-sm font-semibold">Sound</summary>
                           <section className="space-y-2 pt-3">
                           <label className="block space-y-1 text-xs">
                             <span>Default price</span>
@@ -4878,9 +8274,9 @@ if (!username) {
                                   setNewSoundItem("")
                                 }}
                               >
-                                <Input value={newSoundItem} onChange={(event) => setNewSoundItem(event.target.value)} placeholder="Sound filename (e.g. 21.mp3)" aria-label="New sound exception filename" className="w-full" />
+                                <Input value={newSoundItem} onChange={(event) => setNewSoundItem(event.target.value)} placeholder="Sound filename" aria-label="New sound filename" className="w-full" />
                                 <div className="flex items-center gap-2">
-                                  <Input type="number" min={-1} step={1} value={newSoundItemPrice} onChange={(event) => setNewSoundItemPrice(event.target.value)} placeholder="100" aria-label="New sound exception price (default 100)" className="w-full [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none" />
+                                  <Input type="number" min={-1} step={1} value={newSoundItemPrice} onChange={(event) => setNewSoundItemPrice(event.target.value)} placeholder="100" aria-label="New sound price" className="w-full [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none" />
                                   <Button type="submit" variant="outline">Add</Button>
                                 </div>
                               </form>
@@ -4897,7 +8293,7 @@ if (!username) {
                                     onChange={(event) => updateEditedCatalogItemPrice("sound", item, event.target.value)}
                                     className="w-24 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                                   />
-                                  <Button type="button" variant="ghost" size="icon" aria-label={`Remove ${item} sound exception`} onClick={() => removeCatalogItemPrice("sound", item)}>
+                                  <Button type="button" variant="ghost" size="icon" aria-label={`Remove ${item} sound price`} onClick={() => removeCatalogItemPrice("sound", item)}>
                                     <Trash2 className="h-3 w-3" />
                                   </Button>
                                 </div>
@@ -4920,7 +8316,7 @@ if (!username) {
 
                           <details className="rounded-md border px-3 py-2">
                             <summary className="cursor-pointer text-xs font-medium">
-                              Play exceptions ({Object.keys(pointPricing.catalog.sound.play_items).length})
+                              Use exceptions ({Object.keys(pointPricing.catalog.sound.play_items).length})
                             </summary>
                             <div className="space-y-2 pt-2">
                               <form
@@ -4947,8 +8343,8 @@ if (!username) {
                                 <Input
                                   value={newSoundPlayItem}
                                   onChange={(event) => setNewSoundPlayItem(event.target.value)}
-                                  placeholder="Sound filename (e.g. 21.mp3)"
-                                  aria-label="New sound play exception filename"
+                                  placeholder="Sound filename"
+                                  aria-label="New sound play filename"
                                   className="w-full"
                                 />
                                 <div className="flex items-center gap-2">
@@ -4959,7 +8355,7 @@ if (!username) {
                                     value={newSoundPlayItemPrice}
                                     placeholder={String(pointPricing.catalog.sound.play_default)}
                                     onChange={(event) => setNewSoundPlayItemPrice(event.target.value)}
-                                    aria-label="New sound play exception price"
+                                    aria-label="New sound play price"
                                     className="w-full [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                                   />
                                   <Button type="submit" variant="outline">Add</Button>
@@ -4981,7 +8377,7 @@ if (!username) {
                                     type="button"
                                     variant="ghost"
                                     size="icon"
-                                    aria-label={`Remove ${item} sound play exception`}
+                                    aria-label={`Remove ${item} sound play price`}
                                     onClick={() => removeSoundPlayItemPrice(item)}
                                   >
                                     <Trash2 className="h-3 w-3" />
@@ -4992,7 +8388,7 @@ if (!username) {
                           </details>
 
                           <label className="block space-y-1 text-xs">
-                            <span>Add your own</span>
+                            <span>add your own</span>
                             <Input
                               aria-label="Add your own sound price"
                               type="number"
@@ -5004,9 +8400,9 @@ if (!username) {
                             />
                           </label>
                           <label className="block space-y-1 text-xs">
-                            <span>Add your own (exclusive)</span>
+                            <span>Exclusive add-your-own price</span>
                             <Input
-                              aria-label="Add your own exclusive sound price"
+                              aria-label="Exclusive sound proposal price"
                               type="number"
                               min={-1}
                               step={1}
@@ -5014,75 +8410,9 @@ if (!username) {
                               onChange={(event) => updateProposalExclusive("sound", event.target.valueAsNumber)}
                             />
                           </label>
-                          <details className="rounded-md border px-3 py-2">
-                            <summary className="cursor-pointer text-xs font-medium">
-                              Proposal reward exceptions ({Object.keys(pointPricing.proposal_rewards.sound.items).length})
-                            </summary>
-                            <div className="space-y-2 pt-2">
-                              <form
-                                autoComplete="off"
-                                className="flex flex-col gap-2"
-                                onSubmit={(event) => {
-                                  event.preventDefault()
-                                  const item = normalizeProposalItemName(newSoundProposalItem)
-                                  const price = parsePointPrice(newSoundProposalItemPrice)
-                                  if (!item || Object.prototype.hasOwnProperty.call(pointPricing.proposal_rewards.sound.items, item) || price === null) {
-                                    setPricingError("Enter a new sound name and a valid proposal reward of -1 or a non-negative whole number.")
-                                    return
-                                  }
-                                  updateProposalItemReward("sound", item, price)
-                                  setNewSoundProposalItem("")
-                                  setNewSoundProposalItemPrice("")
-                                }}
-                              >
-                                <Input
-                                  value={newSoundProposalItem}
-                                  onChange={(event) => setNewSoundProposalItem(event.target.value)}
-                                  placeholder="Sound name"
-                                  aria-label="New sound proposal reward name"
-                                  className="w-full"
-                                />
-                                <div className="flex items-center gap-2">
-                                  <Input
-                                    type="number"
-                                    min={-1}
-                                    step={1}
-                                    value={newSoundProposalItemPrice}
-                                    onChange={(event) => setNewSoundProposalItemPrice(event.target.value)}
-                                    aria-label="New sound proposal reward"
-                                    className="w-full [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-                                  />
-                                  <Button type="submit" variant="outline">Add</Button>
-                                </div>
-                              </form>
-                              {Object.entries(pointPricing.proposal_rewards.sound.items).map(([item, price]) => (
-                                <div key={item} className="flex items-center gap-2">
-                                  <span className="min-w-0 flex-1 truncate text-xs">{item}</span>
-                                  <Input
-                                    aria-label={`${item} sound proposal reward`}
-                                    type="number"
-                                    min={-1}
-                                    step={1}
-                                    value={editedCatalogPrices[`proposal-sound:${item}`] ?? String(price)}
-                                    onChange={(event) => updateEditedProposalItemReward("sound", item, event.target.value)}
-                                    className="w-24 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-                                  />
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="icon"
-                                    aria-label={`Remove ${item} sound proposal reward`}
-                                    onClick={() => removeProposalItemReward("sound", item)}
-                                  >
-                                    <Trash2 className="h-3 w-3" />
-                                  </Button>
-                                </div>
-                              ))}
-                            </div>
-                          </details>
                           <div className="grid grid-cols-2 gap-2">
                             <label className="space-y-1 text-xs">
-                              <span>Max length (seconds)</span>
+                              <span>Max length</span>
                               <Input
                                 aria-label="Sound max length"
                                 type="number"
@@ -5094,9 +8424,9 @@ if (!username) {
                               />
                             </label>
                             <label className="space-y-1 text-xs">
-                              <span>Max length (admin)</span>
+                              <span>Admin max length</span>
                               <Input
-                                aria-label="Sound max length admin"
+                                aria-label="Admin sound max length"
                                 type="number"
                                 min={1}
                                 max={180}
@@ -5109,7 +8439,7 @@ if (!username) {
                           </section>
                         </details>
 
-                        <details className="border-t pt-3">
+                        <details className="order-9 border-t pt-3">
                           <summary className="cursor-pointer text-sm font-semibold">Themes</summary>
                           <section className="space-y-2 pt-3">
                             <label className="block space-y-1 text-xs">
@@ -5144,7 +8474,7 @@ if (!username) {
                                       return
                                     }
                                     if (Object.prototype.hasOwnProperty.call(pointPricing.catalog.theme.items, theme.asset_id)) {
-                                      setPricingError("That theme already has a price exception.")
+                                      setPricingError("That theme already has a price.")
                                       return
                                     }
                                     updateEditedThemePrice(theme.asset_id, newThemeItemPrice)
@@ -5156,7 +8486,7 @@ if (!username) {
                                     value={newThemeItem}
                                     onChange={(event) => setNewThemeItem(event.target.value)}
                                     placeholder="Theme Name"
-                                    aria-label="Theme price exception name"
+                                    aria-label="Theme name"
                                     className="w-full"
                                   />
                                   <div className="flex items-center gap-2">
@@ -5166,7 +8496,7 @@ if (!username) {
                                       step={1}
                                       value={newThemeItemPrice}
                                       onChange={(event) => setNewThemeItemPrice(event.target.value)}
-                                      aria-label="New theme exception price"
+                                      aria-label="New theme price"
                                       className="w-full [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                                     />
                                     <Button type="submit" variant="outline">Add</Button>
@@ -5191,7 +8521,7 @@ if (!username) {
                                         type="button"
                                         variant="ghost"
                                         size="icon"
-                                        aria-label={`Remove ${themeName} theme price exception`}
+                                        aria-label={`Remove ${themeName} theme price`}
                                         onClick={() => removeCatalogItemPrice("theme", themeId)}
                                       >
                                         <Trash2 className="h-3 w-3" />
@@ -5204,8 +8534,196 @@ if (!username) {
                           </section>
                         </details>
 
-                        <div className="space-y-2 border-t pt-3">
-                          <Button type="button" onClick={() => void savePointPricing()} disabled={pricingSaving || pricingLoading}>
+                        <details className="order-4 border-t pt-3">
+                          <summary className="cursor-pointer text-sm font-semibold">Run</summary>
+                          <section className="space-y-3 pt-3">
+                            <div className="space-y-2">
+                              <label className="block space-y-1 text-xs">
+                                <span>Default purchase price</span>
+                                <Input
+                                  className="w-full"
+                                  aria-label="Default running-meme purchase price"
+                                  type="number"
+                                  min={-1}
+                                  step={1}
+                                  value={pointPricing.catalog.running_meme.purchase_default}
+                                  onChange={(event) => updateRunningMemeDefault("purchase_default", event.target.valueAsNumber)}
+                                />
+                              </label>
+                              <label className="block space-y-1 text-xs">
+                                <span>Default use price</span>
+                                <Input
+                                  className="w-full"
+                                  aria-label="Default running-meme use price"
+                                  type="number"
+                                  min={0}
+                                  step={1}
+                                  value={pointPricing.catalog.running_meme.use_default}
+                                  onChange={(event) => updateRunningMemeDefault("use_default", event.target.valueAsNumber)}
+                                />
+                              </label>
+                            </div>
+                              <label className="block space-y-1 text-xs">
+                                <span>Random use price</span>
+                                <Input
+                                  className="w-full"
+                                  aria-label="Random running-meme use price"
+                                  type="number"
+                                  min={0}
+                                  step={1}
+                                  value={pointPricing.catalog.running_meme.random.use}
+                                  onChange={(event) => updateRunningMemeRandomUse(event.target.valueAsNumber)}
+                                />
+                              </label>
+                          </section>
+                        </details>
+
+                        <details className="order-5 border-t pt-3">
+                        <summary className="cursor-pointer text-sm font-semibold">OBS</summary>
+                        <section className="space-y-3 pt-3">
+                          <div className="grid grid-cols-2 gap-2">
+                            {([
+                              ["resize", "Zoom"],
+                              ["flip_horizontal", "Flip"],
+                              ["rotate", "Rotation"],
+                              ["camera_off", "Camera on/off"],
+                              ["camera_filter_preset", "Filter preset"],
+                              ["camera_filter_custom", "Filter custom"],
+                            ] as const).map(([reward, label]) => (
+                              <label key={reward} className="space-y-1 text-xs">
+                                <span>{label} price</span>
+                                <Input
+                                  aria-label={`${label} OBS reward price`}
+                                  type="number"
+                                  min={-1}
+                                  step={1}
+                                  value={pointPricing.obs_rewards.prices[reward]}
+                                  onChange={(event) => setPointPricing((current) => current
+                                    ? {
+                                        ...current,
+                                        obs_rewards: {
+                                          ...current.obs_rewards,
+                                          prices: {
+                                            ...current.obs_rewards.prices,
+                                            [reward]: event.target.valueAsNumber,
+                                            ...(reward === "flip_horizontal" ? { flip_vertical: event.target.valueAsNumber } : {}),
+                                            ...(reward === "camera_filter_preset" ? { camera_filter: event.target.valueAsNumber } : {}),
+                                          },
+                                        },
+                                      }
+                                    : current)}
+                                />
+                              </label>
+                            ))}
+                          </div>
+                        </section>
+                        </details>
+
+                        <details className="order-6 border-t pt-3">
+                          <summary className="cursor-pointer text-sm font-semibold">Jumpscare</summary>
+                          <section className="space-y-2 pt-3">
+                            <div className="grid grid-cols-2 gap-2">
+                              {([
+                                ["jumpscare_preset", "Preset"],
+                                ["jumpscare_custom", "Custom"],
+                              ] as const).map(([reward, label]) => (
+                                <label key={reward} className="space-y-1 text-xs">
+                                  <span>{label} price</span>
+                                  <Input
+                                    aria-label={`${label} jumpscare price`}
+                                    type="number"
+                                    min={-1}
+                                    step={1}
+                                    value={pointPricing.obs_rewards.prices[reward]}
+                                    onChange={(event) => {
+                                      const price = event.target.valueAsNumber
+                                      setPointPricing((current) => current
+                                        ? {
+                                            ...current,
+                                            obs_rewards: {
+                                              ...current.obs_rewards,
+                                              prices: {
+                                                ...current.obs_rewards.prices,
+                                                [reward]: price,
+                                                ...(reward === "jumpscare_preset" ? { jumpscare: price } : {}),
+                                              },
+                                            },
+                                          }
+                                        : current)
+                                    }}
+                                  />
+                                </label>
+                              ))}
+                            </div>
+                          </section>
+                        </details>
+
+                        <details className="order-7 border-t pt-3">
+                          <summary className="cursor-pointer text-sm font-semibold">Video</summary>
+                          <section className="space-y-2 pt-3">
+                            <div className="grid grid-cols-2 gap-2">
+                              {([
+                                ["video_show", "Show video"],
+                                ["video_hide", "Hide video"],
+                              ] as const).map(([reward, label]) => (
+                                <label key={reward} className="space-y-1 text-xs">
+                                  <span>{label} price</span>
+                                  <Input
+                                    aria-label={`${label} price`}
+                                    type="number"
+                                    min={-1}
+                                    step={1}
+                                    value={pointPricing.obs_rewards.prices[reward]}
+                                    onChange={(event) => setPointPricing((current) => current
+                                      ? {
+                                          ...current,
+                                          obs_rewards: {
+                                            ...current.obs_rewards,
+                                            prices: {
+                                              ...current.obs_rewards.prices,
+                                              [reward]: event.target.valueAsNumber,
+                                            },
+                                          },
+                                        }
+                                      : current)}
+                                  />
+                                </label>
+                              ))}
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                              {([
+                                ["video_show_all", "Show all"],
+                                ["video_hide_all", "Hide all"],
+                              ] as const).map(([reward, label]) => (
+                                <label key={reward} className="space-y-1 text-xs">
+                                  <span>{label} price</span>
+                                  <Input
+                                    aria-label={`${label} price`}
+                                    type="number"
+                                    min={-1}
+                                    step={1}
+                                    value={pointPricing.obs_rewards.prices[reward]}
+                                    onChange={(event) => setPointPricing((current) => current
+                                      ? {
+                                          ...current,
+                                          obs_rewards: {
+                                            ...current.obs_rewards,
+                                            prices: {
+                                              ...current.obs_rewards.prices,
+                                              [reward]: event.target.valueAsNumber,
+                                            },
+                                          },
+                                        }
+                                      : current)}
+                                  />
+                                </label>
+                              ))}
+                            </div>
+                          </section>
+                        </details>
+
+                        <div className="order-10 space-y-2 pt-3">
+                          <Button type="button" className="w-full" onClick={() => void savePointPricing()} disabled={pricingSaving || pricingLoading}>
                             {pricingSaving ? "Saving..." : "Save"}
                           </Button>
                           {pricingError && <p role="alert" className="text-sm text-destructive">{pricingError}</p>}
@@ -5216,22 +8734,913 @@ if (!username) {
                     {!pricingLoading && !pointPricing && (
                       <div className="space-y-2">
                         {pricingError && <p role="alert" className="text-sm text-destructive">{pricingError}</p>}
-                        <Button type="button" variant="outline" onClick={() => void loadPointPricing()}>Retry</Button>
+                        <Button type="button" variant="outline" className="w-full" onClick={() => void loadPointPricing()}>Retry</Button>
                       </div>
                     )}
                   </TabsContent>}
                   {permission("admin_console") && (
-                    <TabsContent value="soundboard" className="mt-0 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:pr-3">
+                    <TabsContent value="obs" className="mt-0 space-y-4 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:scrollbar-outset">
+                      <section className="space-y-2 rounded-md border p-3">
+                        <h3 className="text-sm font-semibold">Camera source</h3>
+                        <div className="flex items-end gap-2">
+                          <label className="block min-w-0 flex-1 space-y-1 text-xs">
+                            <span>Camera</span>
+                            <select
+                              aria-label="OBS camera source"
+                              value={obsTargetKey}
+                              onChange={(event) => setObsTargetKey(event.target.value)}
+                              disabled={obsTargetLoading || obsTargetSaving}
+                              className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
+                            >
+                              <option value="">
+                                {obsTargetLoading ? "Loading OBS cameras..." : "Select camera"}
+                              </option>
+                              {obsCameras.map((camera) => {
+                                const key = JSON.stringify([
+                                  camera.scene_name,
+                                  camera.scene_item_id,
+                                  camera.source_name,
+                                ])
+                                return (
+                                  <option key={key} value={key}>
+                                    {camera.scene_name} — {camera.source_name}
+                                  </option>
+                                )
+                              })}
+                            </select>
+                          </label>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={obsTargetLoading || obsTargetSaving}
+                            onClick={() => void loadObsTarget()}
+                          >
+                            Refresh
+                          </Button>
+                        </div>
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="w-full"
+                          disabled={obsTargetLoading || obsTargetSaving || !obsTargetKey}
+                          onClick={() => void saveObsTarget()}
+                        >
+                          {obsTargetSaving ? "Saving..." : "Save camera"}
+                        </Button>
+                        {obsTargetError && <p role="alert" className="text-xs text-destructive">{obsTargetError}</p>}
+                        {obsTargetNotice && <p role="status" className="text-xs text-muted-foreground">{obsTargetNotice}</p>}
+                      </section>
+
+                      <section className="space-y-3 rounded-md border p-3">
+                        <h3 className="text-sm font-semibold">OBS reward settings</h3>
+                        {pointPricing && (
+                          <div className="grid grid-cols-2 gap-2">
+                            {([
+                              ["minimum_x_ratio", "Minimum X ratio"],
+                              ["maximum_x_ratio", "Maximum X ratio"],
+                              ["minimum_y_ratio", "Minimum Y ratio"],
+                              ["maximum_y_ratio", "Maximum Y ratio"],
+                            ] as const).map(([field, label]) => (
+                              <label key={field} className="space-y-1 text-xs">
+                                <span>{label}</span>
+                                <Input
+                                  aria-label={`OBS ${label.toLowerCase()}`}
+                                  type="number"
+                                  min={0.5}
+                                  max={5}
+                                  step={0.1}
+                                  value={pointPricing.obs_rewards[field]}
+                                  onChange={(event) => setPointPricing((current) => current
+                                    ? {
+                                        ...current,
+                                        obs_rewards: {
+                                          ...current.obs_rewards,
+                                          [field]: event.target.valueAsNumber,
+                                        },
+                                      }
+                                    : current)}
+                                />
+                              </label>
+                            ))}
+                            <label className="col-span-2 space-y-1 text-xs">
+                              <span>Duration</span>
+                              <Input
+                                aria-label="OBS reward duration"
+                                type="number"
+                                min={1}
+                                max={86400}
+                                step={1}
+                                value={pointPricing.obs_rewards.duration_seconds}
+                                onChange={(event) => setPointPricing((current) => current
+                                  ? {
+                                      ...current,
+                                      obs_rewards: {
+                                        ...current.obs_rewards,
+                                        duration_seconds: event.target.valueAsNumber,
+                                      },
+                                    }
+                                  : current)}
+                              />
+                            </label>
+                          </div>
+                        )}
+                        <Button
+                          type="button"
+                          className="w-full"
+                          disabled={pricingSaving || pricingLoading || !pointPricing}
+                          onClick={() => void savePointPricing()}
+                        >
+                          {pricingSaving ? "Saving..." : "Save OBS settings"}
+                        </Button>
+                        {pricingError && <p role="alert" className="text-xs text-destructive">{pricingError}</p>}
+                        {pricingNotice && <p role="status" className="text-xs text-muted-foreground">{pricingNotice}</p>}
+                      </section>
+                    </TabsContent>
+                  )}
+                  {permission("admin_console") && (
+                    <TabsContent value="video" className="mt-0 space-y-4 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:scrollbar-outset">
+                      <details className="rounded-md border">
+                        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Upload video</summary>
+                        <form
+                          className="space-y-2 px-3 pb-3"
+                          onSubmit={(event) => {
+                            event.preventDefault()
+                            void addObsVideo()
+                          }}
+                        >
+                          <label className="block space-y-1 text-xs">
+                            <span>Video name</span>
+                            <Input
+                              aria-label="OBS video name"
+                              value={obsVideoName}
+                              onChange={(event) => setObsVideoName(event.target.value)}
+                              maxLength={80}
+                              placeholder="Video name"
+                              required
+                            />
+                          </label>
+                          <Button type="submit" className="w-full" disabled={obsVideoSaving || !obsVideoName.trim()}>
+                            {obsVideoSaving ? "Saving..." : "Add"}
+                          </Button>
+                          {obsVideoError && <p role="alert" className="text-xs text-destructive">{obsVideoError}</p>}
+                        </form>
+                      </details>
+                      <section className="space-y-2 rounded-md border p-3">
+                        <h3 className="text-sm font-semibold">Manage existing videos</h3>
+                        <details className="pt-2">
+                          <summary className="cursor-pointer text-sm font-semibold">Videos</summary>
+                          <div className="space-y-2 pt-2">
+                            {obsVideoLoading && <p className="text-xs text-muted-foreground">Loading videos...</p>}
+                            {obsVideos.map((video) => (
+                              <div key={video.slug} className="flex items-center gap-2 rounded-md border p-2">
+                                <div className="min-w-0 flex-1">
+                                  <p className="truncate text-xs font-medium">{video.display_name}</p>
+                                  <p className="truncate text-[10px] text-muted-foreground">
+                                    {video.available
+                                      ? `${video.target.scene_name} — ${video.target.source_name}`
+                                      : "OBS source unavailable"}
+                                  </p>
+                                </div>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  aria-label={`Remove ${video.display_name} from the website`}
+                                  disabled={obsVideoSaving}
+                                  onClick={() => void removeObsVideo(video)}
+                                >
+                                  Remove
+                                </Button>
+                              </div>
+                            ))}
+                            {!obsVideoLoading && obsVideos.length === 0 && (
+                              <p className="text-xs text-muted-foreground">No OBS videos added.</p>
+                            )}
+                          </div>
+                        </details>
+                      </section>
+                      {obsVideoError && <p role="alert" className="text-xs text-destructive">{obsVideoError}</p>}
+                      {obsVideoNotice && <p role="status" className="text-xs text-muted-foreground">{obsVideoNotice}</p>}
+                    </TabsContent>
+                  )}
+                  {permission("admin_console") && (
+                    <TabsContent value="filters" className="mt-0 flex flex-col gap-4 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:scrollbar-outset">
+                      <section className="order-last space-y-2 rounded-md border p-3">
+                        <h3 className="text-sm font-semibold">Camera filter</h3>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="w-full"
+                          disabled={obsFilterSaving}
+                          onClick={() => void resetObsCameraFilter()}
+                        >
+                          Reset filter
+                        </Button>
+                        {obsFilterError && <p role="alert" className="text-xs text-destructive">{obsFilterError}</p>}
+                        {obsFilterNotice && <p role="status" className="text-xs text-muted-foreground">{obsFilterNotice}</p>}
+                      </section>
+                      <details className="rounded-md border">
+                        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Add filter</summary>
+                        <form
+                          className="space-y-2 px-3 pb-3"
+                          onSubmit={(event) => {
+                            event.preventDefault()
+                            void saveObsFilterPreset()
+                          }}
+                        >
+                          <label className="block space-y-1 text-xs">
+                            <span>Filter name</span>
+                            <Input
+                              aria-label="Filter name"
+                              value={obsFilterPresetName}
+                              onChange={(event) => setObsFilterPresetName(event.target.value)}
+                              maxLength={80}
+                              placeholder="Filter Name"
+                              required
+                            />
+                          </label>
+                          <ObsFilterFields
+                            value={obsFilterDraft}
+                            onChange={setObsFilterDraft}
+                            ariaPrefix="New filter"
+                            showRanges={false}
+                          />
+                          <div className="pt-2">
+                            <Button
+                              type="submit"
+                              className="w-full"
+                              disabled={obsFilterSaving || !obsFilterPresetName.trim()}
+                            >
+                              {obsFilterSaving ? "Saving..." : "Add filter"}
+                            </Button>
+                          </div>
+                          {obsFilterError && <p role="alert" className="text-sm text-destructive">{obsFilterError}</p>}
+                        </form>
+                      </details>
+                      <section className="space-y-2 rounded-md border p-3">
+                        <h3 className="text-sm font-semibold">Manage existing filters</h3>
+                        <form
+                          className="flex items-end gap-2"
+                          onSubmit={(event) => {
+                            event.preventDefault()
+                            const lookup = obsFilterLookup.trim().toLocaleLowerCase()
+                            const match = obsFilterPresets.find((preset) =>
+                              preset.name.trim().toLocaleLowerCase() === lookup)
+                            setSelectedObsFilterName(match?.name ?? null)
+                            setObsFilterEditName(match?.name ?? "")
+                            setObsFilterEditDraft(match ? { ...match.settings } : DEFAULT_OBS_FILTER_PARAMETERS)
+                            setObsFilterManageError(match ? "" : "No filter found with that name.")
+                          }}
+                        >
+                          <label className="min-w-0 flex-1 space-y-1 text-xs">
+                            <span>Find filter by name</span>
+                            <Input
+                              value={obsFilterLookup}
+                              onChange={(event) => {
+                                setObsFilterLookup(event.target.value)
+                                setSelectedObsFilterName(null)
+                              }}
+                              placeholder="Filter Name"
+                              aria-label="Find filter by name"
+                            />
+                          </label>
+                          <Button type="submit" disabled={obsFilterSaving}>Load</Button>
+                        </form>
+                        {(() => {
+                          const selectedFilter = obsFilterPresets.find((preset) => preset.name === selectedObsFilterName)
+                          if (!selectedFilter) return null
+                          return (
+                            <div key={selectedFilter.name} className="space-y-2">
+                              <label className="block space-y-1 text-xs">
+                                <span>Filter name</span>
+                                <Input
+                                  value={obsFilterEditName}
+                                  onChange={(event) => setObsFilterEditName(event.target.value)}
+                                  disabled={selectedFilter.name === "Default"}
+                                  maxLength={80}
+                                  placeholder="Filter Name"
+                                  aria-label={`Filter name for ${selectedFilter.name}`}
+                                />
+                              </label>
+                              <ObsFilterFields
+                                value={obsFilterEditDraft}
+                                onChange={setObsFilterEditDraft}
+                                ariaPrefix={selectedFilter.name}
+                                showRanges={false}
+                              />
+                              <div className={`grid ${selectedFilter.name === "Default" ? "grid-cols-1" : "grid-cols-2"} gap-2 pt-2`}>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  className="w-full"
+                                  disabled={obsFilterSaving || !obsFilterEditName.trim()}
+                                  onClick={() => void updateObsFilterPreset(selectedFilter)}
+                                >
+                                  Save changes
+                                </Button>
+                                {selectedFilter.name !== "Default" && (
+                                  <Button
+                                    type="button"
+                                    variant="destructive"
+                                    className="w-full"
+                                    disabled={obsFilterSaving}
+                                    onClick={() => void removeObsFilterPreset(selectedFilter)}
+                                  >
+                                    Remove
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          )
+                        })()}
+                        {obsFilterManageError && (
+                          <p role="alert" className="text-sm text-destructive">{obsFilterManageError}</p>
+                        )}
+                      </section>
+                      {obsFilterNotice && <p role="status" className="text-sm text-muted-foreground">{obsFilterNotice}</p>}
+                    </TabsContent>
+                  )}
+                  {permission("admin_console") && (
+                    <TabsContent value="jumpscares" className="mt-0 flex flex-col gap-4 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:scrollbar-outset">
+                      <section className="order-last space-y-3 rounded-md border p-3">
+                        <h3 className="text-sm font-semibold">Jumpscare timing</h3>
+                        {pointPricing && (
+                          <div className="grid grid-cols-2 gap-2">
+                            <label className="space-y-1 text-xs">
+                              <span>Hold</span>
+                              <Input
+                                aria-label="Jumpscare hold duration"
+                                type="number"
+                                min={0}
+                                max={60}
+                                step={1}
+                                value={pointPricing.obs_rewards.jumpscare_hold_seconds}
+                                onChange={(event) => setPointPricing((current) => current
+                                  ? {
+                                      ...current,
+                                      obs_rewards: {
+                                        ...current.obs_rewards,
+                                        jumpscare_hold_seconds: event.target.valueAsNumber,
+                                      },
+                                    }
+                                  : current)}
+                              />
+                            </label>
+                            <label className="space-y-1 text-xs">
+                              <span>Fade</span>
+                              <Input
+                                aria-label="Jumpscare fade duration"
+                                type="number"
+                                min={1}
+                                max={30}
+                                step={1}
+                                value={pointPricing.obs_rewards.jumpscare_fade_seconds}
+                                onChange={(event) => setPointPricing((current) => current
+                                  ? {
+                                      ...current,
+                                      obs_rewards: {
+                                        ...current.obs_rewards,
+                                        jumpscare_fade_seconds: event.target.valueAsNumber,
+                                      },
+                                    }
+                                  : current)}
+                              />
+                            </label>
+                          </div>
+                        )}
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="w-full"
+                          disabled={pricingSaving || pricingLoading || !pointPricing}
+                          onClick={() => void savePointPricing()}
+                        >
+                          {pricingSaving ? "Saving..." : "Save jumpscare timing"}
+                        </Button>
+                        {pricingError && <p role="alert" className="text-xs text-destructive">{pricingError}</p>}
+                        {pricingNotice && <p role="status" className="text-xs text-muted-foreground">{pricingNotice}</p>}
+                      </section>
+                      <details className="rounded-md border">
+                        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Add jumpscare</summary>
+                        <form
+                          className="space-y-2 px-3 pb-3"
+                          onSubmit={(event) => {
+                            event.preventDefault()
+                            void saveJumpscarePreset()
+                          }}
+                        >
+                          <label className="block space-y-1 text-xs">
+                            <span>Jumpscare name</span>
+                            <Input
+                              aria-label="Jumpscare name"
+                              value={jumpscarePresetName}
+                              onChange={(event) => setJumpscarePresetName(event.target.value)}
+                              maxLength={80}
+                              placeholder="Jumpscare Name"
+                              required
+                            />
+                          </label>
+                          <div className="flex min-w-0 items-end gap-2">
+                            <label className="min-w-0 flex-1 space-y-1 text-xs">
+                              <span>File URL</span>
+                              <Input
+                                type="url"
+                                aria-label="Jumpscare file URL"
+                                value={jumpscarePresetUrl}
+                                onChange={(event) => {
+                                  setJumpscarePresetUrl(event.target.value)
+                                  if (event.target.value) {
+                                    setJumpscarePresetFile(null)
+                                    if (jumpscarePresetFileRef.current) jumpscarePresetFileRef.current.value = ""
+                                  }
+                                }}
+                                placeholder="URL..."
+                                className="h-7 w-full min-w-0 sm:h-8"
+                              />
+                            </label>
+                            <Input
+                              ref={jumpscarePresetFileRef}
+                              type="file"
+                              accept="image/jpeg,image/png,image/gif,image/webp,image/bmp"
+                              aria-label="Jumpscare image file"
+                              className="hidden"
+                              onChange={(event) => {
+                                const file = event.currentTarget.files?.[0] ?? null
+                                event.currentTarget.value = ""
+                                setJumpscarePresetFile(file)
+                                if (file) setJumpscarePresetUrl("")
+                              }}
+                            />
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="icon"
+                              aria-label="Choose jumpscare image file"
+                              className="h-7 w-7 bg-transparent sm:h-8 sm:w-8"
+                              onClick={() => jumpscarePresetFileRef.current?.click()}
+                            >
+                              <Upload className="h-3 w-3" />
+                            </Button>
+                          </div>
+                          {jumpscarePresetFile && (
+                            <div className="flex min-w-0 items-center gap-2 text-xs">
+                              <p className="min-w-0 flex-1 truncate text-muted-foreground">{jumpscarePresetFile.name}</p>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-7 shrink-0 px-2 sm:h-8"
+                                onClick={() => setJumpscarePresetFile(null)}
+                              >
+                                Clear file
+                              </Button>
+                            </div>
+                          )}
+                          <div className="pt-2">
+                            <Button
+                              type="submit"
+                              className="w-full"
+                              disabled={jumpscarePresetSaving || !jumpscarePresetName.trim()}
+                            >
+                              {jumpscarePresetSaving ? "Adding..." : "Add jumpscare"}
+                            </Button>
+                          </div>
+                          {jumpscarePresetError && (
+                            <p role="alert" className="text-sm text-destructive">{jumpscarePresetError}</p>
+                          )}
+                        </form>
+                      </details>
+                      <section className="space-y-2 rounded-md border p-3">
+                        <h3 className="text-sm font-semibold">Manage existing jumpscares</h3>
+                        {jumpscarePresetLoading && (
+                          <p className="text-xs text-muted-foreground">Loading jumpscares…</p>
+                        )}
+                        {!jumpscarePresetLoading && jumpscarePresets.length === 0 && (
+                          <p className="text-xs text-muted-foreground">No jumpscares available.</p>
+                        )}
+                        <form
+                          className="flex items-end gap-2"
+                          onSubmit={(event) => {
+                            event.preventDefault()
+                            const lookup = jumpscarePresetLookup.trim().toLocaleLowerCase()
+                            const match = jumpscarePresets.find((preset) =>
+                              preset.name.trim().toLocaleLowerCase() === lookup)
+                            setSelectedJumpscarePresetName(match?.name ?? null)
+                            setJumpscarePresetEditName(match?.name ?? "")
+                            setJumpscarePresetEditUrl("")
+                            setJumpscarePresetEditFile(null)
+                            setJumpscarePresetManageError(match ? "" : "No jumpscare found with that name.")
+                          }}
+                        >
+                          <label className="min-w-0 flex-1 space-y-1 text-xs">
+                            <span>Find jumpscare by name</span>
+                            <Input
+                              value={jumpscarePresetLookup}
+                              onChange={(event) => {
+                                setJumpscarePresetLookup(event.target.value)
+                                setSelectedJumpscarePresetName(null)
+                              }}
+                              placeholder="Jumpscare Name"
+                              aria-label="Find jumpscare by name"
+                            />
+                          </label>
+                          <Button type="submit" disabled={jumpscarePresetLoading || jumpscarePresetSaving}>Load</Button>
+                        </form>
+                        {(() => {
+                          const selectedPreset = jumpscarePresets.find(
+                            (preset) => preset.name === selectedJumpscarePresetName,
+                          )
+                          if (!selectedPreset) return null
+                          return (
+                            <div key={selectedPreset.name} className="space-y-2 border-t pt-3">
+                              <div className="flex items-end gap-2">
+                                <img src={selectedPreset.url} alt="" className="h-12 w-12 rounded object-cover" />
+                                <label className="min-w-0 flex-1 space-y-1 text-xs">
+                                  <span>Jumpscare name</span>
+                                  <Input
+                                    value={jumpscarePresetEditName}
+                                    onChange={(event) => setJumpscarePresetEditName(event.target.value)}
+                                    maxLength={80}
+                                    placeholder="Jumpscare Name"
+                                    aria-label="Edit jumpscare name"
+                                  />
+                                </label>
+                              </div>
+                              <div className="flex min-w-0 items-end gap-2">
+                                <label className="min-w-0 flex-1 space-y-1 text-xs">
+                                  <span>File URL</span>
+                                  <Input
+                                    type="url"
+                                    aria-label="Replacement jumpscare file URL"
+                                    value={jumpscarePresetEditUrl}
+                                    onChange={(event) => {
+                                      setJumpscarePresetEditUrl(event.target.value)
+                                      if (event.target.value) {
+                                        setJumpscarePresetEditFile(null)
+                                        if (jumpscarePresetEditFileRef.current) jumpscarePresetEditFileRef.current.value = ""
+                                      }
+                                    }}
+                                    placeholder="URL..."
+                                    className="h-7 w-full min-w-0 sm:h-8"
+                                  />
+                                </label>
+                                <Input
+                                  ref={jumpscarePresetEditFileRef}
+                                  type="file"
+                                  accept="image/jpeg,image/png,image/gif,image/webp,image/bmp"
+                                  aria-label="Replacement jumpscare image file"
+                                  className="hidden"
+                                  onChange={(event) => {
+                                    const file = event.currentTarget.files?.[0] ?? null
+                                    event.currentTarget.value = ""
+                                    setJumpscarePresetEditFile(file)
+                                    if (file) setJumpscarePresetEditUrl("")
+                                  }}
+                                />
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="icon"
+                                  aria-label="Choose replacement jumpscare image file"
+                                  className="h-7 w-7 bg-transparent sm:h-8 sm:w-8"
+                                  onClick={() => jumpscarePresetEditFileRef.current?.click()}
+                                >
+                                  <Upload className="h-3 w-3" />
+                                </Button>
+                              </div>
+                              {jumpscarePresetEditFile && (
+                                <div className="flex min-w-0 items-center gap-2 text-xs">
+                                  <p className="min-w-0 flex-1 truncate text-muted-foreground">
+                                    {jumpscarePresetEditFile.name}
+                                  </p>
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 shrink-0 px-2 sm:h-8"
+                                    onClick={() => setJumpscarePresetEditFile(null)}
+                                  >
+                                    Clear file
+                                  </Button>
+                                </div>
+                              )}
+                              <div className="grid grid-cols-2 gap-2 pt-2">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  className="w-full"
+                                  disabled={jumpscarePresetSaving || !jumpscarePresetEditName.trim()}
+                                  onClick={() => void updateJumpscarePreset(selectedPreset)}
+                                >
+                                  Save changes
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="destructive"
+                                  className="w-full"
+                                  disabled={jumpscarePresetSaving}
+                                  onClick={() => void removeJumpscarePreset(selectedPreset)}
+                                >
+                                  Remove
+                                </Button>
+                              </div>
+                            </div>
+                          )
+                        })()}
+                        {jumpscarePresetManageError && (
+                          <p role="alert" className="text-sm text-destructive">{jumpscarePresetManageError}</p>
+                        )}
+                      </section>
+                      {jumpscarePresetNotice && (
+                        <p role="status" className="text-sm text-muted-foreground">{jumpscarePresetNotice}</p>
+                      )}
+                    </TabsContent>
+                  )}
+                  {permission("admin_console") && (
+                    <TabsContent value="running-memes" className="mt-0 flex flex-col gap-4 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:scrollbar-outset">
+                      <section className="order-last space-y-3 rounded-md border p-3">
+                        <h3 className="text-sm font-semibold">Speed modifier</h3>
+                        <Input
+                          aria-label="Running meme speed modifier"
+                          type="number"
+                          min={0}
+                          max={10}
+                          step={0.1}
+                          disabled={runningMemeSpeedLoading || runningMemeSpeedSaving}
+                          value={runningMemeSpeedModifier}
+                          onChange={(event) => setRunningMemeSpeedModifier(event.target.value)}
+                          onBlur={(event) => {
+                            const value = Number(event.currentTarget.value)
+                            if (Number.isFinite(value)) setRunningMemeSpeedModifier(value.toFixed(1))
+                          }}
+                        />
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="w-full"
+                          disabled={runningMemeSpeedLoading || runningMemeSpeedSaving}
+                          onClick={() => void saveRunningMemeSpeedSettings()}
+                        >
+                          {runningMemeSpeedSaving ? "Saving..." : "Save speed modifier"}
+                        </Button>
+                        {runningMemeSpeedNotice && (
+                          <p role="status" className="text-sm text-muted-foreground">
+                            {runningMemeSpeedNotice}
+                          </p>
+                        )}
+                      </section>
+                      <details className="rounded-md border">
+                        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Upload running meme</summary>
+                        <form
+                          className="space-y-2 px-3 pb-3"
+                          onSubmit={(event) => {
+                            event.preventDefault()
+                            void createRunningMeme()
+                          }}
+                        >
+                          <label className="block space-y-1 text-xs">
+                            <span>Running meme name</span>
+                            <Input
+                              value={runningMemeDisplayName}
+                              onChange={(event) => setRunningMemeDisplayName(event.target.value)}
+                              maxLength={80}
+                              placeholder="Running meme name"
+                              aria-label="Running meme name"
+                              required
+                            />
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            <label className="block space-y-1 text-xs">
+                              <span>Purchase price</span>
+                              <Input
+                                type="number"
+                                min={-1}
+                                step={1}
+                                value={runningMemePurchasePrice}
+                                onChange={(event) => setRunningMemePurchasePrice(event.target.value)}
+                                placeholder={String(pointPricing?.catalog.running_meme.purchase_default ?? "")}
+                                aria-label="Running meme purchase price"
+                              />
+                            </label>
+                            <label className="block space-y-1 text-xs">
+                              <span>Use price</span>
+                              <Input
+                                type="number"
+                                min={0}
+                                step={1}
+                                value={runningMemeUsePrice}
+                                onChange={(event) => setRunningMemeUsePrice(event.target.value)}
+                                placeholder={String(pointPricing?.catalog.running_meme.use_default ?? "")}
+                                aria-label="Running meme use price"
+                              />
+                            </label>
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex items-end gap-2">
+                              <label className="min-w-0 flex-1 space-y-1 text-xs">
+                                <span>File URL</span>
+                                <Input
+                                  type="url"
+                                  value={runningMemeUrl}
+                                  onChange={(event) => {
+                                    setRunningMemeUrl(event.target.value)
+                                    if (event.target.value) setRunningMemeFile(null)
+                                  }}
+                                  placeholder="URL..."
+                                  className="h-7 w-full sm:h-8"
+                                  aria-label="Running meme file URL"
+                                />
+                              </label>
+                              <div className="relative">
+                                <Input
+                                  ref={runningMemeFileInputRef}
+                                  type="file"
+                                  accept=".jpg,.jpeg,.png,.gif,image/jpeg,image/png,image/gif"
+                                  onChange={(event) => {
+                                    const file = event.target.files?.[0] ?? null
+                                    event.currentTarget.value = ""
+                                    setRunningMemeFile(file)
+                                    if (file) setRunningMemeUrl("")
+                                  }}
+                                  className="hidden"
+                                  id="admin-running-meme-file"
+                                  aria-label="Running meme image file"
+                                />
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="icon"
+                                  className="h-7 w-7 bg-transparent sm:h-8 sm:w-8"
+                                  asChild
+                                >
+                                  <label htmlFor="admin-running-meme-file" className="flex cursor-pointer items-center justify-center">
+                                    <Upload className="h-3 w-3" />
+                                  </label>
+                                </Button>
+                              </div>
+                            </div>
+                            {runningMemeFile && (
+                              <div className="flex min-w-0 items-center gap-2 text-xs">
+                                <p className="min-w-0 flex-1 truncate text-muted-foreground">{runningMemeFile.name}</p>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-7 shrink-0 px-2 sm:h-8"
+                                  onClick={() => {
+                                    setRunningMemeFile(null)
+                                    if (runningMemeFileInputRef.current) runningMemeFileInputRef.current.value = ""
+                                  }}
+                                >
+                                  Clear file
+                                </Button>
+                              </div>
+                            )}
+                          </div>
+                          <Button
+                            type="submit"
+                            disabled={runningMemeSaving || (!runningMemeFile && !runningMemeUrl.trim()) || !runningMemeDisplayName.trim() || !pointPricing}
+                            className="w-full"
+                          >
+                            {runningMemeSaving ? "Uploading..." : "Upload running meme"}
+                          </Button>
+                        </form>
+                      </details>
+
+                      <section className="space-y-2 rounded-md border p-3">
+                        <h3 className="text-sm font-semibold">Manage existing running memes</h3>
+                        {runningMemeLoading && <p className="text-xs text-muted-foreground">Loading...</p>}
+                        {!runningMemeLoading && runningMemePositions.length === 0 && (
+                          <p className="text-xs text-muted-foreground">No running memes yet.</p>
+                        )}
+                        <form
+                          className="flex items-end gap-2"
+                          onSubmit={(event) => {
+                            event.preventDefault()
+                            const lookup = runningMemeLookup.trim().toLocaleLowerCase()
+                            const match = runningMemePositions.find((item) =>
+                              [item.display_name, item.filename].some((value) => value.trim().toLocaleLowerCase() === lookup),
+                            )
+                            setSelectedRunningMemeId(match?.id ?? null)
+                            if (match) {
+                              setRunningMemePositionDrafts((current) => ({
+                                ...current,
+                                [match.id]: {
+                                  ...current[match.id],
+                                  display_name: match.display_name,
+                                  purchase_price: pointPricing?.catalog.running_meme.purchase_items[match.id] === undefined
+                                    ? ""
+                                    : String(pointPricing.catalog.running_meme.purchase_items[match.id]),
+                                  use_price: pointPricing?.catalog.running_meme.use_items[match.id] === undefined
+                                    ? ""
+                                    : String(pointPricing.catalog.running_meme.use_items[match.id]),
+                                },
+                              }))
+                              setRunningMemeError("")
+                            } else {
+                              setRunningMemeError("No running meme found with that name.")
+                            }
+                          }}
+                        >
+                          <label className="min-w-0 flex-1 space-y-1 text-xs">
+                            <span>Find running meme by name</span>
+                            <Input
+                              value={runningMemeLookup}
+                              onChange={(event) => {
+                                setRunningMemeLookup(event.target.value)
+                                setSelectedRunningMemeId(null)
+                              }}
+                              placeholder="Running meme name"
+                              aria-label="Find running meme by name"
+                            />
+                          </label>
+                          <Button type="submit" disabled={runningMemeLoading || pricingLoading || !pointPricing}>Load</Button>
+                        </form>
+                        {selectedRunningMemeId && (() => {
+                          const meme = runningMemePositions.find((item) => item.id === selectedRunningMemeId)
+                          if (!meme) return null
+                          const draft = runningMemePositionDrafts[meme.id] ?? {
+                            display_name: meme.display_name,
+                            purchase_price: "",
+                            use_price: "",
+                          }
+                          return (
+                            <form
+                              className="space-y-2 border-t pt-3"
+                              onSubmit={(event) => {
+                                event.preventDefault()
+                                void saveRunningMemePosition(meme)
+                              }}
+                            >
+                              <div className="flex items-center gap-2">
+                                {meme.url && <img src={meme.url} alt="" className="h-8 w-8 rounded-sm object-fill" />}
+                                <span className="min-w-0 flex-1 truncate text-xs">{meme.filename}</span>
+                              </div>
+                              <label className="block space-y-1 text-xs">
+                                <span>Running meme name</span>
+                                <Input
+                                  value={draft.display_name}
+                                  onChange={(event) => updateRunningMemePositionDraft(meme.id, "display_name", event.target.value)}
+                                  maxLength={80}
+                                  placeholder="Running meme name"
+                                  aria-label="Edit running meme name"
+                                  required
+                                />
+                              </label>
+                              <div className="grid grid-cols-2 gap-2">
+                                <label className="block space-y-1 text-xs">
+                                  <span>Purchase price</span>
+                                  <Input
+                                    type="number"
+                                    min={-1}
+                                    step={1}
+                                    value={draft.purchase_price}
+                                    onChange={(event) => updateRunningMemePositionDraft(meme.id, "purchase_price", event.target.value)}
+                                    placeholder={String(pointPricing?.catalog.running_meme.purchase_default ?? "")}
+                                    aria-label="Edit running meme purchase price"
+                                  />
+                                </label>
+                                <label className="block space-y-1 text-xs">
+                                  <span>Use price</span>
+                                  <Input
+                                    type="number"
+                                    min={0}
+                                    step={1}
+                                    value={draft.use_price}
+                                    onChange={(event) => updateRunningMemePositionDraft(meme.id, "use_price", event.target.value)}
+                                    placeholder={String(pointPricing?.catalog.running_meme.use_default ?? "")}
+                                    aria-label="Edit running meme use price"
+                                  />
+                                </label>
+                              </div>
+                              <Button
+                                type="submit"
+                                disabled={runningMemeSaving || !draft.display_name.trim() || !pointPricing}
+                                className="w-full"
+                              >
+                                {runningMemeSaving ? "Saving..." : "Save changes"}
+                              </Button>
+                            </form>
+                          )
+                        })()}
+                        {runningMemeError && <p role="alert" className="text-sm text-destructive">{runningMemeError}</p>}
+                        {runningMemeNotice && <p role="status" className="text-sm text-muted-foreground">{runningMemeNotice}</p>}
+                      </section>
+                    </TabsContent>
+                  )}
+                  {permission("admin_console") && (
+                    <TabsContent value="soundboard" className="mt-0 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:scrollbar-outset">
                       {renderAdminAssetManagement("sound")}
                     </TabsContent>
                   )}
                   {permission("admin_console") && (
-                    <TabsContent value="emoji" className="mt-0 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:pr-3">
+                    <TabsContent value="emoji" className="mt-0 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:scrollbar-outset">
                       {renderAdminAssetManagement("emoji")}
                     </TabsContent>
                   )}
                   {permission("admin_console") && (
-                    <TabsContent value="themes" className="mt-0 space-y-4 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:pr-3">
+                    <TabsContent value="themes" className="mt-0 space-y-4 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:scrollbar-outset">
                       <details
                         className="rounded-md border"
                         onToggle={(event) => {
@@ -5240,14 +9649,17 @@ if (!username) {
                       >
                         <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Upload theme</summary>
                         <form className="space-y-2 px-3 pb-3" onSubmit={(event) => void createAdminTheme(event)}>
-                          <Input
-                            value={adminThemeName}
-                            onChange={(event) => setAdminThemeName(event.target.value)}
-                            maxLength={80}
-                            placeholder="Theme Name"
-                            required
-                            aria-label="Theme name"
-                          />
+                          <label className="block space-y-1 text-xs">
+                            <span>Theme name</span>
+                            <Input
+                              value={adminThemeName}
+                              onChange={(event) => setAdminThemeName(event.target.value)}
+                              maxLength={80}
+                              placeholder="Theme Name"
+                              required
+                              aria-label="Theme name"
+                            />
+                          </label>
                           <div className="grid grid-cols-3 gap-2">
                             <label className="block space-y-1 text-xs">
                               <span>Background</span>
@@ -5281,27 +9693,30 @@ if (!username) {
                             </label>
                           </div>
                           <div className="space-y-1">
-                            <div className="flex gap-2">
-                              <Input
-                                type="url"
-                                value={adminThemeBackgroundUrl}
-                                onChange={(event) => {
-                                  setAdminThemeBackgroundUrl(event.target.value)
-                                  if (event.target.value) {
-                                    setAdminThemeBackgroundFile(null)
-                                    if (adminThemeBackgroundInputRef.current) {
-                                      adminThemeBackgroundInputRef.current.value = ""
+                            <div className="flex items-end gap-2">
+                              <label className="min-w-0 flex-1 space-y-1 text-xs">
+                                <span>Background image URL</span>
+                                <Input
+                                  type="url"
+                                  value={adminThemeBackgroundUrl}
+                                  onChange={(event) => {
+                                    setAdminThemeBackgroundUrl(event.target.value)
+                                    if (event.target.value) {
+                                      setAdminThemeBackgroundFile(null)
+                                      if (adminThemeBackgroundInputRef.current) {
+                                        adminThemeBackgroundInputRef.current.value = ""
+                                      }
                                     }
-                                  }
-                                }}
-                                placeholder="URL..."
-                                className="h-7 flex-1 sm:h-8"
-                                aria-label="Theme background image URL"
-                              />
+                                  }}
+                                  placeholder="URL..."
+                                  className="h-7 w-full sm:h-8"
+                                  aria-label="Theme background image URL"
+                                />
+                              </label>
                               <div className="relative">
                                 <Input
                                   type="file"
-                                  accept=".jpg,.jpeg,.png,.gif,image/jpeg,image/png,image/gif"
+                                  accept=".jpg,.jpeg,.png,image/jpeg,image/png"
                                   ref={adminThemeBackgroundInputRef}
                                   onChange={(event) => {
                                     const file = event.target.files?.[0] ?? null
@@ -5365,26 +9780,32 @@ if (!username) {
                             </Button>
                           )}
                           {(adminThemeBackgroundFile || adminThemeBackgroundUrl.trim()) && (
+                            <label className="block space-y-1 text-xs">
+                              <span>Background opacity</span>
+                              <Input
+                                type="number"
+                                min={0}
+                                max={1}
+                                step={0.05}
+                                value={adminThemeBackgroundOpacity}
+                                onChange={(event) => setAdminThemeBackgroundOpacity(event.target.value)}
+                                placeholder="0.2"
+                                aria-label="Theme background opacity"
+                              />
+                            </label>
+                          )}
+                          <label className="block space-y-1 text-xs">
+                            <span>Price</span>
                             <Input
                               type="number"
-                              min={0}
-                              max={1}
-                              step={0.05}
-                              value={adminThemeBackgroundOpacity}
-                              onChange={(event) => setAdminThemeBackgroundOpacity(event.target.value)}
-                              placeholder="0.2"
-                              aria-label="Theme background opacity"
+                              min={-1}
+                              step={1}
+                              value={adminThemePrice}
+                              onChange={(event) => setAdminThemePrice(event.target.value)}
+                              placeholder={String(pointPricing?.catalog.theme.default ?? 10_000)}
+                              aria-label="Theme price"
                             />
-                          )}
-                          <Input
-                            type="number"
-                            min={-1}
-                            step={1}
-                            value={adminThemePrice}
-                            onChange={(event) => setAdminThemePrice(event.target.value)}
-                            placeholder={String(pointPricing?.catalog.theme.default ?? 10_000)}
-                            aria-label="Theme price"
-                          />
+                          </label>
                           <div className="space-y-2 pt-2">
                             <div className="grid grid-cols-2 gap-2">
                               <Button type="button" variant="outline" className="w-full" onClick={() => void previewAdminTheme()}>
@@ -5405,7 +9826,7 @@ if (!username) {
                       <section className="space-y-2 rounded-md border p-3">
                         <h3 className="text-sm font-semibold">Manage existing themes</h3>
                         <form
-                          className="flex gap-2"
+                          className="flex items-end gap-2"
                           onSubmit={(event) => {
                             event.preventDefault()
                             const match = adminThemes.find((themeOption) =>
@@ -5431,7 +9852,8 @@ if (!username) {
                             }
                           }}
                         >
-                          <div className="min-w-0 flex-1">
+                          <label className="min-w-0 flex-1 space-y-1 text-xs">
+                            <span>Find theme by name</span>
                             <Input
                               value={adminThemeLookup}
                               onChange={(event) => {
@@ -5441,7 +9863,7 @@ if (!username) {
                               placeholder="Theme name"
                               aria-label="Find theme by name"
                             />
-                          </div>
+                          </label>
                           <Button type="submit">Load</Button>
                         </form>
                         {selectedAdminThemeId && !adminThemes.find((item) => item.asset_id === selectedAdminThemeId) && (
@@ -5463,17 +9885,20 @@ if (!username) {
                                 {renderThemeSwatch(themeOption, "h-8 w-8", "rounded-sm border")}
                                 <span className="min-w-0 flex-1 truncate text-xs">{themeOption.name}</span>
                               </div>
-                              <Input
-                                value={draft.name}
-                                onChange={(event) => setAdminThemeDrafts((current) => ({
-                                  ...current,
-                                  [themeOption.asset_id]: { ...draft, name: event.target.value },
-                                }))}
-                                maxLength={80}
-                                placeholder="Theme Name"
-                                required
-                                aria-label="Edit theme name"
-                              />
+                              <label className="block space-y-1 text-xs">
+                                <span>Theme name</span>
+                                <Input
+                                  value={draft.name}
+                                  onChange={(event) => setAdminThemeDrafts((current) => ({
+                                    ...current,
+                                    [themeOption.asset_id]: { ...draft, name: event.target.value },
+                                  }))}
+                                  maxLength={80}
+                                  placeholder="Theme Name"
+                                  required
+                                  aria-label="Edit theme name"
+                                />
+                              </label>
                               <div className="grid grid-cols-3 gap-2">
                                 <label className="block space-y-1 text-xs">
                                   <span>Background</span>
@@ -5516,41 +9941,47 @@ if (!username) {
                                 </label>
                               </div>
                               {!themeOption.is_standard && (
-                                <Input
-                                  type="number"
-                                  min={-1}
-                                  step={1}
-                                  value={draft.price}
-                                  placeholder={String(pointPricing?.catalog.theme.default ?? 10_000)}
-                                  onChange={(event) => setAdminThemeDrafts((current) => ({
-                                    ...current,
-                                    [themeOption.asset_id]: { ...draft, price: event.target.value },
-                                  }))}
-                                  aria-label="Edit theme price"
-                                />
-                              )}
-                              <div className="space-y-1">
-                                <div className="flex gap-2">
+                                <label className="block space-y-1 text-xs">
+                                  <span>Price</span>
                                   <Input
-                                    type="url"
-                                    value={draft.background_url}
+                                    type="number"
+                                    min={-1}
+                                    step={1}
+                                    value={draft.price}
+                                    placeholder={String(pointPricing?.catalog.theme.default ?? 10_000)}
                                     onChange={(event) => setAdminThemeDrafts((current) => ({
                                       ...current,
-                                      [themeOption.asset_id]: {
-                                        ...draft,
-                                        background_url: event.target.value,
-                                        ...(event.target.value ? { background_file: null } : {}),
-                                        ...(event.target.value ? { remove_background: false } : {}),
-                                      },
+                                      [themeOption.asset_id]: { ...draft, price: event.target.value },
                                     }))}
-                                    placeholder="URL..."
-                                    className="h-7 flex-1 sm:h-8"
-                                    aria-label="Edit theme background URL"
+                                    aria-label="Edit theme price"
                                   />
+                                </label>
+                              )}
+                              <div className="space-y-1">
+                                <div className="flex items-end gap-2">
+                                  <label className="min-w-0 flex-1 space-y-1 text-xs">
+                                    <span>Background image URL</span>
+                                    <Input
+                                      type="url"
+                                      value={draft.background_url}
+                                      onChange={(event) => setAdminThemeDrafts((current) => ({
+                                        ...current,
+                                        [themeOption.asset_id]: {
+                                          ...draft,
+                                          background_url: event.target.value,
+                                          ...(event.target.value ? { background_file: null } : {}),
+                                          ...(event.target.value ? { remove_background: false } : {}),
+                                        },
+                                      }))}
+                                      placeholder="URL..."
+                                      className="h-7 w-full sm:h-8"
+                                      aria-label="Edit theme background URL"
+                                    />
+                                  </label>
                                   <div className="relative">
                                     <Input
                                       type="file"
-                                      accept=".jpg,.jpeg,.png,.gif,image/jpeg,image/png,image/gif"
+                                      accept=".jpg,.jpeg,.png,image/jpeg,image/png"
                                       onChange={(event) => {
                                         const file = event.target.files?.[0] ?? null
                                         event.currentTarget.value = ""
@@ -5616,18 +10047,21 @@ if (!username) {
                                 </label>
                               )}
                               {(themeOption.background_image_exists || draft.background_file || draft.background_url.trim()) && (
-                                <Input
-                                  type="number"
-                                  min={0}
-                                  max={1}
-                                  step={0.05}
-                                  value={draft.background_opacity}
-                                  onChange={(event) => setAdminThemeDrafts((current) => ({
-                                    ...current,
-                                    [themeOption.asset_id]: { ...draft, background_opacity: event.target.value },
-                                  }))}
-                                  aria-label="Edit theme background opacity"
-                                />
+                                <label className="block space-y-1 text-xs">
+                                  <span>Background opacity</span>
+                                  <Input
+                                    type="number"
+                                    min={0}
+                                    max={1}
+                                    step={0.05}
+                                    value={draft.background_opacity}
+                                    onChange={(event) => setAdminThemeDrafts((current) => ({
+                                      ...current,
+                                      [themeOption.asset_id]: { ...draft, background_opacity: event.target.value },
+                                    }))}
+                                    aria-label="Edit theme background opacity"
+                                  />
+                                </label>
                               )}
                               <div className="space-y-2 pt-2">
                                 <div className="grid grid-cols-2 gap-2">
@@ -5678,31 +10112,37 @@ if (!username) {
                     </TabsContent>
                   )}
                   {permission("admin_console") && (
-                    <TabsContent value="badges" className="mt-0 space-y-4 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:pr-3">
+                    <TabsContent value="badges" className="mt-0 space-y-4 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:scrollbar-outset">
                       <details className="rounded-md border">
                         <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Upload badge</summary>
                         <form className="space-y-2 px-3 pb-3" onSubmit={(event) => void createAdminBadge(event)}>
-                          <Input
-                            value={adminBadgeName}
-                            onChange={(event) => setAdminBadgeName(event.target.value)}
-                            maxLength={120}
-                            placeholder="Badge Name"
-                            aria-label="Badge name"
-                            required
-                          />
+                          <label className="block space-y-1 text-xs">
+                            <span>Badge name</span>
+                            <Input
+                              value={adminBadgeName}
+                              onChange={(event) => setAdminBadgeName(event.target.value)}
+                              maxLength={120}
+                              placeholder="Badge Name"
+                              aria-label="Badge name"
+                              required
+                            />
+                          </label>
                           <div className="space-y-1">
-                            <div className="flex gap-2">
-                              <Input
-                                type="url"
-                                value={adminBadgeUrl}
-                                onChange={(event) => {
-                                  setAdminBadgeUrl(event.target.value)
-                                  if (event.target.value) setAdminBadgeFile(null)
-                                }}
-                                placeholder="URL..."
-                                className="h-7 flex-1 sm:h-8"
-                                aria-label="Badge image URL"
-                              />
+                            <div className="flex items-end gap-2">
+                              <label className="min-w-0 flex-1 space-y-1 text-xs">
+                                <span>File URL</span>
+                                <Input
+                                  type="url"
+                                  value={adminBadgeUrl}
+                                  onChange={(event) => {
+                                    setAdminBadgeUrl(event.target.value)
+                                    if (event.target.value) setAdminBadgeFile(null)
+                                  }}
+                                  placeholder="URL..."
+                                  className="h-7 w-full sm:h-8"
+                                  aria-label="Badge file URL"
+                                />
+                              </label>
                               <div className="relative">
                                 <Input
                                   type="file"
@@ -5750,7 +10190,7 @@ if (!username) {
                         {adminBadgeError && <p role="alert" className="text-sm text-destructive">{adminBadgeError}</p>}
                         {adminBadgeNotice && <p role="status" className="text-sm text-muted-foreground">{adminBadgeNotice}</p>}
                         <form
-                          className="flex gap-2"
+                          className="flex items-end gap-2"
                           onSubmit={(event) => {
                             event.preventDefault()
                             const match = adminBadges.find((badge) =>
@@ -5760,47 +10200,56 @@ if (!username) {
                             setAdminBadgeError(match ? "" : "No badge found with that name.")
                           }}
                         >
-                          <Input
-                            value={adminBadgeLookup}
-                            onChange={(event) => {
-                              setAdminBadgeLookup(event.target.value)
-                              setSelectedAdminBadgeId(null)
-                            }}
-                            placeholder="Badge Name"
-                            aria-label="Find badge by name"
-                          />
+                          <label className="min-w-0 flex-1 space-y-1 text-xs">
+                            <span>Find badge by name</span>
+                            <Input
+                              value={adminBadgeLookup}
+                              onChange={(event) => {
+                                setAdminBadgeLookup(event.target.value)
+                                setSelectedAdminBadgeId(null)
+                              }}
+                              placeholder="Badge Name"
+                              aria-label="Find badge by name"
+                            />
+                          </label>
                           <Button type="submit">Load</Button>
                         </form>
                         {!adminBadges.length && <p className="text-xs text-muted-foreground">No badges have been created.</p>}
                       </section>
                       {selectedAdminBadgeId && adminBadges.filter((badge) => badge.asset_id === selectedAdminBadgeId).map((badge) => (
                         <section key={badge.asset_id} className="space-y-2 rounded-md border p-3">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-end gap-2">
                             <img src={badge.url} alt="" className="h-8 w-8 object-contain" />
-                            <Input
-                              value={adminBadgeDrafts[badge.asset_id]?.name ?? badge.name}
-                              onChange={(event) => setAdminBadgeDrafts((current) => ({
-                                ...current,
-                                [badge.asset_id]: { name: event.target.value },
-                              }))}
-                              maxLength={120}
-                              placeholder="Badge Name"
-                              aria-label={`Edit ${badge.name} badge name`}
-                            />
+                            <label className="min-w-0 flex-1 space-y-1 text-xs">
+                              <span>Badge name</span>
+                              <Input
+                                value={adminBadgeDrafts[badge.asset_id]?.name ?? badge.name}
+                                onChange={(event) => setAdminBadgeDrafts((current) => ({
+                                  ...current,
+                                  [badge.asset_id]: { name: event.target.value },
+                                }))}
+                                maxLength={120}
+                                placeholder="Badge Name"
+                                aria-label={`Edit ${badge.name} badge name`}
+                              />
+                            </label>
                           </div>
                           <div className="space-y-1">
-                            <div className="flex gap-2">
-                              <Input
-                                type="url"
-                                value={adminBadgeReplacementUrls[badge.asset_id] ?? ""}
-                                onChange={(event) => {
-                                  setAdminBadgeReplacementUrls((current) => ({ ...current, [badge.asset_id]: event.target.value }))
-                                  if (event.target.value) setAdminBadgeReplacementFiles((current) => ({ ...current, [badge.asset_id]: null }))
-                                }}
-                                placeholder="URL..."
-                                className="h-7 flex-1 sm:h-8"
-                                aria-label={`Replace ${badge.name} image URL`}
-                              />
+                            <div className="flex items-end gap-2">
+                              <label className="min-w-0 flex-1 space-y-1 text-xs">
+                                <span>File URL</span>
+                                <Input
+                                  type="url"
+                                  value={adminBadgeReplacementUrls[badge.asset_id] ?? ""}
+                                  onChange={(event) => {
+                                    setAdminBadgeReplacementUrls((current) => ({ ...current, [badge.asset_id]: event.target.value }))
+                                    if (event.target.value) setAdminBadgeReplacementFiles((current) => ({ ...current, [badge.asset_id]: null }))
+                                  }}
+                                  placeholder="URL..."
+                                  className="h-7 w-full sm:h-8"
+                                  aria-label={`Replace ${badge.name} file URL`}
+                                />
+                              </label>
                               <div className="relative">
                                 <Input
                                   type="file"
@@ -5876,10 +10325,10 @@ if (!username) {
 
           {username && !isAdmin && (
             <div className="relative z-10 order-4 md:order-4 lg:order-2">
-              <Card className="card-hover flex flex-col h-auto max-h-[80dvh] overflow-hidden lg:h-[calc(100dvh_-_18rem)] lg:max-h-none lg:overflow-visible lg:!transition-[transform,box-shadow]">
+              <Card className="card-hover flex flex-col h-auto max-h-[120dvh] overflow-hidden lg:h-[calc(100dvh_-_18rem)] lg:max-h-none lg:overflow-visible lg:!transition-[transform,box-shadow]">
                 <CardHeader className="pb-2 sm:pb-3 flex-shrink-0">
                   <CardTitle className="text-base sm:text-lg">Point Shop</CardTitle>
-                  <CardDescription className="text-xs">Preview and unlock sounds and emojis</CardDescription>
+                  <CardDescription className="text-xs">Spend your points to unlock stuff</CardDescription>
                 </CardHeader>
                 <CardContent className="min-h-0 flex-1 overflow-hidden p-3 sm:p-6">
                   <Tabs
@@ -5887,28 +10336,64 @@ if (!username) {
                     onValueChange={(value) => setShopCategory(value as ShopCategory)}
                     className="flex h-full flex-col"
                   >
-                    <TabsList data-columns="4" className="joined-tabs grid w-full grid-cols-4 mb-3 h-8 sm:h-10 flex-shrink-0">
-                      <TabsTrigger value="emoji" className="gap-1 text-[10px] sm:text-xs px-1">
-                        <Smile className="h-3 w-3" /> Emojis
+                    <TabsList data-columns="3" className="joined-tabs grid w-full grid-cols-6 grid-rows-2 mb-3 h-auto flex-shrink-0">
+                      <TabsTrigger value="emoji" className="col-span-2 gap-1 text-[10px] sm:text-xs px-1">
+                        <Smile className="h-3 w-3" /> Emoji
                       </TabsTrigger>
-                      <TabsTrigger value="sound" className="gap-1 text-[10px] sm:text-xs px-1">
+                      <TabsTrigger value="sound" className="col-span-2 gap-1 text-[10px] sm:text-xs px-1">
                         <Volume2 className="h-3 w-3" /> Sounds
                       </TabsTrigger>
-                      <TabsTrigger value="theme" className="gap-1 text-[10px] sm:text-xs px-1">
+                      <TabsTrigger value="running_meme" className="col-span-2 gap-1 text-[10px] sm:text-xs px-1">
+                        <Footprints className="h-3 w-3" />
+                        Run
+                      </TabsTrigger>
+                      <TabsTrigger value="theme" className="col-span-2 gap-1 text-[10px] sm:text-xs px-1">
                         <Palette className="h-3 w-3" /> Themes
                       </TabsTrigger>
-                      <TabsTrigger value="add" className="gap-1 text-[10px] sm:text-xs px-1">
+                      <TabsTrigger value="button" className="col-span-2 gap-1 text-[10px] sm:text-xs px-1">
+                        <MousePointerClick className="h-3 w-3" /> Button
+                      </TabsTrigger>
+                      <TabsTrigger value="add" className="col-span-2 gap-1 text-[10px] sm:text-xs px-1">
                         <Upload className="h-3 w-3" /> Add
                       </TabsTrigger>
                     </TabsList>
-                    {(["emoji", "sound", "theme", "add"] as const).map((category) => (
+                    {(["emoji", "sound", "theme", "running_meme", "add", "button"] as const).map((category) => (
                       <TabsContent
                         key={category}
                         value={category}
                         className="mt-0 min-h-0 flex-1 overflow-hidden"
                       >
-                        {category === "add" ? (
-                          <ScrollArea className="h-full pr-2">
+                        {category === "button" ? (
+                          <div className="flex h-full flex-col items-center justify-center gap-8 p-2">
+                            <button
+                              type="button"
+                              aria-label={buttonAlreadyPressed ? "Button pressed" : "Press the Button"}
+                              aria-pressed={buttonAlreadyPressed}
+                              className="button-reward w-full"
+                              disabled={
+                                buttonPressing
+                                || shopLoading
+                                || shopAssets.button_price === null
+                                || shopAssets.button_price < 0
+                                || currentPoints === null
+                                || currentPoints < shopAssets.button_price
+                                || buttonAlreadyPressed
+                              }
+                              onClick={() => void pressShopButton()}
+                            >
+                              <span className="button-reward-side" aria-hidden="true" />
+                              <span className="button-reward-cap" aria-hidden="true" />
+                            </button>
+                            <p className="text-sm font-semibold">
+                              {shopAssets.button_price === null
+                                ? "Loading..."
+                                : shopAssets.button_price === -1
+                                  ? "Unavailable"
+                                  : `${shopAssets.button_price.toLocaleString()}❖`}
+                            </p>
+                          </div>
+                        ) : category === "add" ? (
+                          <ScrollArea className="h-full">
                             <div className="space-y-4">
                               {(["emoji", "sound"] as const).map((assetType) => {
                                 const draft = proposalDrafts[assetType]
@@ -6059,18 +10544,21 @@ if (!username) {
                                   ? emojiShopSearch
                                   : category === "sound"
                                     ? soundShopSearch
-                                    : themeShopSearch
+                                    : category === "theme"
+                                      ? themeShopSearch
+                                      : runningMemeShopSearch
                               }
                               onChange={(event) => {
                                 if (category === "emoji") setEmojiShopSearch(event.target.value)
                                 else if (category === "sound") setSoundShopSearch(event.target.value)
-                                else setThemeShopSearch(event.target.value)
+                                else if (category === "theme") setThemeShopSearch(event.target.value)
+                                else setRunningMemeShopSearch(event.target.value)
                               }}
-                              placeholder={`Search ${category === "theme" ? "themes" : category === "sound" ? "sounds" : "emojis"}...`}
-                              aria-label={`Search shop ${category === "theme" ? "themes" : category === "sound" ? "sounds" : "emojis"}`}
+                              placeholder={`Search ${category === "theme" ? "themes" : category === "sound" ? "sounds" : category === "running_meme" ? "running memes" : "emojis"}...`}
+                              aria-label={`Search shop ${category === "theme" ? "themes" : category === "sound" ? "sounds" : category === "running_meme" ? "running memes" : "emojis"}`}
                               className="h-7 flex-shrink-0 text-xs sm:h-8 sm:text-sm"
                             />
-                            <ScrollArea className="min-h-0 flex-1 pr-2">
+                            <ScrollArea className="min-h-0 flex-1">
                               {shopLoading && (
                                 <p role="status" className="py-4 text-center text-xs text-muted-foreground">
                                   Loading shop items...
@@ -6079,8 +10567,8 @@ if (!username) {
                               {!shopLoading && filteredShopAssets(category).length === 0 && (
                                 <p className="py-4 text-center text-xs text-muted-foreground">
                                   {shopAssets[category].length === 0
-                                    ? `No ${category === "theme" ? "themes" : category === "sound" ? "sounds" : "emojis"} available.`
-                                    : `No ${category === "theme" ? "themes" : category === "sound" ? "sounds" : "emojis"} match your search.`}
+                                    ? `No ${category === "theme" ? "themes" : category === "sound" ? "sounds" : category === "running_meme" ? "running memes" : "emojis"} available.`
+                                    : `No ${category === "theme" ? "themes" : category === "sound" ? "sounds" : category === "running_meme" ? "running memes" : "emojis"} match your search.`}
                                 </p>
                               )}
                               <div className="space-y-2" data-testid={`shop-${category}-items`}>
@@ -6099,6 +10587,18 @@ if (!username) {
                                           alt={asset.name}
                                           className="h-8 w-8 flex-shrink-0 object-contain"
                                         />
+                                      ) : category === "running_meme" ? (
+                                        asset.url ? (
+                                          <img
+                                            src={asset.url}
+                                            alt={asset.name}
+                                            className="h-8 w-8 flex-shrink-0 object-fill"
+                                          />
+                                        ) : (
+                                          <span className="flex h-8 w-8 flex-shrink-0 items-center justify-center">
+                                            <ImageIcon className="h-4 w-4 text-muted-foreground" />
+                                          </span>
+                                        )
                                       ) : themeOption ? (
                                         <Button
                                           type="button"
@@ -6202,26 +10702,273 @@ if (!username) {
                     Pop-up blocked. <a href="/chat" className="underline">Open chat page</a>
                   </p>
                 )}
+                {chatEvents.length > 0 && selectedChatEvent && (
+                  <section aria-label="Active polls and bets" className="shrink-0 space-y-2 rounded-md border bg-card/80 p-2">
+                    {chatEvents.length > 1 && (
+                      <div className="flex gap-1 overflow-x-auto pb-1">
+                        {chatEvents.map((event) => (
+                          <Button
+                            key={event.id}
+                            type="button"
+                            size="sm"
+                            variant={event.id === selectedChatEvent.id ? "default" : "outline"}
+                            aria-pressed={event.id === selectedChatEvent.id}
+                            onClick={() => {
+                              setSelectedChatEventId(event.id)
+                              setChatEventCollapsed(false)
+                            }}
+                            className="h-7 shrink-0 px-2 text-[10px]"
+                          >
+                            {event.kind === "poll" ? "Poll" : "Bet"} · {event.question}
+                          </Button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[10px] font-medium uppercase text-muted-foreground">
+                          {selectedChatEvent.kind === "poll" ? "Poll" : "Bet"}
+                          {selectedChatEvent.status !== "active" ? " · Closed" : ""}
+                        </p>
+                        <p className="break-words text-xs font-semibold">{selectedChatEvent.question}</p>
+                      </div>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        className="h-6 w-6 shrink-0"
+                        aria-label={chatEventCollapsed ? "Expand poll or bet" : "Collapse poll or bet"}
+                        aria-expanded={!chatEventCollapsed}
+                        onClick={() => setChatEventCollapsed((collapsed) => !collapsed)}
+                      >
+                        {chatEventCollapsed
+                          ? <ChevronDown className="h-3.5 w-3.5" />
+                          : <ChevronUp className="h-3.5 w-3.5" />}
+                      </Button>
+                    </div>
+                    {!chatEventCollapsed && (
+                      <div className="space-y-1.5">
+                        {selectedChatEvent.choices.map((choice) => {
+                          const count = selectedChatEvent.votes[choice.id] ?? 0
+                          const stakeTotal = selectedChatEvent.stakes[choice.id] ?? 0
+                          const alreadyVoted = selectedChatEvent.my_vote !== null
+                          const alreadyStaked = selectedChatEvent.my_stake !== null
+                          const hasVotedForChoice = selectedChatEvent.my_vote?.includes(choice.id) ?? false
+                          const selectedForVote = chatEventSelectedVoteChoices[selectedChatEvent.id]?.includes(choice.id) ?? false
+                          return (
+                            <div key={choice.id} className="flex flex-wrap items-center gap-2">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant={hasVotedForChoice || selectedForVote || selectedChatEvent.my_stake?.choice_id === choice.id ? "secondary" : "outline"}
+                                disabled={
+                                  selectedChatEvent.status !== "active"
+                                  || (selectedChatEvent.kind === "poll" && alreadyVoted)
+                                  || (selectedChatEvent.kind === "bet" && alreadyStaked)
+                                }
+                                onClick={() => {
+                                  setChatEventInteractionError("")
+                                  setChatEventSelectedVoteChoices((current) => {
+                                    const selected = current[selectedChatEvent.id] ?? []
+                                    const choiceIds = selectedChatEvent.multiple_choice
+                                      ? selected.includes(choice.id)
+                                        ? selected.filter((choiceId) => choiceId !== choice.id)
+                                        : [...selected, choice.id]
+                                      : [choice.id]
+                                    return { ...current, [selectedChatEvent.id]: choiceIds }
+                                  })
+                                }}
+                                aria-pressed={selectedForVote || hasVotedForChoice || selectedChatEvent.my_stake?.choice_id === choice.id}
+                                className="h-7 min-w-0 flex-1 justify-between gap-2 text-[11px]"
+                              >
+                                <span className="truncate">{choice.label}</span>
+                                <span className="shrink-0 text-muted-foreground">
+                                  {selectedChatEvent.kind === "poll" ? count : `${stakeTotal} pts`}
+                                </span>
+                              </Button>
+                              {permission("panel_access")
+                                && selectedChatEvent.kind === "bet"
+                                && (
+                                  selectedChatEvent.status === "closed"
+                                  || (
+                                    selectedChatEvent.status === "settling"
+                                    && selectedChatEvent.settlement?.outcome === choice.id
+                                  )
+                                )
+                                && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  onClick={() => void resolveChatBet(selectedChatEvent, choice.id)}
+                                  className="h-7 px-2 text-[10px]"
+                                >
+                                  {selectedChatEvent.status === "settling" ? "Continue" : "Resolve"}
+                                </Button>
+                              )}
+                            </div>
+                          )
+                        })}
+                        {selectedChatEvent.kind === "bet" && selectedChatEvent.status === "active" && !selectedChatEvent.my_stake
+                          && (
+                          <label className="flex items-center gap-2 text-[10px] text-muted-foreground">
+                            Bet
+                            <Input
+                              type="number"
+                              min={1}
+                              max={1_000_000_000}
+                              step={1}
+                              value={chatEventStakeAmount}
+                              onChange={(event) => {
+                                setChatEventStakeAmount(event.target.value)
+                                setChatEventInteractionError("")
+                              }}
+                              className="h-7 w-24 text-xs"
+                              aria-label="Bet stake amount"
+                            />
+                            points
+                          </label>
+                        )}
+                        {selectedChatEvent.my_stake && (
+                          <p className="text-[10px] text-muted-foreground">
+                            Your stake: {selectedChatEvent.my_stake.amount} points
+                          </p>
+                        )}
+                        {selectedChatEvent.kind === "poll"
+                          && !selectedChatEvent.multiple_choice
+                          && selectedChatEvent.status === "active"
+                          && !selectedChatEvent.my_vote
+                          && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-7 w-full text-[10px]"
+                            onClick={() => void voteInChatEvent(
+                              selectedChatEvent,
+                              chatEventSelectedVoteChoices[selectedChatEvent.id] ?? [],
+                            )}
+                          >
+                            Confirm choice
+                          </Button>
+                        )}
+                        {selectedChatEvent.kind === "bet"
+                          && selectedChatEvent.status === "active"
+                          && !selectedChatEvent.my_stake
+                          && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-7 w-full text-[10px]"
+                            onClick={() => void stakeOnChatEvent(
+                              selectedChatEvent,
+                              chatEventSelectedVoteChoices[selectedChatEvent.id]?.[0],
+                            )}
+                          >
+                            Confirm choice
+                          </Button>
+                        )}
+                        {selectedChatEvent.kind === "poll"
+                          && selectedChatEvent.multiple_choice
+                          && selectedChatEvent.status === "active"
+                          && !selectedChatEvent.my_vote && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-7 w-full text-[10px]"
+                            onClick={() => void voteInChatEvent(
+                              selectedChatEvent,
+                              chatEventSelectedVoteChoices[selectedChatEvent.id] ?? [],
+                            )}
+                          >
+                            Confirm choice
+                          </Button>
+                        )}
+                        {chatEventInteractionError && (
+                          <p role="alert" className="text-[10px] text-destructive">
+                            {chatEventInteractionError}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </section>
+                )}
                 <div
-			  className="min-h-0 flex-1 overflow-y-auto pr-2"
+			  className="min-h-0 flex-1 overflow-y-auto scrollbar-outset"
 			  ref={chatBoxRef}
 			  style={{ display: "flex", flexDirection: "column" }}
 			>
 			  <div className="space-y-1.5 sm:space-y-2">
 				{Array.isArray(chatMessages) && chatMessages.length > 0 ? (
 				  [...chatMessages].map((msg, idx) => {
-					if (msg.system) {
+            const canDeleteAnyMessage =
+              isAdmin || ["admin", "administrator"].includes(currentRank.toLowerCase())
+            const canDeleteOwnMessage = [
+              "user",
+              "vip",
+              "mod",
+              "moderator",
+              "admin",
+              "administrator",
+            ].includes(currentRank.toLowerCase())
+            const canDeleteThisMessage = Boolean(
+              msg.id &&
+              (
+                canDeleteAnyMessage ||
+                (!msg.system && canDeleteOwnMessage && (
+                  msg.user.toLowerCase() === username.toLowerCase() ||
+                  (
+                    ["mod", "moderator"].includes(currentRank.toLowerCase()) &&
+                    ["user", "vip"].includes((msg.rank ?? "").toLowerCase())
+                  )
+                ))
+              ),
+            )
+            const handleMessageTouch = (event: React.TouchEvent<HTMLDivElement>) => {
+              if (event.target instanceof Element && event.target.closest("button")) return
+              if (msg.id && canDeleteThisMessage) {
+                setMobileSelectedChatMessageId((current) => current === msg.id ? null : msg.id!)
+              }
+            }
+					if (msg.system || msg.deleted) {
 					  return (
 						<div
 						  key={msg.id || idx}
-						  className={`rounded px-1 py-0.5 leading-tight sm:px-1.5 sm:py-0.5 ${isChatOnly ? "text-[13px]" : "text-[10px] sm:text-[13px]"}`}
+						  className={`group flex items-start justify-between gap-2 rounded px-1 py-0.5 leading-tight sm:px-1.5 sm:py-0.5 ${isChatOnly ? "text-[13px]" : "text-[10px] sm:text-[13px]"}`}
+              onTouchStart={handleMessageTouch}
 						  style={{
                 backgroundColor: "var(--chat-system-message-background)",
                 color: "var(--chat-system-message-foreground)",
               }}
 						>
-						  {msg.actor && <span>{msg.actor}: </span>}
-						  <span className="break-words">{msg.message}</span>
+              <span
+                className="min-w-0 flex-1 break-words"
+              >
+						    {msg.system && msg.actor && <span>{msg.actor}: </span>}
+						    <span className={msg.system && msg.rainbow ? "chat-rainbow-message" : ""}>
+                  {msg.deleted
+                    ? "message deleted"
+                    : msg.system && msg.rainbow
+                    ? msg.message.replace(/^\[([^\]]+)\] JUST PRESSED THE BUTTON!!!$/, "$1 JUST PRESSED THE BUTTON!!!")
+                    : msg.message}
+                </span>
+              </span>
+              {!msg.deleted && canDeleteThisMessage && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Delete message"
+                  title="Delete message"
+                  data-control-size-exempt
+                  data-mobile-selected={mobileSelectedChatMessageId === msg.id ? "true" : undefined}
+                  className={`h-4 w-4 flex-shrink-0 -translate-x-0.5 text-red-500/80 ${mobileSelectedChatMessageId === msg.id ? "opacity-80" : "opacity-0"} transition-opacity group-hover:opacity-80 hover:!opacity-100 hover:text-red-500 focus-visible:opacity-100 sm:-translate-x-1`}
+                  onClick={() => {
+                    setMobileSelectedChatMessageId(null)
+                    deleteMessage(msg.id!)
+                  }}
+                >
+                  <X className="h-3 w-3" />
+                </Button>
+              )}
 						</div>
 					  )
 					}
@@ -6231,9 +10978,10 @@ if (!username) {
 					return (
 					  <div
 						key={idx} // Add stable key
-						className={`group ${isChatOnly ? "text-sm" : "text-[11px] sm:text-sm"} p-1.5 sm:p-2 rounded flex items-start justify-between gap-2 ${
+						className={`group ${isChatOnly ? "text-sm" : "text-[11px] sm:text-sm"} flex items-start justify-between gap-2 rounded px-1 py-0.5 leading-tight sm:px-1.5 sm:py-0.5 ${
 						  isMentioned ? "mention-highlight-self" : ""
 						}`}
+            onTouchStart={handleMessageTouch}
 					  >
 						<div className="flex-1 min-w-0 break-words">
 						  <span
@@ -6263,7 +11011,7 @@ if (!username) {
                   >
                     Reply
                   </Button>
-                  {canInspectUsers && (
+                  {canInspectChatUsers && msg.user.toLowerCase() !== username.toLowerCase() && (
                     <Button
                       type="button"
                       variant="ghost"
@@ -6276,19 +11024,30 @@ if (!username) {
                   )}
                 </span>
               </span>{" "}
-						  <span className="break-words" style={{ color: "var(--card-foreground)" }}>
-                {renderMessageWithEmojis(msg.message, msg.literal_emojis, msg.user)}
+						  <span
+                className="break-words"
+                style={{ color: "var(--card-foreground)" }}
+              >
+                {renderMessageWithEmojis(msg.message, msg.literal_emojis, msg.user, msg.mention_ranks)}
               </span>
 						</div>
 
-            {msg.id && (
+            {canDeleteThisMessage && (
 						  <Button
+                type="button"
 							variant="ghost"
 							size="icon"
-							className="h-4 w-4 sm:h-5 sm:w-5 flex-shrink-0 opacity-0 group-hover:opacity-100 hover:text-red-500 transition-opacity"
-							onClick={() => deleteMessage(msg.id!)}
+							aria-label="Delete message"
+							title="Delete message"
+							data-control-size-exempt
+							data-mobile-selected={mobileSelectedChatMessageId === msg.id ? "true" : undefined}
+							className={`h-4 w-4 sm:h-5 sm:w-5 flex-shrink-0 text-red-500/80 ${mobileSelectedChatMessageId === msg.id ? "opacity-80" : "opacity-0"} group-hover:opacity-80 hover:!opacity-100 hover:text-red-500 focus-visible:opacity-100 transition-opacity`}
+							onClick={() => {
+                  setMobileSelectedChatMessageId(null)
+                  deleteMessage(msg.id!)
+                }}
 						  >
-							<Trash2 className="h-2.5 w-2.5 sm:h-3 sm:w-3" />
+							<X className="h-3 w-3" />
 						  </Button>
 						)}
 					  </div>
@@ -6318,7 +11077,7 @@ if (!username) {
                     >
                         <CardContent className="p-2">
                           <div className="flex items-center justify-between mb-2">
-                            <span className="text-xs font-medium">Emojis (A-Z)</span>
+                            <span className="text-xs font-medium">Emojis</span>
                             <Button
                               variant="ghost"
                               size="sm"
@@ -6329,7 +11088,7 @@ if (!username) {
                             </Button>
                           </div>
                           {assetLoadError && <p role="alert" className="mb-2 text-xs text-destructive">{assetLoadError}</p>}
-<div className="max-h-[108px] overflow-y-auto pr-2 sm:max-h-[116px]">
+<div className="max-h-[108px] overflow-y-auto scrollbar-outset sm:max-h-[116px]">
   {assetListsLoading ? (
     <p role="status" className="py-2 text-xs text-muted-foreground">Loading usable emojis...</p>
   ) : usableEmojis.length > 0 ? (
@@ -6455,21 +11214,36 @@ if (!username) {
                   <div className="flex h-full min-h-0 flex-col overflow-hidden">
                   <CardContent
                     data-user-info-content
-                    className="min-h-0 space-y-3 overflow-y-auto p-3 pt-6 text-xs sm:p-4 sm:pt-6 lg:flex-1"
+                    className="min-h-0 space-y-3 overflow-y-auto scrollbar-outset p-3 pt-6 text-xs sm:p-4 sm:pt-6 lg:flex-1"
                   >
                     {userInfoLoading && <p role="status">Loading profile…</p>}
                     {userInfoError && <p role="alert" className="text-destructive">{userInfoError}</p>}
                     {userInfo && (
                       <>
-                        <details>
+                        {isPublicUserInspection && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 px-2 text-[10px]"
+                            onClick={() => void loadUserInfo(username)}
+                          >
+                            Back
+                          </Button>
+                        )}
+                        <details open={isPublicUserInspection}>
                           <summary className="cursor-pointer font-medium">{userInfo.username}</summary>
                           <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
                             <dt className="text-muted-foreground">Rank</dt>
                             <dd>{userInfo.rank}</dd>
                             <dt className="text-muted-foreground">Messages</dt>
                             <dd>{userInfo.message_count}</dd>
-                            <dt className="text-muted-foreground">Email</dt>
-                            <dd className="break-all">{userInfo.email || "Not set"}</dd>
+                            {!isPublicUserInspection && (
+                              <>
+                                <dt className="text-muted-foreground">Email</dt>
+                                <dd className="break-all">{userInfo.email || "Not set"}</dd>
+                              </>
+                            )}
                             <dt className="text-muted-foreground">Ban</dt>
                             <dd>
                               {userInfo.chat_timeout_until && isActiveTimeout(userInfo.chat_timeout_until)
@@ -6482,6 +11256,7 @@ if (!username) {
                         </details>
 
                         <details
+                          hidden={isPublicUserInspection}
                           className="border-t pt-2"
                           onToggle={(event) => {
                             if (event.currentTarget.open) {
@@ -6553,14 +11328,14 @@ if (!username) {
                         </details>
 
                         {userInfo.username === username && (
-                          <details className="border-t pt-2">
+                          <details className="pt-2">
                             <summary className="cursor-pointer font-medium">Account recovery</summary>
                             <div className="space-y-2 pt-2">
-                            <div className="flex flex-wrap gap-2">
-                              <Button type="button" variant="outline" size="sm" onClick={() => void issueUserRecoveryCode("password")}>
+                            <div className="grid grid-cols-2 gap-2">
+                              <Button type="button" variant="outline" size="sm" className="w-full" onClick={() => void issueUserRecoveryCode("password")}>
                                 Reset password
                               </Button>
-                              <Button type="button" variant="outline" size="sm" onClick={() => void issueUserRecoveryCode("email")}>
+                              <Button type="button" variant="outline" size="sm" className="w-full" onClick={() => void issueUserRecoveryCode("email")}>
                                 Reset email
                               </Button>
                             </div>
@@ -6638,7 +11413,7 @@ if (!username) {
                   <div
                     ref={onlineUsersScrollRef}
                     data-online-users-scroll
-                    className="pr-2 lg:h-full lg:max-h-[180px] lg:overflow-y-auto"
+                    className="lg:h-full lg:max-h-[180px] lg:overflow-y-auto lg:scrollbar-outset"
                   >
                     <div className="flex flex-wrap gap-1 sm:gap-1.5">
                       {onlineUsers.map((user, idx) => (

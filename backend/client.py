@@ -1,44 +1,107 @@
 from pymongo import MongoClient
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import CollectionInvalid, DuplicateKeyError, PyMongoError
 import logging
+import os
 import uuid
 
 logging.basicConfig(level=logging.INFO)
 
-def get_database():
-    try:
-        CONNECTION_STRING = "mongodb://127.0.0.1:27017/"
-        client = MongoClient(CONNECTION_STRING)
-        db = client['annoythestreamer']
-        return db
-    except Exception as e:
-        logging.error(f"client.py MongoDB connect FAILED: {e}")
-        raise
+APPLICATION_COLLECTIONS = (
+    'facememe',
+    'imagememe',
+    'ttsmeme',
+    'chat',
+    'users',
+    'ranks',
+    'permissions',
+    'settings',
+    'pricing',
+    'point_transactions',
+    'sound_actions',
+    'sounds',
+    'emojis',
+    'themes',
+    'asset_ownership',
+    'shop_purchases',
+    'button_actions',
+    'sound_favorites',
+    'badges',
+    'running_meme_assets',
+    'running_memes',
+)
+CORE_COLLECTIONS = APPLICATION_COLLECTIONS + (
+    'chat_events',
+    'meme_archives',
+)
+OPTIONAL_OBS_COLLECTIONS = (
+    'obs_reward_jobs',
+    'obs_videos',
+    'obs_filter_presets',
+    'obs_jumpscare_presets',
+)
+_mongo_clients = {}
 
-# LAZY: Get fresh DB each time
-def get_collections():
-    dbname = get_database()
-    colfacememe = dbname['facememe']
-    colnormalmeme = dbname['normalmeme']
-    colttsmeme = dbname['ttsmeme']
-    colchat = dbname['chat']
-    colusers = dbname['users']
-    colranks = dbname['ranks']
-    colpermissions = dbname['permissions']
-    colsettings = dbname['settings']
-    colpricing = dbname['pricing']
-    colpointtransactions = dbname['point_transactions']
-    colsoundactions = dbname['sound_actions']
-    colsounds = dbname['sounds']
-    colemojis = dbname['emojis']
-    colthemes = dbname['themes']
-    colassetownership = dbname['asset_ownership']
-    colshoppurchases = dbname['shop_purchases']
-    colsoundfavorites = dbname['sound_favorites']
-    colbadges = dbname['badges']
-    return (
+
+def get_database():
+    connection_string = os.getenv(
+        'ATS_MONGODB_URI',
+        'mongodb://127.0.0.1:27017/',
+    )
+    database_name = os.getenv('ATS_MONGODB_DATABASE', 'annoythestreamer')
+    if not connection_string.strip() or not database_name.strip():
+        raise RuntimeError(
+            'ATS_MONGODB_URI and ATS_MONGODB_DATABASE must not be empty.'
+        )
+
+    try:
+        client = _mongo_clients.get(connection_string)
+        if client is None:
+            client = MongoClient(connection_string)
+            _mongo_clients[connection_string] = client
+    except PyMongoError as error:
+        raise RuntimeError(
+            f'Invalid MongoDB connection configuration ({type(error).__name__}). '
+            'Check ATS_MONGODB_URI.'
+        ) from None
+    return client[database_name]
+
+
+def migrate_legacy_imagememe_collection(database):
+    collection_names = set(database.list_collection_names())
+    has_legacy_collection = 'normalmeme' in collection_names
+    has_imagememe_collection = 'imagememe' in collection_names
+    if has_legacy_collection and has_imagememe_collection:
+        raise RuntimeError(
+            "Both 'normalmeme' and 'imagememe' collections exist; "
+            "refusing to overwrite or merge either collection."
+        )
+    if has_legacy_collection:
+        database['normalmeme'].rename('imagememe')
+
+
+def get_collections(database=None):
+    if database is None:
+        database = get_database()
+    return tuple(database[name] for name in APPLICATION_COLLECTIONS)
+
+
+def _ensure_collections_exist(database, collection_names):
+    existing_names = set(database.list_collection_names())
+    for name in collection_names:
+        if name in existing_names:
+            continue
+        try:
+            database.create_collection(name)
+        except CollectionInvalid:
+            if name not in database.list_collection_names():
+                raise
+        existing_names.add(name)
+
+
+def _initialize_core_indexes(database):
+    (
         colfacememe,
-        colnormalmeme,
+        colimagememe,
         colttsmeme,
         colchat,
         colusers,
@@ -53,14 +116,158 @@ def get_collections():
         colthemes,
         colassetownership,
         colshoppurchases,
+        colbuttonactions,
         colsoundfavorites,
         colbadges,
+        colrunningmemeassets,
+        colrunningmemes,
+    ) = get_collections(database)
+    colchatevents = database['chat_events']
+    colmemearchives = database['meme_archives']
+
+    colmemearchives.create_index(
+        [('user_id', 1), ('source_request_id', 1), ('kind', 1)],
+        unique=True,
+        partialFilterExpression={'source_request_id': {'$type': 'string'}},
+    )
+    colusers.create_index('username', unique=True)
+    colusers.create_index(
+        'first_account_admin',
+        unique=True,
+        partialFilterExpression={'first_account_admin': True},
+    )
+    colranks.create_index('rank', unique=True)
+    colpermissions.create_index('rank_id', unique=True)
+    colsounds.create_index('name', unique=True)
+    colsounds.create_index('file', unique=True)
+    colemojis.create_index('name', unique=True)
+    colemojis.create_index('file', unique=True)
+    colbadges.create_index('name_key', unique=True)
+    colbadges.create_index('file', unique=True)
+    colthemes.create_index('name_key', unique=True)
+    colrunningmemeassets.create_index('filename', unique=True)
+    colrunningmemeassets.create_index(
+        'content_sha256',
+        unique=True,
+        partialFilterExpression={'content_sha256': {'$type': 'string'}},
+    )
+    colrunningmemes.create_index('name_key', unique=True)
+    colrunningmemes.create_index('asset_id', unique=True)
+    for asset_collection in (colsounds, colemojis):
+        asset_collection.create_index(
+            [('proposal_user_id', 1), ('proposal_request_id', 1)],
+            unique=True,
+            sparse=True,
+        )
+    colassetownership.create_index(
+        [('user_id', 1), ('asset_type', 1), ('asset_id', 1)],
+        unique=True,
+    )
+    colshoppurchases.create_index(
+        [('user_id', 1), ('asset_type', 1), ('asset_id', 1)],
+        unique=True,
+    )
+    colsoundfavorites.update_many(
+        {'asset_type': {'$exists': False}},
+        {'$set': {'asset_type': 'sound'}},
+    )
+    if 'user_id_1_asset_id_1' in colsoundfavorites.index_information():
+        colsoundfavorites.drop_index('user_id_1_asset_id_1')
+    colsoundfavorites.create_index(
+        [('user_id', 1), ('asset_type', 1), ('asset_id', 1)],
+        unique=True,
+    )
+    colsoundfavorites.create_index(
+        [('user_id', 1), ('created_at', 1), ('_id', 1)],
+    )
+    colshoppurchases.create_index(
+        [('user_id', 1), ('request_id', 1)],
+        unique=True,
+        partialFilterExpression={'request_id': {'$type': 'string'}},
+    )
+    colbuttonactions.create_index(
+        [('user_id', 1), ('request_id', 1)],
+        unique=True,
+    )
+    colchat.create_index(
+        'activity_id',
+        unique=True,
+        sparse=True,
+    )
+    for action_collection in (
+        colfacememe,
+        colimagememe,
+        colttsmeme,
+        colsoundactions,
+    ):
+        action_collection.create_index(
+            [('user_id', 1), ('request_id', 1)],
+            unique=True,
+            partialFilterExpression={'request_id': {'$type': 'string'}},
+        )
+    colpointtransactions.create_index(
+        [('user_id', 1), ('request_id', 1)],
+        unique=True,
+        partialFilterExpression={'request_id': {'$type': 'string'}},
+    )
+    colchatevents.create_index('active_bet_key', unique=True, sparse=True)
+    colchatevents.create_index([('status', 1), ('expires_at', 1)])
+    colchat.create_index(
+        [('chat_event_id', 1), ('chat_event_log_type', 1)],
+        unique=True,
+        partialFilterExpression={'chat_event_id': {'$type': 'objectId'}},
     )
 
-# Global cache - refresh on demand
+
+def initialize_database(database=None):
+    if database is None:
+        database = get_database()
+    try:
+        database.client.admin.command('ping')
+        migrate_legacy_imagememe_collection(database)
+        _ensure_collections_exist(database, CORE_COLLECTIONS)
+        _initialize_core_indexes(database)
+    except PyMongoError as error:
+        raise RuntimeError(
+            f'MongoDB bootstrap failed for database {database.name} '
+            f'({type(error).__name__}); check availability, permissions, and '
+            'existing data/index compatibility.'
+        ) from None
+    return database
+
+
+def initialize_optional_collections(database=None):
+    if database is None:
+        database = get_database()
+    try:
+        _ensure_collections_exist(database, OPTIONAL_OBS_COLLECTIONS)
+        database['obs_videos'].create_index('slug', unique=True)
+        database['obs_videos'].create_index('created_at')
+        database['obs_filter_presets'].create_index('name', unique=True)
+        database['obs_jumpscare_presets'].create_index('name', unique=True)
+        database['obs_jumpscare_presets'].create_index(
+            'name_key',
+            unique=True,
+            partialFilterExpression={'name_key': {'$type': 'string'}},
+        )
+        database['obs_reward_jobs'].create_index(
+            [('user_id', 1), ('request_id', 1)],
+            unique=True,
+        )
+        database['obs_reward_jobs'].create_index(
+            [('execution_state', 1), ('timestamp', 1)],
+        )
+    except PyMongoError as error:
+        raise RuntimeError(
+            f'Optional OBS MongoDB initialization failed '
+            f'({type(error).__name__}).'
+        ) from None
+
+
+_database = get_database()
 (
     colfacememe,
-    colnormalmeme,
+    colimagememe,
     colttsmeme,
     colchat,
     colusers,
@@ -75,56 +282,18 @@ def get_collections():
     colthemes,
     colassetownership,
     colshoppurchases,
+    colbuttonactions,
     colsoundfavorites,
     colbadges,
-) = get_collections()
-colusers.create_index('username', unique=True)
-colranks.create_index('rank', unique=True)
-colpermissions.create_index('rank_id', unique=True)
-colsounds.create_index('name', unique=True)
-colsounds.create_index('file', unique=True)
-colemojis.create_index('name', unique=True)
-colemojis.create_index('file', unique=True)
-colbadges.create_index('name_key', unique=True)
-colbadges.create_index('file', unique=True)
-colthemes.create_index('name_key', unique=True)
-for asset_collection in (colsounds, colemojis):
-    asset_collection.create_index(
-        [('proposal_user_id', 1), ('proposal_request_id', 1)],
-        unique=True,
-        sparse=True,
-    )
-colassetownership.create_index(
-    [('user_id', 1), ('asset_type', 1), ('asset_id', 1)],
-    unique=True,
-)
-colshoppurchases.create_index(
-    [('user_id', 1), ('asset_type', 1), ('asset_id', 1)],
-    unique=True,
-)
-colsoundfavorites.create_index(
-    [('user_id', 1), ('asset_id', 1)],
-    unique=True,
-)
-colsoundfavorites.create_index(
-    [('user_id', 1), ('created_at', 1), ('_id', 1)],
-)
-colshoppurchases.create_index(
-    [('user_id', 1), ('request_id', 1)],
-    unique=True,
-    partialFilterExpression={'request_id': {'$type': 'string'}},
-)
-for action_collection in (colfacememe, colnormalmeme, colttsmeme, colsoundactions):
-    action_collection.create_index(
-        [('user_id', 1), ('request_id', 1)],
-        unique=True,
-        partialFilterExpression={'request_id': {'$type': 'string'}},
-    )
-colpointtransactions.create_index(
-    [('user_id', 1), ('request_id', 1)],
-    unique=True,
-    partialFilterExpression={'request_id': {'$type': 'string'}},
-)
+    colrunningmemeassets,
+    colrunningmemes,
+) = get_collections(_database)
+colchatevents = _database['chat_events']
+colmemearchives = _database['meme_archives']
+colobsrewardjobs = _database['obs_reward_jobs']
+colobsvideos = _database['obs_videos']
+colobsfilterpresets = _database['obs_filter_presets']
+colobsjumpscarepresets = _database['obs_jumpscare_presets']
 
 
 def migrate_legacy_sound_actions():
@@ -215,11 +384,11 @@ def addfacememe(**kwargs):
     except Exception as e:
         logging.error(f"Error writing Face Meme: {e}")
 
-def addnormalmeme(**kwargs):
+def addimagememe(**kwargs):
     try:
-        colnormalmeme.insert_one(kwargs)
+        colimagememe.insert_one(kwargs)
     except Exception as e:
-        logging.error(f"Error writing Normal Meme: {e}")
+        logging.error(f"Error writing Image Meme: {e}")
 
 def addttsmeme(**kwargs):
     colttsmeme.insert_one(kwargs)
@@ -237,9 +406,9 @@ def lastfacememe():
         logging.error(f"Error fetching last facememe: {e}")
         return None
 
-def lastnormalmeme():
+def lastimagememe():
     try:
-        meme = colnormalmeme.find_one(
+        meme = colimagememe.find_one(
             {'done': False},
             {'_id': 1, 'user': 1, 'image': 1, 'toptext': 1, 'bottomtext': 1, 'timestamp': 1},
             sort=[('_id', -1)],
@@ -247,14 +416,14 @@ def lastnormalmeme():
         if meme: meme['_id'] = str(meme['_id'])
         return meme
     except Exception as e:
-        logging.error(f"Error fetching last normalmeme: {e}")
+        logging.error(f"Error fetching last Image Meme: {e}")
         return None
 
 def refresh_collections():
-    global colfacememe, colnormalmeme, colttsmeme, colchat, colusers, colranks, colpermissions, colsettings, colpricing, colpointtransactions, colsoundactions, colsounds, colemojis, colthemes, colassetownership, colshoppurchases, colsoundfavorites
+    global colfacememe, colimagememe, colttsmeme, colchat, colusers, colranks, colpermissions, colsettings, colpricing, colpointtransactions, colsoundactions, colsounds, colemojis, colthemes, colassetownership, colshoppurchases, colbuttonactions, colsoundfavorites
     (
         colfacememe,
-        colnormalmeme,
+        colimagememe,
         colttsmeme,
         colchat,
         colusers,
@@ -269,6 +438,7 @@ def refresh_collections():
         colthemes,
         colassetownership,
         colshoppurchases,
+        colbuttonactions,
         colsoundfavorites,
     ) = get_collections()
     print("Collections refreshed")

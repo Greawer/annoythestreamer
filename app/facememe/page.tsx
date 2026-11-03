@@ -15,6 +15,18 @@ export default function FaceMeme() {
   const lastMemeId = useRef<string | null>(null)
 
   useEffect(() => {
+    const previousBodyBackground = document.body.style.backgroundColor
+    const previousRootBackground = document.documentElement.style.backgroundColor
+    document.body.style.backgroundColor = 'transparent'
+    document.documentElement.style.backgroundColor = 'transparent'
+
+    return () => {
+      document.body.style.backgroundColor = previousBodyBackground
+      document.documentElement.style.backgroundColor = previousRootBackground
+    }
+  }, [])
+
+  useEffect(() => {
     const checkForNewMeme = async () => {
       const res = await fetch('/api/facememe/next')
       const data = await res.json()
@@ -31,5 +43,11 @@ export default function FaceMeme() {
 
   if (!meme) return null
 
-  return <FaceMemeArtwork toptext={meme.toptext} bottomtext={meme.bottomtext} />
+  return (
+    <FaceMemeArtwork
+      toptext={meme.toptext}
+      bottomtext={meme.bottomtext}
+      transparentBackground
+    />
+  )
 }

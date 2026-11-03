@@ -36,6 +36,16 @@ export default function SoundMeme() {
       );
     });
 
+    socketRef.current.on("button_press_audio", (data: { action_id?: unknown }) => {
+      if (typeof data?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(data.action_id)) return
+      playFromPool("/static/sounds/button/button.mp3", 1)
+    });
+
+    socketRef.current.on("button_reward_audio", (data: { action_id?: unknown }) => {
+      if (typeof data?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(data.action_id)) return
+      playFromPool("/static/sounds/button/yay.mp3", 1)
+    });
+
     const pooledAudio = audioPool.current;
     return () => {
       socketRef.current?.disconnect();

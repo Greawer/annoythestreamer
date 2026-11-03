@@ -7,14 +7,22 @@ interface TTSMeme {
   filepath: string
   text: string
   user: string
+  rank_color: string | null
+}
+
+const MIN_TTS_INFO_DISPLAY_MS = 2500
+const TTS_TEXT_OUTLINE = {
+  WebkitTextStroke: '1px #000000',
+  textShadow: '0 1px 2px #000000',
 }
 
 export default function TTSMeme() {
   const [ttsQueue, setTtsQueue] = useState<TTSMeme[]>([])
-  const [currentPlaying, setCurrentPlaying] = useState<TTSMeme | null>(null)
+  const [displayedTTS, setDisplayedTTS] = useState<TTSMeme | null>(null)
   const [status, setStatus] = useState('Polling...')
   const audioRef = useRef<HTMLAudioElement>(null)
   const lastIdRef = useRef<string>('')
+  const displayStartedAtRef = useRef(0)
   const queueRef = useRef<TTSMeme[]>([])
   const currentPlayingRef = useRef<TTSMeme | null>(null)
   const isStartingRef = useRef(false)
@@ -23,18 +31,30 @@ export default function TTSMeme() {
   const isHandlingFailureRef = useRef(false)
   const isCompletingRef = useRef(false)
 
+  useEffect(() => {
+    const previousBodyBackground = document.body.style.backgroundColor
+    const previousRootBackground = document.documentElement.style.backgroundColor
+    document.body.style.backgroundColor = 'transparent'
+    document.documentElement.style.backgroundColor = 'transparent'
+
+    return () => {
+      document.body.style.backgroundColor = previousBodyBackground
+      document.documentElement.style.backgroundColor = previousRootBackground
+    }
+  }, [])
+
   async function playNext() {
     if (isStartingRef.current || isHandlingFailureRef.current || isCompletingRef.current || currentPlayingRef.current) return
     const next = queueRef.current[0]
     const audio = audioRef.current
     if (!next || !audio) {
-      setCurrentPlaying(null)
       setStatus('Ready - Queue: 0')
       return
     }
     isStartingRef.current = true
     currentPlayingRef.current = next
-    setCurrentPlaying(next)
+    setDisplayedTTS(next)
+    displayStartedAtRef.current = Date.now()
     setStatus(`Playing: "${next.text}"`)
     audio.pause()
     audio.src = next.filepath
@@ -54,7 +74,6 @@ export default function TTSMeme() {
     if (error instanceof Error && error.name === 'NotAllowedError') {
       isStartingRef.current = false
       currentPlayingRef.current = null
-      setCurrentPlaying(null)
       if (blockedAutoplayIdRef.current !== failed.id) {
         console.warn('TTS autoplay blocked by the browser; allow audio playback for this OBS Browser Source.')
         blockedAutoplayIdRef.current = failed.id
@@ -66,7 +85,6 @@ export default function TTSMeme() {
     isHandlingFailureRef.current = true
     isStartingRef.current = false
     currentPlayingRef.current = null
-    setCurrentPlaying(null)
     const attempts = (playbackAttemptsRef.current.get(failed.id) ?? 0) + 1
     playbackAttemptsRef.current.set(failed.id, attempts)
     console.error(`TTS playback failed for ${failed.id} (attempt ${attempts}/3):`, error)
@@ -106,12 +124,18 @@ export default function TTSMeme() {
       queueRef.current = queueRef.current.slice(1)
       setTtsQueue(queueRef.current)
     }
+    const remainingDisplayTime = Math.max(
+      0,
+      MIN_TTS_INFO_DISPLAY_MS - (Date.now() - displayStartedAtRef.current),
+    )
+    setTimeout(() => {
+      setDisplayedTTS((displayed) => displayed?.id === item.id ? null : displayed)
+    }, remainingDisplayTime)
     playbackAttemptsRef.current.delete(item.id)
     currentPlayingRef.current = null
     isStartingRef.current = false
     isHandlingFailureRef.current = false
     isCompletingRef.current = false
-    setCurrentPlaying(null)
     setTimeout(() => void playNext(), 200)
   }
 
@@ -164,14 +188,23 @@ export default function TTSMeme() {
   }, [])
 
   return (
-    <div className="min-h-screen flex flex-col items-center justify-center p-8 gap-8 max-w-2xl mx-auto">
+    <div className="min-h-screen w-full bg-transparent flex flex-col items-center pt-[75px] px-8">
       <audio ref={audioRef} crossOrigin="anonymous" preload="auto" />
       <p role="status" aria-live="polite" className="sr-only">{status}; queue: {ttsQueue.length}</p>
-      {currentPlaying && (
-        <div className="backdrop-blur-sm bg-gradient-to-b from-black/80 to-black/40 rounded-2xl p-8 shadow-2xl border border-white/20 w-full text-center">
-          <div className="text-5xl mb-6 animate-pulse">🎤</div>
-          <p className="text-2xl font-bold text-white mb-4">{currentPlaying.text}</p>
-          <p className="text-xl text-blue-300">- {currentPlaying.user}</p>
+      {displayedTTS && (
+        <div className="w-full max-w-6xl text-center">
+          <p className="text-6xl font-bold text-white mb-4" style={TTS_TEXT_OUTLINE}>
+            {displayedTTS.text}
+          </p>
+          <p
+            className="text-4xl"
+            style={{
+              ...TTS_TEXT_OUTLINE,
+              color: displayedTTS.rank_color ?? undefined,
+            }}
+          >
+            - {displayedTTS.user}
+          </p>
         </div>
       )}
     </div>

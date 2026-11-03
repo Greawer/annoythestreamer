@@ -1,0 +1,127 @@
+"use client"
+
+import { useEffect, useRef } from "react"
+import { io } from "socket.io-client"
+
+interface JumpscareEvent {
+  job_id?: unknown
+  image_url?: unknown
+  audio_url?: unknown
+  hold_seconds?: unknown
+  fade_seconds?: unknown
+}
+
+const VALID_JUMPSCARE_IMAGE = /^\/static\/img\/jumpscare\/[0-9a-f]{64}\.(?:jpg|png|gif|webp|bmp)$/
+const VALID_JUMPSCARE_AUDIO = "/static/sounds/jumpscare/jumpscare.mp3"
+
+export default function JumpscareOverlayPage() {
+  const overlayRef = useRef<HTMLElement>(null)
+  const cleanupTimers = useRef(new Map<string, number>())
+  const playedEvents = useRef(new Set<string>())
+
+  useEffect(() => {
+    const timers = cleanupTimers.current
+    const played = playedEvents.current
+    const socket = io(window.location.origin, {
+      transports: ["polling", "websocket"],
+      autoConnect: false,
+    })
+    socket.on("connect", () => {
+      socket.emit("join_jumpscare_overlay", (result: unknown) => {
+        if (
+          !result
+          || typeof result !== "object"
+          || !("status" in result)
+          || result.status !== "ok"
+        ) {
+          console.error("Could not join the OBS jumpscare overlay.")
+        }
+      })
+    })
+    const handleJumpscare = (
+      event: JumpscareEvent,
+      acknowledge?: (result: { played: boolean }) => void,
+    ) => {
+      const reject = () => acknowledge?.({ played: false })
+      if (
+        typeof event?.job_id !== "string"
+        || !/^[0-9a-f]{24}$/i.test(event.job_id)
+        || typeof event.image_url !== "string"
+        || !VALID_JUMPSCARE_IMAGE.test(event.image_url)
+        || event.audio_url !== VALID_JUMPSCARE_AUDIO
+        || typeof event.hold_seconds !== "number"
+        || !Number.isInteger(event.hold_seconds)
+        || event.hold_seconds < 0
+        || event.hold_seconds > 60
+        || typeof event.fade_seconds !== "number"
+        || !Number.isInteger(event.fade_seconds)
+        || event.fade_seconds < 1
+        || event.fade_seconds > 30
+      ) {
+        reject()
+        return
+      }
+      if (played.has(event.job_id)) {
+        acknowledge?.({ played: true })
+        return
+      }
+
+      const image = new Image()
+      image.onload = () => {
+        const id = event.job_id as string
+        const fadeSeconds = event.fade_seconds as number
+        const overlay = overlayRef.current
+        if (!overlay) {
+          reject()
+          return
+        }
+
+        played.add(id)
+        image.className = "jumpscare-overlay-image"
+        image.alt = ""
+        image.draggable = false
+        image.style.setProperty("--jumpscare-fade", `${fadeSeconds}s`)
+        overlay.appendChild(image)
+
+        const priorTimer = timers.get(id)
+        if (priorTimer !== undefined) window.clearTimeout(priorTimer)
+        const timer = window.setTimeout(() => {
+          image.remove()
+          timers.delete(id)
+        }, fadeSeconds * 1000 + 150)
+        timers.set(id, timer)
+
+        const audio = new Audio(VALID_JUMPSCARE_AUDIO)
+        void audio.play().catch((error: unknown) => {
+          console.error("Could not play the OBS jumpscare audio:", error)
+        })
+        acknowledge?.({ played: true })
+      }
+      image.onerror = () => {
+        console.error("Could not load the temporary OBS jumpscare photo.")
+        reject()
+      }
+      image.src = event.image_url
+    }
+
+    socket.on("jumpscare", handleJumpscare)
+    socket.connect()
+    return () => {
+      socket.off("jumpscare", handleJumpscare)
+      socket.disconnect()
+      timers.forEach((timer) => window.clearTimeout(timer))
+      timers.clear()
+      overlayRef.current?.replaceChildren()
+      played.clear()
+    }
+  }, [])
+
+  return (
+    <main
+      ref={overlayRef}
+      data-jumpscare-overlay
+      aria-label="Jumpscare overlay"
+      className="jumpscare-overlay"
+    />
+  )
+}

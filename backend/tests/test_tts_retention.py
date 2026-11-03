@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -75,13 +76,12 @@ class InMemoryCursor(list):
         return InMemoryCursor(sorted(self, key=lambda document: document[key], reverse=direction < 0))
 
 
-class FakeTTS:
-    def __init__(self, text, lang):
-        self.text = text
-        self.lang = lang
-
-    def save(self, filepath):
-        Path(filepath).write_bytes(f"{self.lang}:{self.text}".encode())
+class FakePiperVoice:
+    def synthesize_wav(self, text, wav_file):
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(22050)
+        wav_file.writeframes(text.encode()[:20].ljust(20, b"\0"))
 
 
 class TTSRetentionTests(unittest.TestCase):
@@ -90,10 +90,22 @@ class TTSRetentionTests(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.tts_folder = Path(self.temp_dir.name) / "public" / "sounds" / "tts"
         self.tts_folder.mkdir(parents=True)
+        self.model_dir = Path(self.temp_dir.name) / "models"
+        self.model_dir.mkdir()
+        model_path = self.model_dir / "en_US-test-medium.onnx"
+        model_path.touch()
+        model_path.with_suffix(model_path.suffix + ".json").write_text(
+            '{"language":{"code":"en_US"}}',
+            encoding="utf-8",
+        )
         self.collection = InMemoryTTSCollection()
         self.socketio = Mock()
         self.collection_patch = patch.object(background, "colttsmeme", self.collection)
-        self.generator_patch = patch.object(background, "gTTS", FakeTTS)
+        self.generator_patch = patch.object(
+            background,
+            "_load_piper_voice",
+            return_value=FakePiperVoice(),
+        )
         self.collection_patch.start()
         self.generator_patch.start()
         self.addCleanup(self.collection_patch.stop)
@@ -115,16 +127,20 @@ class TTSRetentionTests(unittest.TestCase):
         return message_id
 
     def process_next(self):
-        self.assertTrue(background.process_next_tts_message(self.tts_folder, self.socketio))
+        self.assertTrue(background.process_next_tts_message(
+            self.tts_folder,
+            self.socketio,
+            self.model_dir,
+        ))
 
     def assert_retained_messages(self, expected_ids):
-        files = sorted(self.tts_folder.glob("*_tts.mp3"))
+        files = sorted(self.tts_folder.glob("*_tts.wav"))
         documents = sorted(
             (document for document in self.collection.documents if document.get("filepath")),
             key=lambda document: document["_id"],
         )
         self.assertEqual([path.name for path in files], [
-            f"{message_id}_tts.mp3" for message_id in expected_ids
+            f"{message_id}_tts.wav" for message_id in expected_ids
         ])
         self.assertEqual([document["_id"] for document in documents], expected_ids)
         self.assertTrue(all(document["created"] == "yes" for document in documents))
@@ -136,7 +152,7 @@ class TTSRetentionTests(unittest.TestCase):
 
         self.assert_retained_messages(self.message_ids[:5])
         self.assertEqual(len(self.collection.documents), 5)
-        oldest_file = self.tts_folder / f"{self.message_ids[0]}_tts.mp3"
+        oldest_file = self.tts_folder / f"{self.message_ids[0]}_tts.wav"
         os.utime(oldest_file, (oldest_file.stat().st_atime, oldest_file.stat().st_mtime + 3600))
 
         self.enqueue_message(6)
@@ -156,6 +172,38 @@ class TTSRetentionTests(unittest.TestCase):
             [event.args[1]["_id"] for event in self.socketio.emit.call_args_list],
             [str(message_id) for message_id in self.message_ids],
         )
+        for message_id in self.message_ids[2:]:
+            with wave.open(str(self.tts_folder / f"{message_id}_tts.wav"), "rb") as wav_file:
+                self.assertGreater(wav_file.getnframes(), 0)
+
+    def test_missing_legacy_mp3_is_treated_as_deleted(self):
+        message_id = self.enqueue_message(1)
+        document = self.collection.documents[0]
+        document.update({
+            "created": "yes",
+            "filepath": f"static/sounds/tts/{message_id}_tts.mp3",
+        })
+
+        background.prune_tts_messages(self.tts_folder)
+
+        self.assertTrue(document["done"])
+        self.assertNotIn("filepath", document)
+
+    def test_approved_language_options_are_supported_without_a_filipino_mapping(self):
+        self.assertEqual(
+            list(background.PIPER_LANGUAGE_LOCALES),
+            ["en", "pl", "de", "fr", "es", "it", "ja", "zh", "ko", "hi", "ru", "cs"],
+        )
+        with self.assertRaises(ValueError):
+            background.resolve_piper_model("fil", self.model_dir)
+        with self.assertRaises(ValueError):
+            background.resolve_piper_model("pt", self.model_dir)
+
+    def test_worker_can_stay_disabled_while_another_deployment_owns_the_queue(self):
+        with patch.dict(os.environ, {"ATS_TTS_WORKER_ENABLED": "false"}):
+            background.start_tts_worker(self.socketio)
+
+        self.socketio.start_background_task.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,91 @@
+name: annoy-the-streamer
+
+services:
+  mongodb:
+    image: mongo:8.0
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${ATS_MONGODB_ROOT_USERNAME:?Set ATS_MONGODB_ROOT_USERNAME in .env.docker}
+      MONGO_INITDB_ROOT_PASSWORD: ${ATS_MONGODB_ROOT_PASSWORD:?Set ATS_MONGODB_ROOT_PASSWORD in .env.docker}
+      MONGO_INITDB_DATABASE: ${ATS_MONGODB_DATABASE:-annoythestreamer}
+      ATS_MONGODB_DATABASE: ${ATS_MONGODB_DATABASE:-annoythestreamer}
+      ATS_MONGODB_APP_USERNAME: ${ATS_MONGODB_APP_USERNAME:?Set ATS_MONGODB_APP_USERNAME in .env.docker}
+      ATS_MONGODB_APP_PASSWORD: ${ATS_MONGODB_APP_PASSWORD:?Set ATS_MONGODB_APP_PASSWORD in .env.docker}
+    volumes:
+      - mongodb-data:/data/db
+      - ./docker/mongo-init/01-create-app-user.js:/docker-entrypoint-initdb.d/01-create-app-user.js:ro
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "const app = db.getSiblingDB(process.env.ATS_MONGODB_DATABASE); if (app.auth(process.env.ATS_MONGODB_APP_USERNAME, process.env.ATS_MONGODB_APP_PASSWORD) !== 1 || app.runCommand({ ping: 1 }).ok !== 1) quit(1);"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    user: "${ATS_CONTAINER_UID:-1000}:${ATS_CONTAINER_GID:-1000}"
+    environment:
+      ATS_BACKEND_HOST: 0.0.0.0
+      ATS_BACKEND_PORT: "420"
+      ATS_MONGODB_URI: "mongodb://${ATS_MONGODB_APP_USERNAME}:${ATS_MONGODB_APP_PASSWORD}@mongodb:27017/${ATS_MONGODB_DATABASE:-annoythestreamer}?authSource=${ATS_MONGODB_DATABASE:-annoythestreamer}"
+      ATS_MONGODB_DATABASE: ${ATS_MONGODB_DATABASE:-annoythestreamer}
+      ATS_SECRET_KEY: ${ATS_SECRET_KEY:?Set ATS_SECRET_KEY in .env.docker}
+      ATS_COOKIE_SECURE: ${ATS_COOKIE_SECURE:-false}
+      ATS_ALLOWED_ORIGINS: ${ATS_ALLOWED_ORIGINS:-http://localhost:2137,http://127.0.0.1:2137}
+      ATS_TTS_WORKER_ENABLED: ${ATS_TTS_WORKER_ENABLED:-true}
+      ATS_OBS_HOST: ${ATS_OBS_HOST:-}
+      ATS_OBS_PORT: ${ATS_OBS_PORT:-}
+      ATS_OBS_PASSWORD: ${ATS_OBS_PASSWORD:-}
+      ATS_PIPER_MODEL_DIR: /models/piper
+    volumes:
+      - ./public:/app/public
+      - ${ATS_PIPER_MODELS_HOST_DIR:-../annoy-the-streamer-piper-models}:/models/piper:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 420), timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        ATS_BACKEND_URL: http://backend:420
+    container_name: annoy-the-streamer
+    restart: unless-stopped
+    environment:
+      ATS_BACKEND_URL: http://backend:420
+      ATS_FRONTEND_HOST: 0.0.0.0
+      PORT: "2137"
+      NODE_ENV: production
+    ports:
+      - "127.0.0.1:2137:2137"
+    volumes:
+      - ./public:/app/public
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:2137/').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+volumes:
+  mongodb-data:

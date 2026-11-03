@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from bson import ObjectId
 from flask import Flask
+from PIL import Image
 from werkzeug.datastructures import FileStorage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -155,6 +156,8 @@ class AdminAssetTests(unittest.TestCase):
         self.sounds = MemoryCollection()
         self.emojis = MemoryCollection()
         self.themes = MemoryCollection()
+        self.running_meme_assets = MemoryCollection()
+        self.running_memes = MemoryCollection()
         self.ownership = MemoryCollection()
         self.point_transactions = MemoryCollection()
         self.shop_purchases = MemoryCollection()
@@ -170,6 +173,7 @@ class AdminAssetTests(unittest.TestCase):
         self.sound_dir = Path(self.temporary_directory.name) / 'sounds'
         self.emoji_dir = Path(self.temporary_directory.name) / 'emojis'
         self.badge_dir = Path(self.temporary_directory.name) / 'badges'
+        self.running_meme_dir = self.public_dir / 'img' / 'run'
         self.patches = [
             patch.object(routes, 'colusers', self.users),
             patch.object(routes, 'colranks', self.ranks),
@@ -178,12 +182,15 @@ class AdminAssetTests(unittest.TestCase):
             patch.object(routes, 'colemojis', self.emojis),
             patch.object(routes, 'colbadges', self.badges),
             patch.object(routes, 'colthemes', self.themes),
+            patch.object(routes, 'colrunningmemeassets', self.running_meme_assets),
+            patch.object(routes, 'colrunningmemes', self.running_memes),
             patch.object(routes, 'colassetownership', self.ownership),
             patch.object(routes, 'colpointtransactions', self.point_transactions),
             patch.object(routes, 'colshoppurchases', self.shop_purchases),
             patch.object(routes, 'colchat', self.chat),
             patch.object(routes, 'colpricing', self.pricing),
             patch.object(routes, 'PUBLIC_DIR', str(self.public_dir)),
+            patch.object(routes, 'RUNNING_MEME_DIR', str(self.running_meme_dir)),
             patch.object(routes, 'SOUNDDIR', str(self.sound_dir)),
             patch.object(routes, 'EMOJIDIR', str(self.emoji_dir)),
             patch.object(routes, 'BADGEDIR', str(self.badge_dir)),
@@ -214,6 +221,20 @@ class AdminAssetTests(unittest.TestCase):
             + width.to_bytes(4, 'big')
             + height.to_bytes(4, 'big')
         )
+
+    @staticmethod
+    def jpeg_bytes():
+        image = Image.new('RGB', (1, 1), (12, 34, 56))
+        buffer = io.BytesIO()
+        image.save(buffer, format='JPEG')
+        return buffer.getvalue()
+
+    @staticmethod
+    def gif_bytes():
+        image = Image.new('RGB', (1, 1), (12, 34, 56))
+        buffer = io.BytesIO()
+        image.save(buffer, format='GIF')
+        return buffer.getvalue()
 
     def test_admin_upload_rename_and_remove_emoji_preserves_stable_identity_and_pricing(self):
         self.login_as(self.admin, admin_session=True)
@@ -441,8 +462,13 @@ class AdminAssetTests(unittest.TestCase):
         own_profile = self.client.get('/admin/users/asset-user')
         self.assertEqual(own_profile.status_code, 200)
         self.assertEqual(own_profile.get_json()['user']['email'], self.user['email'])
-        denied = self.client.get('/admin/users/asset-admin')
-        self.assertEqual(denied.status_code, 403)
+        inspected = self.client.get('/admin/users/asset-admin')
+        self.assertEqual(inspected.status_code, 200)
+        public_profile = inspected.get_json()['user']
+        self.assertEqual(public_profile['username'], 'asset-admin')
+        self.assertIsNone(public_profile['email'])
+        self.assertIsNone(public_profile['staff'])
+        self.assertEqual(public_profile['badges'], [])
         self.login_as(self.admin, admin_session=True)
         inspected_profile = self.client.get('/admin/users/asset-user')
         self.assertEqual(inspected_profile.status_code, 200)
@@ -507,9 +533,9 @@ class AdminAssetTests(unittest.TestCase):
         self.assertEqual(result['panel_color'], '#223344')
         self.assertEqual(theme['background_opacity'], 0.35)
         self.assertTrue(theme['background_image_exists'])
-        self.assertTrue((self.public_dir / 'img' / 'backgrounds' / theme['background_image_name']).is_file())
+        self.assertTrue((self.public_dir / 'img' / 'theme' / theme['background_image_name']).is_file())
         self.assertEqual(theme['background_image_name'], 'uploadedtheme.png')
-        self.assertEqual(result['url'], f"/img/backgrounds/{theme['background_image_name']}")
+        self.assertEqual(result['url'], f"/img/theme/{theme['background_image_name']}")
         self.assertEqual(self.chat.documents[-1]['message'], 'Added theme: Uploaded Theme.')
         self.assertTrue(self.chat.documents[-1]['system'])
         self.assertNotIn('user', self.chat.documents[-1])
@@ -521,6 +547,67 @@ class AdminAssetTests(unittest.TestCase):
             'chat_message',
             {'system': True, 'message': 'Added theme: Uploaded Theme.'},
         )
+
+    def test_theme_creation_downloads_jpeg_and_uses_local_url(self):
+        self.login_as(self.admin, admin_session=True)
+        source_url = 'https://example.test/background.jpeg'
+        downloaded_image = FileStorage(
+            stream=io.BytesIO(self.jpeg_bytes()),
+            filename='background.jpeg',
+        )
+        with patch.object(
+            routes,
+            'fetch_admin_asset_url',
+            return_value=downloaded_image,
+        ) as fetch_asset:
+            response = self.client.post(
+                '/admin/themes',
+                data={
+                    'name': 'Remote Theme',
+                    'primary_color': '#112233',
+                    'panel_color': '#223344',
+                    'accent_color': '#aabbcc',
+                    'background_opacity': '0.35',
+                    'background_url': source_url,
+                },
+                content_type='multipart/form-data',
+            )
+
+        self.assertEqual(response.status_code, 201)
+        fetch_asset.assert_called_once()
+        self.assertEqual(fetch_asset.call_args.args, (source_url, 'emoji'))
+        self.assertEqual(
+            fetch_asset.call_args.kwargs,
+            {'maximum_bytes': 50 * 1024 * 1024},
+        )
+        result = response.get_json()['theme']
+        theme = self.themes.find_one({'_id': ObjectId(result['asset_id'])})
+        self.assertEqual(theme['background_image_name'], 'remotetheme.jpg')
+        self.assertNotIn('background_url', theme)
+        self.assertEqual(result['url'], '/img/theme/remotetheme.jpg')
+        self.assertTrue((self.public_dir / 'img' / 'theme' / 'remotetheme.jpg').is_file())
+
+    def test_theme_background_upload_rejects_gif(self):
+        self.login_as(self.admin, admin_session=True)
+        response = self.client.post(
+            '/admin/themes',
+            data={
+                'name': 'GIF Theme',
+                'primary_color': '#112233',
+                'panel_color': '#223344',
+                'accent_color': '#aabbcc',
+                'background_opacity': '0.35',
+                'background': (io.BytesIO(self.gif_bytes()), 'background.gif'),
+            },
+            content_type='multipart/form-data',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.get_json()['message'],
+            'Theme backgrounds must be JPG, JPEG, or PNG images',
+        )
+        self.assertEqual(self.themes.documents, [])
 
     def test_theme_background_upload_accepts_17_mib_and_uses_normalized_name(self):
         self.login_as(self.admin, admin_session=True)
@@ -542,7 +629,7 @@ class AdminAssetTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201)
         theme = self.themes.find_one({'_id': ObjectId(response.get_json()['theme']['asset_id'])})
         self.assertEqual(theme['background_image_name'], 'xmas.png')
-        self.assertTrue((self.public_dir / 'img' / 'backgrounds' / 'xmas.png').is_file())
+        self.assertTrue((self.public_dir / 'img' / 'theme' / 'xmas.png').is_file())
 
     def test_theme_background_upload_rejects_files_over_50_mib(self):
         self.login_as(self.admin, admin_session=True)
@@ -597,7 +684,7 @@ class AdminAssetTests(unittest.TestCase):
         first = self.client.post(
             '/admin/themes',
             data={
-                'name': 'Gierek',
+                'name': 'Test Theme',
                 'primary_color': '#112233',
                 'panel_color': '#223344',
                 'accent_color': '#aabbcc',
@@ -610,18 +697,18 @@ class AdminAssetTests(unittest.TestCase):
         first_theme_id = first.get_json()['theme']['asset_id']
         self.assertEqual(
             self.themes.find_one({'_id': ObjectId(first_theme_id)})['background_image_name'],
-            'gierek.png',
+            'testtheme.png',
         )
 
         duplicate = self.client.post(
             '/admin/themes',
             data={
-                'name': 'GIEREK!',
+                'name': 'Test-Theme',
                 'primary_color': '#112233',
                 'panel_color': '#223344',
                 'accent_color': '#aabbcc',
                 'background_opacity': '0.35',
-                'background': (io.BytesIO(self.png_bytes()), 'second.png'),
+                'background': (io.BytesIO(self.jpeg_bytes()), 'second.jpeg'),
             },
             content_type='multipart/form-data',
         )
@@ -629,7 +716,7 @@ class AdminAssetTests(unittest.TestCase):
         self.assertEqual(duplicate.status_code, 409)
         self.assertIn('normalized theme name', duplicate.get_json()['message'])
         self.assertEqual(len(self.themes.documents), 1)
-        self.assertTrue((self.public_dir / 'img' / 'backgrounds' / 'gierek.png').is_file())
+        self.assertTrue((self.public_dir / 'img' / 'theme' / 'testtheme.png').is_file())
 
     def test_theme_rename_rejects_background_filename_used_by_another_theme(self):
         self.login_as(self.admin, admin_session=True)
@@ -708,8 +795,8 @@ class AdminAssetTests(unittest.TestCase):
         self.assertEqual(updated.status_code, 200)
         saved = self.themes.find_one({'_id': ObjectId(theme['asset_id'])})
         self.assertEqual(saved['background_image_name'], 'newname.png')
-        self.assertFalse((self.public_dir / 'img' / 'backgrounds' / 'oldname.png').exists())
-        self.assertTrue((self.public_dir / 'img' / 'backgrounds' / 'newname.png').is_file())
+        self.assertFalse((self.public_dir / 'img' / 'theme' / 'oldname.png').exists())
+        self.assertTrue((self.public_dir / 'img' / 'theme' / 'newname.png').is_file())
 
     def test_theme_price_override_is_saved_in_shared_catalog_pricing(self):
         self.login_as(self.admin, admin_session=True)
@@ -766,7 +853,7 @@ class AdminAssetTests(unittest.TestCase):
             content_type='multipart/form-data',
         )
         updated_theme = self.themes.find_one({'_id': theme_id})
-        background_path = self.public_dir / 'img' / 'backgrounds' / updated_theme['background_image_name']
+        background_path = self.public_dir / 'img' / 'theme' / updated_theme['background_image_name']
 
         self.assertEqual(updated.status_code, 200)
         self.assertEqual(updated_theme['name'], 'Updated Theme')
@@ -814,7 +901,7 @@ class AdminAssetTests(unittest.TestCase):
     def test_admin_can_remove_theme_and_clear_ownership_and_selected_theme(self):
         self.login_as(self.admin, admin_session=True)
         theme_id = ObjectId()
-        background_directory = self.public_dir / 'img' / 'backgrounds'
+        background_directory = self.public_dir / 'img' / 'theme'
         background_directory.mkdir(parents=True)
         background_path = background_directory / f'{theme_id}.png'
         background_path.write_bytes(self.png_bytes())

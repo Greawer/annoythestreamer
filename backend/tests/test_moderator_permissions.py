@@ -32,6 +32,7 @@ class ModeratorPermissionTests(unittest.TestCase):
             "rank": "User",
             "points": 1000,
             "banned": False,
+            "email": "target@example.com",
         }
         self.users = Mock()
         self.ranks = Mock()
@@ -100,6 +101,8 @@ class ModeratorPermissionTests(unittest.TestCase):
                 "VIP": False,
                 "User": False,
                 "Subscriber": False,
+                "Greawerling": False,
+                "Greawerling Moderator": True,
             },
         )
         self.assertTrue(routes.role_permissions(self.actor)["staff"])
@@ -109,6 +112,7 @@ class ModeratorPermissionTests(unittest.TestCase):
 
         self.assertEqual(inspected.status_code, 200)
         self.assertEqual(inspected.get_json()["user"]["username"], "target-user")
+        self.assertEqual(inspected.get_json()["user"]["email"], "target@example.com")
         self.assertEqual(timed_out.status_code, 200)
         self.assertIsNotNone(timed_out.get_json()["user"]["chat_timeout_until"])
 
@@ -191,26 +195,44 @@ class ModeratorPermissionTests(unittest.TestCase):
             ],
         )
 
-    def test_moderator_can_assign_future_non_staff_ranks(self):
+    def test_moderator_can_assign_only_vip_and_user(self):
         self.ranks.find_one.side_effect = lambda query: (
             next((role for role in self.roles if role["_id"] == query.get("_id")), None)
             or {"rank": query["rank"]}
         )
 
-        response = self.client.post(
-            "/admin/users/target-user/rank",
-            json={"rank": "Subscriber"},
-        )
+        for actor_rank in ("Moderator", "Greawerling Moderator"):
+            self.actor["rank"] = actor_rank
+            for rank in ("Subscriber", "Greawerling", "Greawerling Moderator", "Moderator", "Mod"):
+                self._set_target_rank("User")
+                with self.subTest(actor_rank=actor_rank, destination_rank=rank):
+                    denied = self.client.post(
+                        "/admin/users/target-user/rank",
+                        json={"rank": rank},
+                    )
+                    self.assertEqual(denied.status_code, 403)
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.get_json()["user"]["rank"], "Subscriber")
+            for source_rank in ("Greawerling", "Greawerling Moderator", "Subscriber", "Moderator", "Mod"):
+                self._set_target_rank(source_rank)
+                with self.subTest(actor_rank=actor_rank, source_rank=source_rank):
+                    denied = self.client.post(
+                        "/admin/users/target-user/rank",
+                        json={"rank": "User"},
+                    )
+                    self.assertEqual(denied.status_code, 403)
 
-        changed_again = self.client.post(
-            "/admin/users/target-user/rank",
-            json={"rank": "User"},
-        )
-        self.assertEqual(changed_again.status_code, 200)
-        self.assertEqual(changed_again.get_json()["user"]["rank"], "User")
+            self._set_target_rank("User")
+            vip = self.client.post(
+                "/admin/users/target-user/rank",
+                json={"rank": "VIP"},
+            )
+            self.assertEqual(vip.status_code, 200)
+            self._set_target_rank("VIP")
+            user = self.client.post(
+                "/admin/users/target-user/rank",
+                json={"rank": "User"},
+            )
+            self.assertEqual(user.status_code, 200)
 
     def test_moderator_cannot_escalate_ranks_or_modify_self_or_staff(self):
         for rank in ("Mod", "admin"):
@@ -232,7 +254,7 @@ class ModeratorPermissionTests(unittest.TestCase):
             403,
         )
 
-        for protected_rank in ("Mod", "admin"):
+        for protected_rank in ("Mod", "Greawerling", "Greawerling Moderator", "admin"):
             self.target["_id"] = ObjectId()
             self.target["username"] = "target-user"
             self._set_target_rank(protected_rank)
@@ -551,6 +573,53 @@ class ModeratorPermissionTests(unittest.TestCase):
         )
         self.assertEqual(invalid.status_code, 400)
 
+    def test_initial_account_points_settings_are_admin_only_and_validated(self):
+        forbidden_get = self.client.get("/admin/initial-account-points")
+        forbidden_put = self.client.put(
+            "/admin/initial-account-points",
+            json={"initial_points": 5000},
+        )
+        self.assertEqual(forbidden_get.status_code, 403)
+        self.assertEqual(forbidden_put.status_code, 403)
+        self.settings.update_one.assert_not_called()
+
+        self.actor["rank"] = "Admin"
+        with self.client.session_transaction() as session:
+            session["admin_user_id"] = str(self.actor["_id"])
+
+        self.settings.find_one.return_value = None
+        default = self.client.get("/admin/initial-account-points")
+        self.assertEqual(default.status_code, 200)
+        self.assertEqual(default.get_json(), {"initial_points": 1000})
+
+        self.settings.find_one.return_value = {
+            "_id": "account_creation",
+            "initial_points": 4321,
+        }
+        configured = self.client.get("/admin/initial-account-points")
+        self.assertEqual(configured.get_json(), {"initial_points": 4321})
+
+        saved = self.client.put(
+            "/admin/initial-account-points",
+            json={"initial_points": 0},
+        )
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.get_json(), {"initial_points": 0})
+        self.assertEqual(
+            self.settings.update_one.call_args.args[1]["$set"],
+            {"initial_points": 0},
+        )
+        self.assertTrue(self.settings.update_one.call_args.kwargs["upsert"])
+
+        for invalid_points in (True, -1, 1.5, routes.MAX_INITIAL_ACCOUNT_POINTS + 1):
+            with self.subTest(initial_points=invalid_points):
+                response = self.client.put(
+                    "/admin/initial-account-points",
+                    json={"initial_points": invalid_points},
+                )
+                self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.settings.update_one.call_count, 1)
+
     def test_admin_can_assign_non_staff_ranks_to_moderators_and_users(self):
         self.actor["rank"] = "admin"
         with self.client.session_transaction() as session:
@@ -629,8 +698,8 @@ class ModeratorPermissionTests(unittest.TestCase):
 
     def test_ordinary_user_cannot_access_staff_endpoints(self):
         self.actor["rank"] = "User"
-        responses = (
-            self.client.get("/admin/users/target-user"),
+        inspection = self.client.get("/admin/users/target-user")
+        staff_responses = (
             self.client.post("/admin/users/target-user/timeout", json={"duration_seconds": 30}),
             self.client.post("/admin/users/target-user/rank", json={"rank": "VIP"}),
             self.client.post("/admin/users/target-user/points", json={"amount": 1}),
@@ -638,11 +707,15 @@ class ModeratorPermissionTests(unittest.TestCase):
             self.client.post("/admin/streaming", json={"streaming": True}),
         )
 
-        self.assertEqual([response.status_code for response in responses], [403] * len(responses))
+        self.assertEqual(inspection.status_code, 200)
+        inspected_user = inspection.get_json()["user"]
+        self.assertEqual(inspected_user["username"], "target-user")
+        self.assertIsNone(inspected_user["email"])
+        self.assertEqual([response.status_code for response in staff_responses], [403] * len(staff_responses))
         self.users.find_one_and_update.assert_not_called()
         self.users.update_one.assert_not_called()
 
-    def test_ordinary_user_can_read_only_own_moderation_status(self):
+    def test_ordinary_user_can_read_own_status_and_inspect_other_users(self):
         self.actor["rank"] = "User"
 
         own_response = self.client.get("/admin/users/staff-user")
@@ -650,7 +723,9 @@ class ModeratorPermissionTests(unittest.TestCase):
 
         self.assertEqual(own_response.status_code, 200)
         self.assertEqual(own_response.get_json()["user"]["username"], "staff-user")
-        self.assertEqual(other_response.status_code, 403)
+        self.assertEqual(other_response.status_code, 200)
+        self.assertEqual(other_response.get_json()["user"]["username"], "target-user")
+        self.assertIsNone(other_response.get_json()["user"]["email"])
 
     def test_admin_retains_rank_management_and_admin_only_access(self):
         self.actor["rank"] = "admin"

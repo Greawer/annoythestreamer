@@ -9,9 +9,27 @@ const nextConfig = {
   images: {
     unoptimized: true,
   },
+  async redirects() {
+    return [
+      { source: '/normalmeme', destination: '/imagememe', permanent: false },
+      { source: '/normalmeme/:path*', destination: '/imagememe/:path*', permanent: false },
+    ]
+  },
   async rewrites() {
     return {
       beforeFiles: [
+        {
+          source: '/img/meme/normalmeme/normalmeme-template.avif',
+          destination: '/img/meme/imagememe/imagememe-template-placeholder.png',
+        },
+        {
+          source: '/img/meme/normalmeme/normalmeme-template-placeholder.png',
+          destination: '/img/meme/imagememe/imagememe-template-placeholder.png',
+        },
+        {
+          source: '/img/meme/normalmeme/:path*',
+          destination: '/img/meme/imagememe/:path*',
+        },
         {
           source: '/static/:path*',
           destination: `${backendUrl}/static/:path*`,
