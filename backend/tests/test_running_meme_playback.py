@@ -223,6 +223,29 @@ class RunningMemePlaybackTests(unittest.TestCase):
         self.assertEqual(result['random']['effective_use_price'], 5)
         self.assertEqual(result['random']['icon'], '/img/run/random.png')
 
+    def test_usable_list_sorts_numeric_names_naturally(self):
+        names = {
+            'Zulu': '21',
+            'Beta': '6',
+            'Charlie': '67',
+            'Alpha': '7',
+        }
+        self.own(self.user, *names)
+        for item in self.items.documents:
+            item['display_name'] = names[next(
+                key for key, position_id in self.positions.items()
+                if position_id == item['_id']
+            )]
+        self.login_as(self.user)
+
+        response = self.client.get('/running-memes/list')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item['display_name'] for item in response.get_json()['items']],
+            ['6', '7', '21', '67'],
+        )
+
     def test_random_is_hidden_until_two_eligible_items_and_admin_uses_same_threshold(self):
         self.own(self.user, 'Alpha')
         self.login_as(self.user)

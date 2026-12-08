@@ -2421,16 +2421,37 @@ def legacy_emoji_exists(name):
     )
 
 
+def natural_sort_key(value):
+    return tuple(
+        (1, int(part)) if part.isdigit() else (0, part)
+        for part in re.split(r'(\d+)', str(value or '').casefold())
+    )
+
+
 def list_usable_assets(account, asset_type):
     collection = asset_collection(asset_type)
     if has_permission(account, 'admin_console'):
-        return list(collection.find({}).sort('name', 1))
-    owned_assets = colassetownership.find(
-        {'user_id': account['_id'], 'asset_type': asset_type},
-        {'asset_id': 1},
+        assets = list(collection.find({}))
+    else:
+        owned_assets = colassetownership.find(
+            {'user_id': account['_id'], 'asset_type': asset_type},
+            {'asset_id': 1},
+        )
+        asset_ids = [
+            record['asset_id']
+            for record in owned_assets
+            if isinstance(record.get('asset_id'), ObjectId)
+        ]
+        if not asset_ids:
+            return []
+        assets = list(collection.find({'_id': {'$in': asset_ids}}))
+    return sorted(
+        assets,
+        key=lambda asset: (
+            natural_sort_key(asset.get('name', '')),
+            str(asset.get('name') or ''),
+        ),
     )
-    asset_ids = [record['asset_id'] for record in owned_assets if isinstance(record.get('asset_id'), ObjectId)]
-    return list(collection.find({'_id': {'$in': asset_ids}}).sort('name', 1)) if asset_ids else []
 
 
 def serialize_asset(asset, asset_type, pricing):
@@ -2577,7 +2598,7 @@ def list_shop_assets(account):
             if isinstance(ownership.get('asset_id'), ObjectId)
         }
         assets[asset_type] = []
-        for asset in collection.find({}).sort('name', 1):
+        for asset in collection.find({}):
             if asset.get('proposal_state') == 'processing':
                 continue
             item = serialize_asset(asset, asset_type, pricing)
@@ -2596,7 +2617,7 @@ def list_shop_assets(account):
             assets[asset_type].append(item)
         assets[asset_type].sort(key=lambda item: (
             status_order[item['status']],
-            item['name'].casefold(),
+            natural_sort_key(item['name']),
             item['name'],
         ))
 
@@ -2632,7 +2653,7 @@ def list_shop_assets(account):
         if item['favorite']
         else (
             1,
-            item['name'].casefold(),
+            natural_sort_key(item['name']),
             item['name'],
         )
     ))
@@ -2789,7 +2810,7 @@ def list_usable_running_meme_items(account, pricing=None):
         if item['favorite']
         else (
             1,
-            item['name'].casefold(),
+            natural_sort_key(item['name']),
             item['name'],
         )
     ))
@@ -8658,7 +8679,13 @@ def registerroutes(app, socketio: SocketIO):
             if request.method == 'GET':
                 items = [
                     serialize_running_meme_item(item, pricing)
-                    for item in colrunningmemes.find({}).sort('display_name', 1)
+                    for item in sorted(
+                        colrunningmemes.find({}),
+                        key=lambda item: (
+                            natural_sort_key(item.get('display_name', '')),
+                            str(item.get('display_name') or ''),
+                        ),
+                    )
                 ]
                 return jsonify({'items': items})
 
@@ -8891,7 +8918,13 @@ def registerroutes(app, socketio: SocketIO):
         try:
             pricing = load_point_pricing()
             items = []
-            for item in colrunningmemes.find({}).sort('display_name', 1):
+            for item in sorted(
+                colrunningmemes.find({}),
+                key=lambda item: (
+                    natural_sort_key(item.get('display_name', '')),
+                    str(item.get('display_name') or ''),
+                ),
+            ):
                 entry = serialize_running_meme_item(item, pricing, account)
                 entry['owned'] = colassetownership.find_one({
                     'user_id': account['_id'],
@@ -9643,7 +9676,13 @@ def registerroutes(app, socketio: SocketIO):
             pricing = load_point_pricing()
             if request.method == 'GET':
                 assets = []
-                for asset in collection.find({}).sort('name', 1):
+                for asset in sorted(
+                    collection.find({}),
+                    key=lambda asset: (
+                        natural_sort_key(asset.get('name', '')),
+                        str(asset.get('name') or ''),
+                    ),
+                ):
                     item = serialize_asset(asset, asset_type, pricing)
                     item['default_price'] = pricing['catalog'][asset_type]['default']
                     item['price_exception'] = catalog_asset_exception_value(
@@ -12975,8 +13014,8 @@ def registerroutes(app, socketio: SocketIO):
                 if str(asset['_id']) in favorite_order
                 else (
                     1,
-                    str(asset.get('display_name') or asset['name']).casefold(),
-                    asset['name'].casefold(),
+                    natural_sort_key(asset.get('display_name') or asset['name']),
+                    natural_sort_key(asset['name']),
                 )
             ))
             result = []

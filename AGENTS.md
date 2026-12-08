@@ -267,7 +267,12 @@ When the task requires running the website:
 6. Report which services started, their local URLs/ports, and actual startup results.
 7. If startup fails, provide the exact error and diagnose the prerequisite without making unrelated changes.
 
-Do not deploy.
+For a bug affecting a live application, a local-only code change is not a
+completed fix. The task is complete only after the change is deployed to its
+intended target and verified there. If deployment is not authorized or cannot
+be completed, report the issue as still unfixed and state what remains.
+
+Do not deploy without explicit authorization.
 
 ### Step 6 — Review and report
 

@@ -53,6 +53,10 @@ const createRequestId = () => {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
+const naturalNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
+const compareNaturalNames = (left: string, right: string) =>
+  naturalNameCollator.compare(left, right) || left.localeCompare(right)
+
 type ChatMessage = {
   message: string
   literal_emojis?: string[]
@@ -4252,8 +4256,7 @@ useEffect(() => {
     if (category === "running_meme") return filtered
     return filtered.sort((left, right) =>
         statusOrder[left.status] - statusOrder[right.status]
-        || left.name.localeCompare(right.name, undefined, { sensitivity: "base" })
-        || left.name.localeCompare(right.name),
+        || compareNaturalNames(left.name, right.name),
     )
   }
   const editableStaffRoleIds = currentPermissions?.capabilities.edit_staff_role_ids

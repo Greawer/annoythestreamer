@@ -456,6 +456,44 @@ class PointShopTests(unittest.TestCase):
             ['available', 'owned', 'unavailable'],
         )
 
+    def test_catalog_sorts_numeric_asset_names_naturally(self):
+        numeric_names = ['21', '6', '67', '7']
+        self.sounds.documents.extend(
+            {
+                '_id': ObjectId(),
+                'name': name,
+                'pricing_name': name,
+                'file': f'{name}.mp3',
+            }
+            for name in numeric_names
+        )
+        self.emojis.documents.extend(
+            {
+                '_id': ObjectId(),
+                'name': name,
+                'pricing_name': name,
+                'file': f'{name}.png',
+            }
+            for name in numeric_names
+        )
+        for item, name in zip(self.running_memes.documents, numeric_names):
+            item['display_name'] = name
+
+        catalog = routes.list_shop_assets(self.user)
+
+        self.assertEqual(
+            [asset['name'] for asset in catalog['sound'] if asset['name'].isdigit()],
+            ['6', '7', '21', '67'],
+        )
+        self.assertEqual(
+            [asset['name'] for asset in catalog['emoji'] if asset['name'].isdigit()],
+            ['6', '7', '21', '67'],
+        )
+        self.assertEqual(
+            [asset['name'] for asset in catalog['running_meme']],
+            ['6', '7', '21', '67'],
+        )
+
     def test_purchase_debits_once_and_grants_stable_id_ownership(self):
         first, first_status = self.buy()
         second, second_status = self.buy()
@@ -889,6 +927,30 @@ class PointShopTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.ownership.documents[0]['user_id'], self.user_id)
         self.assertEqual(self.users.find_one({'_id': self.user_id})['points'], 150)
+
+    def test_soundboard_sorts_numeric_names_naturally(self):
+        for name in ('21', '6', '67', '7'):
+            asset_id = ObjectId()
+            self.sounds.documents.append({
+                '_id': asset_id,
+                'name': name,
+                'file': f'{name}.mp3',
+            })
+            self.ownership.insert_one({
+                'user_id': self.user_id,
+                'asset_type': 'sound',
+                'asset_id': asset_id,
+            })
+        with self.client.session_transaction() as session:
+            session['user_id'] = str(self.user_id)
+
+        response = self.client.get('/soundboardlist')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [asset['name'] for asset in response.get_json()],
+            ['6', '7', '21', '67'],
+        )
 
     def test_soundboard_lists_favorites_oldest_first_then_other_sounds_alphabetically(self):
         alpha_id = ObjectId()
