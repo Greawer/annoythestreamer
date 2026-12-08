@@ -31,8 +31,12 @@ const nextConfig = {
           destination: '/img/meme/imagememe/:path*',
         },
         {
-          source: '/static/:path*',
-          destination: `${backendUrl}/static/:path*`,
+          source: '/img/:path*',
+          destination: `${backendUrl}/img/:path*`,
+        },
+        {
+          source: '/sounds/:path*',
+          destination: `${backendUrl}/sounds/:path*`,
         },
       ],
       afterFiles: [

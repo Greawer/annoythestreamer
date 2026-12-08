@@ -1,0 +1,28 @@
+services:
+  mongodb:
+    profiles:
+      - isolated-rollback
+
+  backend:
+    environment:
+      ATS_MONGODB_URI: ""
+      ATS_MONGODB_URI_FILE: /run/secrets/mongodb_connection_string
+      ATS_MONGODB_DATABASE: annoythestreamer
+      ATS_TTS_WORKER_ENABLED: "false"
+    volumes:
+      - ${ATS_TTS_AUDIO_HOST_DIR:?Set ATS_TTS_AUDIO_HOST_DIR to the active TTS audio directory}:/app/public/sounds/tts:ro
+    secrets:
+      - mongodb_connection_string
+    networks:
+      default: {}
+      old-site-database: {}
+    depends_on: !reset []
+
+networks:
+  old-site-database:
+    external: true
+    name: ats-shared-mongodb
+
+secrets:
+  mongodb_connection_string:
+    file: ${ATS_SHARED_MONGODB_URI_HOST_FILE:?Set ATS_SHARED_MONGODB_URI_HOST_FILE to the read-only MongoDB URI file path}

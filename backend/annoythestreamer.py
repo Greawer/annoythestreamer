@@ -17,6 +17,7 @@ initialize_database()
 from flask import Flask
 from flask_cors import CORS
 from flask_socketio import SocketIO
+from werkzeug.middleware.proxy_fix import ProxyFix
 from routes import (
     registersocketiohandlers,
     registerroutes,
@@ -39,6 +40,8 @@ logging.getLogger("socketio").setLevel(logging.WARNING)
 logging.getLogger("engineio").setLevel(logging.WARNING)
 
 app = Flask(__name__, static_folder=None)
+# Caddy sets the HTTPS scheme and the internal Next.js rewrite forwards it.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1)
 app.secret_key = os.getenv("ATS_SECRET_KEY") or secrets.token_hex(32)
 app.config.update(
     MAX_FORM_MEMORY_SIZE=24 * 1024 * 1024,

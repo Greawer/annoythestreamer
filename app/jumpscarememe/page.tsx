@@ -11,13 +11,22 @@ interface JumpscareEvent {
   fade_seconds?: unknown
 }
 
-const VALID_JUMPSCARE_IMAGE = /^\/static\/img\/jumpscare\/[0-9a-f]{64}\.(?:jpg|png|gif|webp|bmp)$/
-const VALID_JUMPSCARE_AUDIO = "/static/sounds/jumpscare/jumpscare.mp3"
+const VALID_JUMPSCARE_IMAGE = /^\/img\/jumpscare\/[0-9a-f]{64}\.(?:jpg|png|gif|webp|bmp)$/
+const VALID_JUMPSCARE_AUDIO = "/sounds/jumpscare/jumpscare.mp3"
 
 export default function JumpscareOverlayPage() {
   const overlayRef = useRef<HTMLElement>(null)
   const cleanupTimers = useRef(new Map<string, number>())
   const playedEvents = useRef(new Set<string>())
+
+  useEffect(() => {
+    const root = document.documentElement
+    const previousZoom = root.style.zoom
+    root.style.zoom = "1"
+    return () => {
+      root.style.zoom = previousZoom
+    }
+  }, [])
 
   useEffect(() => {
     const timers = cleanupTimers.current
@@ -34,7 +43,7 @@ export default function JumpscareOverlayPage() {
           || !("status" in result)
           || result.status !== "ok"
         ) {
-          console.error("Could not join the OBS jumpscare overlay.")
+          console.error("Could not join the Jumpscare overlay.")
         }
       })
     })

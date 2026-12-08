@@ -40,8 +40,10 @@ websocket-client.
 ## Database and configuration
 
 `backend/client.py` uses `ATS_MONGODB_URI` and `ATS_MONGODB_DATABASE`, which
-default to `mongodb://127.0.0.1:27017/` and `annoythestreamer`. Keep any
-credentials in the URI private and outside source control.
+default to `mongodb://127.0.0.1:27017/` and `annoythestreamer`. For deployments
+that mount the URI as a secret file, set `ATS_MONGODB_URI_FILE`; it takes
+precedence over `ATS_MONGODB_URI`. Keep credentials private and outside source
+control.
 
 At startup Flask verifies MongoDB connectivity, migrates the legacy
 `normalmeme` collection name when needed, creates missing core collections,
@@ -62,6 +64,7 @@ The Flask process reads these optional environment variables:
 | `ATS_BACKEND_HOST` | `127.0.0.1` | Flask bind address |
 | `ATS_BACKEND_PORT` | `420` | Flask port |
 | `ATS_MONGODB_URI` | `mongodb://127.0.0.1:27017/` | MongoDB connection URI; credentials must remain private |
+| `ATS_MONGODB_URI_FILE` | unset | Optional path to a mounted MongoDB URI secret file; takes precedence over `ATS_MONGODB_URI` |
 | `ATS_MONGODB_DATABASE` | `annoythestreamer` | MongoDB database name |
 | `ATS_SECRET_KEY` | Random value generated at startup | Flask session signing key; provide a private persistent value to preserve sessions across restarts |
 | `ATS_COOKIE_SECURE` | `false` | Enables the secure session-cookie flag when set to `true` |
@@ -126,8 +129,11 @@ host-gateway alias, but the OBS listener and host firewall must allow access
 from the container network. This Docker connection path was not runtime-tested
 here.
 
-Admins select a camera source from OBS in Admin pricing settings and configure
-the OBS reward prices, duration, and width framing limits. Camera width and
+Admins select a camera source and configure framing limits and separate zoom,
+flip, rotation, camera on/off, and filter durations in Admin OBS settings.
+Durations are in seconds; -1 means no time limit. Existing single-duration
+settings provide the initial value for each category. Reset camera effects
+restores the saved camera baseline and default filter. Camera width and
 height ratios are independently limited to 0.5×–5×; horizontal and vertical
 flips and rotation preserve the scene item's visual center. Reward requests are
 authenticated and charged by Flask, then stored in MongoDB before OBS is

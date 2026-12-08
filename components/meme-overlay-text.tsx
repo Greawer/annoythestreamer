@@ -9,16 +9,16 @@ interface MemeOverlayTextProps {
   style?: CSSProperties
 }
 
-export function getMemeOverlayStyle(preview: boolean): CSSProperties {
+export function getMemeOverlayStyle(): CSSProperties {
   return {
     color: "white",
-    fontSize: preview ? "8cqw" : "clamp(2rem, 8cqw, 5rem)",
+    fontSize: "8cqw",
     fontWeight: "bold",
-    WebkitTextStroke: preview ? "0.25cqw black" : "1px black",
-    textShadow: preview ? "0.5cqw 0.5cqw 1cqw black" : "2px 2px 4px black",
+    WebkitTextStroke: "0.25cqw black",
+    textShadow: "0.5cqw 0.5cqw 1cqw black",
     textAlign: "center",
     fontFamily: '"Impact", "Arial Black", sans-serif',
-    letterSpacing: preview ? "0.25cqw" : "1px",
+    letterSpacing: "0.25cqw",
     lineHeight: 1.1,
     whiteSpace: "pre-wrap",
   }

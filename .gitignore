@@ -23,6 +23,17 @@ yarn-error.log*
 !.env.docker.example
 !.env.obs.example
 
+# Local credentials and backup copies
+*.key
+*.pem
+*.p12
+*.pfx
+*.orig
+*.bak
+*.backup
+*.pre-*
+*.before-*
+
 # vercel
 .vercel
 
@@ -44,63 +55,60 @@ env/
 
 # Local archive output and reference material
 /archive/
+/.archive/
 
 # Local reference material
 /public/reference/
 
-# Local runtime media; keep these patterns limited to media files.
-/public/img/badges/*.png
-/public/img/badges/*.jpg
-/public/img/badges/*.jpeg
-/public/img/badges/*.svg
-/public/img/emoji/*.png
-/public/img/emoji/*.jpg
-/public/img/emoji/*.jpeg
-/public/img/emoji/*.gif
-/public/img/emoji/*.webp
-/public/img/emoji/*.svg
-/public/img/jumpscare/*.png
-/public/img/jumpscare/*.jpg
-/public/img/jumpscare/*.jpeg
-/public/img/jumpscare/*.gif
-/public/img/obsfilter/*.png
-/public/img/run/*.png
-/public/img/run/*.jpg
-/public/img/run/*.jpeg
-/public/img/run/*.gif
-/public/img/run/*.webp
-/public/img/theme/*.png
-/public/img/theme/*.jpg
-/public/img/theme/*.jpeg
-/public/img/meme/facememe/facememe-template.png
-/public/img/meme/facememe/archive/*.png
-/public/img/meme/imagememe/imagememe-template.avif
-/public/img/meme/imagememe/base/*.jpg
-/public/img/meme/imagememe/base/*.jpeg
-/public/img/meme/imagememe/base/*.png
-/public/img/meme/imagememe/base/*.gif
-/public/img/meme/imagememe/base/*.webp
-/public/img/meme/imagememe/base/*.svg
-/public/img/meme/imagememe/base/*.bmp
-/public/img/meme/imagememe/base/*.avif
-/public/img/meme/imagememe/archive/*.png
-/public/sounds/button/*.mp3
-/public/sounds/button/*.wav
-/public/sounds/button/*.m4a
-/public/sounds/jumpscare/*.mp3
-/public/sounds/jumpscare/*.wav
-/public/sounds/jumpscare/*.m4a
-/public/sounds/soundboard/*.mp3
-/public/sounds/soundboard/*.wav
-/public/sounds/soundboard/*.m4a
-/public/sounds/soundboard/_sound-list.txt
-/public/sounds/tts/*.wav
-/public/sounds/tts/*.mp3
-/public/video/playback/*.mkv
-/public/video/playback/*.mp4
-/public/video/playback/*.webm
-/public/video/playback/*.mov
+# Private local site icons
+/public/*icon*.png
+/app/icon.png
+/app/apple-icon.png
 
-# Public, shareable asset placeholders.
-!/public/img/meme/imagememe/imagememe-template-placeholder.png
+# Interrupted media uploads and replacements
+/public/**/.ats-*
+
+# Dedicated local media storage: ignore all filenames and nested contents.
+/public/img/badges/*
+!/public/img/badges/.gitkeep
+/public/img/emoji/*
+!/public/img/emoji/.gitkeep
+/public/img/jumpscare/*
+!/public/img/jumpscare/.gitkeep
+/public/img/obsfilter/*
+!/public/img/obsfilter/.gitkeep
 !/public/img/obsfilter/obsfilter-preview-template-placeholder.png
+/public/img/run/*
+!/public/img/run/.gitkeep
+/public/img/theme/*
+!/public/img/theme/.gitkeep
+/public/img/meme/facememe/*
+!/public/img/meme/facememe/.gitkeep
+!/public/img/meme/facememe/facememe-template-placeholder.png
+!/public/img/meme/facememe/base/
+/public/img/meme/facememe/base/*
+!/public/img/meme/facememe/base/.gitkeep
+!/public/img/meme/facememe/archive/
+/public/img/meme/facememe/archive/*
+!/public/img/meme/facememe/archive/.gitkeep
+/public/img/meme/imagememe/*
+!/public/img/meme/imagememe/.gitkeep
+!/public/img/meme/imagememe/imagememe-template-placeholder.png
+!/public/img/meme/imagememe/base/
+/public/img/meme/imagememe/base/*
+!/public/img/meme/imagememe/base/.gitkeep
+!/public/img/meme/imagememe/archive/
+/public/img/meme/imagememe/archive/*
+!/public/img/meme/imagememe/archive/.gitkeep
+/public/sounds/button/*
+!/public/sounds/button/.gitkeep
+/public/sounds/jumpscare/*
+!/public/sounds/jumpscare/.gitkeep
+/public/sounds/soundboard/*
+!/public/sounds/soundboard/.gitkeep
+/public/sounds/tts/*
+!/public/sounds/tts/.gitkeep
+/public/static/sounds/tts/*
+!/public/static/sounds/tts/.gitkeep
+/public/video/playback/*
+!/public/video/playback/.gitkeep

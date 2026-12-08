@@ -2,7 +2,7 @@ FROM node:22-bookworm-slim AS dependencies
 
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --legacy-peer-deps
 
 FROM dependencies AS builder
 ARG ATS_BACKEND_URL=http://backend:420
@@ -21,7 +21,7 @@ ENV ATS_FRONTEND_HOST=0.0.0.0
 ENV PORT=2137
 
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
+RUN npm ci --omit=dev --legacy-peer-deps
 COPY --from=builder --chown=node:node /app/.next ./.next
 COPY --from=builder --chown=node:node /app/public ./public
 COPY --from=builder --chown=node:node /app/server.mjs ./server.mjs

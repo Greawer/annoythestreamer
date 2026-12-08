@@ -43,14 +43,25 @@ _mongo_clients = {}
 
 
 def get_database():
-    connection_string = os.getenv(
-        'ATS_MONGODB_URI',
-        'mongodb://127.0.0.1:27017/',
-    )
+    connection_string_file = os.getenv('ATS_MONGODB_URI_FILE')
+    if connection_string_file:
+        try:
+            with open(connection_string_file, encoding='utf-8') as uri_file:
+                connection_string = uri_file.read().strip()
+        except OSError as error:
+            raise RuntimeError(
+                'Could not read MongoDB connection URI file '
+                f'({type(error).__name__}); check ATS_MONGODB_URI_FILE.'
+            ) from None
+    else:
+        connection_string = os.getenv(
+            'ATS_MONGODB_URI',
+            'mongodb://127.0.0.1:27017/',
+        )
     database_name = os.getenv('ATS_MONGODB_DATABASE', 'annoythestreamer')
     if not connection_string.strip() or not database_name.strip():
         raise RuntimeError(
-            'ATS_MONGODB_URI and ATS_MONGODB_DATABASE must not be empty.'
+            'MongoDB connection URI and ATS_MONGODB_DATABASE must not be empty.'
         )
 
     try:

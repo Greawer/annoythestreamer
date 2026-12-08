@@ -6,7 +6,6 @@ interface FaceMemeArtworkProps {
   toptext: string
   bottomtext: string
   preview?: boolean
-  previewText?: boolean
   transparentBackground?: boolean
 }
 
@@ -14,7 +13,6 @@ export function FaceMemeArtwork({
   toptext,
   bottomtext,
   preview = false,
-  previewText = preview,
   transparentBackground = false,
 }: FaceMemeArtworkProps) {
   const frameStyle = preview
@@ -32,7 +30,7 @@ export function FaceMemeArtwork({
         isolation: "isolate" as const,
       }
     : { containerType: "inline-size" as const, isolation: "isolate" as const }
-  const textStyle = getMemeOverlayStyle(previewText)
+  const textStyle = getMemeOverlayStyle()
 
   return (
     <div
@@ -73,7 +71,7 @@ export function FaceMemeArtwork({
         position="top"
         style={{
           ...textStyle,
-          padding: previewText ? "4cqw 4cqw 4cqw" : "1rem 1rem 1rem",
+          padding: "2cqw",
           zIndex: 2,
         }}
       />
@@ -82,7 +80,7 @@ export function FaceMemeArtwork({
         position="bottom"
         style={{
           ...textStyle,
-          padding: previewText ? "4cqw 4cqw 4cqw" : "1rem 1rem 1rem",
+          padding: "2cqw",
           zIndex: 2,
         }}
       />

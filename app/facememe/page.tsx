@@ -17,12 +17,15 @@ export default function FaceMeme() {
   useEffect(() => {
     const previousBodyBackground = document.body.style.backgroundColor
     const previousRootBackground = document.documentElement.style.backgroundColor
+    const previousRootZoom = document.documentElement.style.zoom
     document.body.style.backgroundColor = 'transparent'
     document.documentElement.style.backgroundColor = 'transparent'
+    document.documentElement.style.zoom = '1'
 
     return () => {
       document.body.style.backgroundColor = previousBodyBackground
       document.documentElement.style.backgroundColor = previousRootBackground
+      document.documentElement.style.zoom = previousRootZoom
     }
   }, [])
 

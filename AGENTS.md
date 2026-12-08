@@ -316,11 +316,10 @@ from `public/`; do not maintain copies under `backend/static/`.
 
 Do not commit user-provided emoji, soundboard, running-meme, theme, badge,
 OBS-preview, or meme-template media, generated TTS audio, or generated archive
-output. Ignore only media files in their canonical `public/` subdirectories
-and the exact local-only `public/sounds/soundboard/_sound-list.txt`
-configuration; do not blanket-ignore `public/` or ignore required source code,
-tests, or configuration templates. A `.gitkeep` may be retained only for a
-canonical asset directory that needs to exist in a fresh checkout.
+output. Ignore all files in the dedicated runtime media-storage directories,
+regardless of extension, except explicitly shareable placeholders and required
+`.gitkeep` files. Keep source code, tests, and configuration templates outside
+these local-data directories; do not blanket-ignore `public/`.
 
 The TTS worker retains the five newest generated audio files by MongoDB
 message ID. When audio is evicted or missing, its queue record remains for
@@ -331,14 +330,20 @@ No Jupyter notebook or notebook configuration exists in the current
 repository. The local sound-to-title list at
 `public/sounds/soundboard/_sound-list.txt` remains in the canonical soundboard
 directory for local use; the current application does not read it. Do not add
-a blanket notebook or asset-directory rule.
+a blanket notebook rule.
 
 Image Meme and Face Meme archive features are implemented. Image Meme source
 assets are stored under `public/img/meme/imagememe/base/`, with generated PNG
 archives under `public/img/meme/imagememe/archive/`; Face Meme archive PNGs are
 stored under `public/img/meme/facememe/archive/`. Keep these local media files
-ignored with precise path-and-extension rules. `normalmeme` remains a legacy
+ignored regardless of extension. `normalmeme` remains a legacy
 collection/API name, not the current feature name.
+
+On the Minisforum, the local Git clean filters are required: they prevent
+private local references from being staged. The existing media-template filter
+uses the running frontend container's Node runtime, so Git operations requiring
+that filter fail if the container is unavailable. Other clones need equivalent
+local filter configuration; ignore rules do not protect already tracked files.
 
 `AGENTS.md` and `ROADMAP.md` are tracked project documentation and must remain
 tracked. Do not add either file to `.gitignore` or untrack them.

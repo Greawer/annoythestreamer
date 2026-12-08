@@ -16,6 +16,15 @@ export default function ImageMeme() {
   const lastMemeId = useRef<string | null>(null)
 
   useEffect(() => {
+    const root = document.documentElement
+    const previousZoom = root.style.zoom
+    root.style.zoom = '1'
+    return () => {
+      root.style.zoom = previousZoom
+    }
+  }, [])
+
+  useEffect(() => {
     const checkForNewMeme = async () => {
       try {
         const res = await fetch('/api/imagememe/next')
@@ -69,6 +78,7 @@ export default function ImageMeme() {
           image={meme.image}
           toptext={meme.toptext}
           bottomtext={meme.bottomtext}
+          fullScreen
         />
       </div>
     </div>

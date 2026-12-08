@@ -1,4 +1,4 @@
-from flask import request, jsonify, send_from_directory, session
+from flask import request, jsonify, send_from_directory, session, Response
 from functools import wraps
 from threading import Lock
 from flask_socketio import SocketIO, join_room
@@ -131,8 +131,8 @@ STANDARD_THEME_ID = ObjectId('65f0a0000000000000000001')
 DEFAULT_THEMES = (
     {
         '_id': STANDARD_THEME_ID,
-        'name': 'Standard',
-        'name_key': 'standard',
+        'name': 'Greawerling',
+        'name_key': 'greawerling',
         'price': 0,
         'price_overridden': False,
         'primary_color': '#000000',
@@ -143,37 +143,18 @@ DEFAULT_THEMES = (
         'background_image_name': None,
         'is_standard': True,
     },
-    {
-        '_id': ObjectId('65f0a0000000000000000002'),
-        'name': 'Ocean',
-        'name_key': 'ocean',
-        'price': 10_000,
-        'price_overridden': False,
-        'primary_color': '#38bdf8',
-        'panel_color': '#0f172a',
-        'accent_color': '#14b8a6',
-        'background_image_exists': False,
-        'background_opacity': 0.0,
-        'background_image_name': None,
-        'is_standard': False,
-    },
-    {
-        '_id': ObjectId('65f0a0000000000000000003'),
-        'name': 'Sunset',
-        'name_key': 'sunset',
-        'price': 10_000,
-        'price_overridden': False,
-        'primary_color': '#fb923c',
-        'panel_color': '#1c1917',
-        'accent_color': '#f43f5e',
-        'background_image_exists': False,
-        'background_opacity': 0.0,
-        'background_image_name': None,
-        'is_standard': False,
-    },
 )
 ASSET_PRICE_UNCHANGED = object()
 POINT_PRICING_ID = 'point_pricing'
+OBS_DURATION_CATEGORIES = {
+    'resize': 'zoom',
+    'flip_horizontal': 'flip',
+    'flip_vertical': 'flip',
+    'rotate': 'rotate',
+    'camera_off': 'power',
+    'camera_on': 'power',
+    'camera_filter': 'filter',
+}
 DEFAULT_POINT_PRICING = {
     'send_your_chaos': dict(ACTION_COSTS),
     'catalog': {
@@ -222,6 +203,13 @@ DEFAULT_POINT_PRICING = {
             'video_hide_all': 100,
         },
         'duration_seconds': 60,
+        'camera_effect_durations': {
+            'zoom': 60,
+            'flip': 60,
+            'rotate': 60,
+            'power': 60,
+            'filter': 60,
+        },
         'minimum_x_ratio': 0.5,
         'maximum_x_ratio': 5.0,
         'minimum_y_ratio': 0.5,
@@ -316,7 +304,7 @@ def serialize_badge(badge):
         'asset_id': str(badge['_id']),
         'name': badge.get('name', ''),
         'file': badge['file'],
-        'url': f"/static/img/badges/{badge['file']}",
+        'url': f"/img/badges/{badge['file']}",
     }
 
 
@@ -1169,6 +1157,10 @@ def validate_point_pricing(value):
         value.get('obs_rewards', DEFAULT_POINT_PRICING['obs_rewards']),
     )
     if isinstance(obs_rewards, dict) and isinstance(obs_rewards.get('prices'), dict):
+        obs_rewards.setdefault(
+            'camera_effect_durations',
+            dict.fromkeys(OBS_DURATION_CATEGORIES.values(), obs_rewards.get('duration_seconds')),
+        )
         price_defaults = {
             'camera_filter_preset': 'camera_filter',
             'camera_filter_custom': 'camera_filter',
@@ -1216,6 +1208,7 @@ def validate_point_pricing(value):
         or set(obs_rewards) != {
             'prices',
             'duration_seconds',
+            'camera_effect_durations',
             'minimum_x_ratio',
             'maximum_x_ratio',
             'minimum_y_ratio',
@@ -1237,6 +1230,16 @@ def validate_point_pricing(value):
     duration = obs_rewards['duration_seconds']
     if isinstance(duration, bool) or not isinstance(duration, int) or not 1 <= duration <= 86_400:
         raise ValueError('OBS reward duration must be from 1 to 86,400 seconds')
+    durations = obs_rewards['camera_effect_durations']
+    if not isinstance(durations, dict) or set(durations) != set(OBS_DURATION_CATEGORIES.values()):
+        raise ValueError('Camera effect durations are invalid')
+    for category, seconds in durations.items():
+        if (
+            isinstance(seconds, bool)
+            or not isinstance(seconds, int)
+            or not (seconds == -1 or 1 <= seconds <= 86_400)
+        ):
+            raise ValueError(f'Camera {category} duration must be -1 or 1 to 86,400 seconds')
     ratios = {}
     for axis in ('x', 'y'):
         minimum_ratio = obs_rewards[f'minimum_{axis}_ratio']
@@ -1276,6 +1279,7 @@ def validate_point_pricing(value):
         'obs_rewards': {
             'prices': normalized_obs_prices,
             'duration_seconds': duration,
+            'camera_effect_durations': durations,
             **ratios,
             'jumpscare_hold_seconds': jumpscare_hold_seconds,
             'jumpscare_fade_seconds': jumpscare_fade_seconds,
@@ -1631,9 +1635,9 @@ def asset_collection(asset_type):
 def normalize_asset_name(value):
     if not isinstance(value, str):
         raise ValueError('Asset name is required')
-    name = re.sub(r'[^a-z0-9]', '', value.lower())
-    if not name or len(name) > 80:
-        raise ValueError('Asset name must contain 1 to 80 letters or numbers')
+    name = re.sub(r'[^a-z0-9_]', '', value.lower())
+    if not any(character.isalnum() for character in name) or len(name) > 80:
+        raise ValueError('Asset name must contain 1 to 80 letters or numbers; underscores are also allowed')
     return name
 
 
@@ -1702,7 +1706,13 @@ def inspect_emoji_file(
         if header.startswith(b'\x89PNG\r\n\x1a\n') and len(header) >= 24:
             return 'png', int.from_bytes(header[16:20], 'big'), int.from_bytes(header[20:24], 'big')
         if header.startswith((b'GIF87a', b'GIF89a')) and len(header) >= 10:
-            return 'gif', int.from_bytes(header[6:8], 'little'), int.from_bytes(header[8:10], 'little')
+            try:
+                with Image.open(path) as gif_image:
+                    width, height = gif_image.size
+                    gif_image.verify()
+                return 'gif', width, height
+            except (EOFError, OSError, ValueError, Image.DecompressionBombError):
+                pass
         if header.startswith(b'\xff\xd8'):
             image.seek(2)
             while True:
@@ -2031,7 +2041,7 @@ def remove_jumpscare_photo(filename):
 
 def running_meme_asset_path(filename):
     if not isinstance(filename, str) or not re.fullmatch(
-        r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:jpe?g|png|gif)',
+        r'[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\.(?:jpe?g|png|gif)',
         filename,
         re.IGNORECASE,
     ):
@@ -2098,7 +2108,7 @@ def register_existing_running_meme_assets():
             not entry.is_file(follow_symlinks=False)
             or entry.is_symlink()
             or entry.name.casefold() == 'random.png'
-            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:jpe?g|png|gif)', entry.name, re.IGNORECASE)
+            or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\.(?:jpe?g|png|gif)', entry.name, re.IGNORECASE)
         ):
             continue
         path = running_meme_asset_path(entry.name)
@@ -2393,6 +2403,17 @@ def upload_limit(pricing, asset_type, is_admin):
     return limits['max_length_admin' if is_admin else 'max_length']
 
 
+def emoji_public_url(filename):
+    url = f"/img/emoji/{filename}"
+    if os.path.basename(filename) != filename:
+        return url
+    try:
+        version = os.stat(os.path.join(EMOJIDIR, filename)).st_mtime_ns
+    except FileNotFoundError:
+        return url
+    return f'{url}?v={version}'
+
+
 def legacy_emoji_exists(name):
     return any(
         os.path.isfile(os.path.join(EMOJIDIR, f'{name}{extension}'))
@@ -2441,7 +2462,7 @@ def serialize_asset(asset, asset_type, pricing):
             'display_name': asset.get('display_name', name),
             'loudness': asset.get('loudness', 1.0),
             'price': price,
-            'url': f"/static/sounds/soundboard/{filename}",
+            'url': f"/sounds/soundboard/{filename}",
         }
     filename = asset['file']
     return {
@@ -2449,7 +2470,7 @@ def serialize_asset(asset, asset_type, pricing):
         'name': name,
         'file': filename,
         'price': price,
-        'url': f"/img/emoji/{filename}",
+        'url': emoji_public_url(filename),
     }
 
 
@@ -2655,7 +2676,7 @@ def list_shop_assets(account):
                 else None
             ),
             'duration_seconds': (
-                obs_pricing['duration_seconds']
+                obs_pricing['camera_effect_durations'][OBS_DURATION_CATEGORIES[reward_type]]
                 if reward_type in OBS_REWARD_TYPES
                 else (
                     obs_pricing['jumpscare_hold_seconds']
@@ -4322,36 +4343,154 @@ def moderation_activity_prefix(actor):
     return f'{username} ' if isinstance(username, str) and username else ''
 
 
+def serialize_chat_history_message(stored_message):
+    if stored_message.get('deleted') is True and stored_message.get('system') is True:
+        return None
+    if stored_message.get('deleted') is True:
+        message = {
+            'system': True,
+            'message': 'message deleted',
+            'deleted': True,
+        }
+    elif stored_message.get('system') is True:
+        message = {'system': True, 'message': stored_message['message']}
+        if isinstance(stored_message.get('actor'), str):
+            message['actor'] = stored_message['actor']
+        if stored_message.get('rainbow') is True:
+            message['rainbow'] = True
+    else:
+        message = {
+            'user': stored_message['user'],
+            'message': stored_message['message'],
+        }
+        for key in ('literal_emojis', 'rank', 'rank_color'):
+            if key in stored_message:
+                message[key] = stored_message[key]
+    if isinstance(stored_message.get('_id'), ObjectId):
+        message['id'] = str(stored_message['_id'])
+    return message
+
+
+def refill_lastmessages():
+    missing_count = MAX_MESSAGES - len(lastmessages)
+    if missing_count <= 0:
+        return 0
+    cached_ids = [
+        ObjectId(message['id'])
+        for message in lastmessages
+        if isinstance(message.get('id'), str) and ObjectId.is_valid(message['id'])
+    ]
+    history_query = {
+        '_id': {'$nin': cached_ids},
+        '$nor': [{'deleted': True, 'system': True}],
+    }
+    refilled_count = 0
+    older_messages = (
+        colchat.find(history_query)
+        .sort('timestamp', -1)
+        .limit(missing_count)
+    )
+    for stored_message in older_messages:
+        message = serialize_chat_history_message(stored_message)
+        if message is not None:
+            lastmessages.appendleft(message)
+            refilled_count += 1
+    return refilled_count
+
+
 try:
     msgs = list(
-        colchat.find({})
+        colchat.find({'$nor': [{'deleted': True, 'system': True}]})
         .sort('timestamp', -1)
         .limit(MAX_MESSAGES)
     )
     msgs.reverse()
     for m in msgs:
-        if m.get('deleted') is True:
-            message = {
-                'system': True,
-                'message': 'message deleted',
-                'deleted': True,
-            }
-        elif m.get('system') is True:
-            message = {'system': True, 'message': m['message']}
-            if isinstance(m.get('actor'), str):
-                message['actor'] = m['actor']
-            if m.get('rainbow') is True:
-                message['rainbow'] = True
-        else:
-            message = {'user': m['user'], 'message': m['message']}
-            for key in ('literal_emojis', 'rank', 'rank_color'):
-                if key in m:
-                    message[key] = m[key]
-        if isinstance(m.get('_id'), ObjectId):
-            message['id'] = str(m['_id'])
-        lastmessages.append(message)
+        message = serialize_chat_history_message(m)
+        if message is not None:
+            lastmessages.append(message)
 except Exception as e:
     logger.error(f"Failed to load chat history: {e}")
+
+def _save_chat_message(account, data, socketio):
+    if not isinstance(data, dict):
+        return {'status': 'error', 'message': 'Invalid chat message.'}, None
+    user = account['username']
+    message = data.get('message', '')
+    message = message.strip() if isinstance(message, str) else ''
+    if not message:
+        return {'status': 'error', 'message': 'Enter a message before sending.'}, None
+    if active_chat_timeout_until(account):
+        logger.info("Blocked chat message from timed-out user %s", user)
+        return {'status': 'error', 'message': 'You are currently timed out from chat.'}, None
+
+    try:
+        literal_emojis = []
+        for emoji_name in set(re.findall(r':(\w+):', message)):
+            emoji = colemojis.find_one({'name': emoji_name})
+            is_unregistered_asset = emoji is None and legacy_emoji_exists(emoji_name)
+            if (
+                (emoji and not can_use_asset(account, 'emoji', emoji))
+                or (is_unregistered_asset and not has_permission(account, 'admin_console'))
+            ):
+                literal_emojis.append(emoji_name)
+        rank = get_user_rank(account)
+        badge = None
+        if account.get('visible_badge_id') is not None:
+            try:
+                badge_id = account['visible_badge_id']
+                badge_id = badge_id if isinstance(badge_id, ObjectId) else ObjectId(str(badge_id))
+                badge = serialize_badge(colbadges.find_one({'_id': badge_id}))
+            except Exception:
+                badge = None
+        msgobj = {
+            'user': user,
+            'message': message,
+            'literal_emojis': literal_emojis,
+            'rank': rank,
+            'rank_color': get_rank_color(rank),
+            'timestamp': datetime.now(timezone.utc),
+        }
+        if badge:
+            msgobj['badge'] = badge
+        insert_result = colchat.insert_one(msgobj)
+    except Exception:
+        logger.exception('Chat save failed for account %s', user)
+        return {'status': 'error', 'message': 'Your message could not be saved. Please try again.'}, None
+
+    public_message = {
+        'user': user,
+        'message': message,
+        'literal_emojis': literal_emojis,
+        'rank': rank,
+        'rank_color': msgobj['rank_color'],
+    }
+    inserted_id = getattr(insert_result, 'inserted_id', None)
+    if isinstance(inserted_id, ObjectId):
+        public_message['id'] = str(inserted_id)
+    if badge:
+        public_message['badge'] = badge
+    emitted_message = {
+        **({'id': public_message['id']} if public_message.get('id') else {}),
+        'user': user,
+        'message': message,
+        'literal_emojis': literal_emojis,
+        'rank': rank,
+        'rank_color': msgobj['rank_color'],
+        **({'badge': badge} if badge else {}),
+    }
+    try:
+        lastmessages.append(public_message)
+        if re.search(r'@([\w]+)', message):
+            ranked_message = add_current_ranks([public_message])[0]
+            if ranked_message.get('mention_ranks'):
+                emitted_message['mention_ranks'] = ranked_message['mention_ranks']
+        if socketio:
+            socketio.emit('chat_message', emitted_message)
+    except Exception:
+        logger.exception('Chat message was saved but could not be broadcast for account %s', user)
+    return {'status': 'ok'}, emitted_message
+
 
 def registersocketiohandlers(socketio: SocketIO):
     @socketio.on('join_jumpscare_overlay')
@@ -4643,79 +4782,17 @@ def registersocketiohandlers(socketio: SocketIO):
     @socketio.on('chat_message')
     def handlechatmessage(data):
         identity = socket_users.get(request.sid)
-        if not identity or not isinstance(data, dict):
-            return
+        if not identity:
+            return {'status': 'error', 'message': 'Your login session is not available. Refresh and log in again.'}
         try:
             account = colusers.find_one({'_id': ObjectId(identity['user_id'])})
         except Exception:
-            account = None
+            logger.exception('Could not load chat sender account')
+            return {'status': 'error', 'message': 'Your login could not be verified. Please try again.'}
         if not account:
-            return
-        user = account['username']
-        message = data.get('message', '')
-        message = message.strip() if isinstance(message, str) else ''
-        if message:
-            if active_chat_timeout_until(account):
-                logger.info("Blocked chat message from timed-out user %s", user)
-                return
-            literal_emojis = []
-            for emoji_name in set(re.findall(r':(\w+):', message)):
-                emoji = colemojis.find_one({'name': emoji_name})
-                is_unregistered_asset = emoji is None and legacy_emoji_exists(emoji_name)
-                if (
-                    (emoji and not can_use_asset(account, 'emoji', emoji))
-                    or (is_unregistered_asset and not has_permission(account, 'admin_console'))
-                ):
-                    literal_emojis.append(emoji_name)
-            rank = get_user_rank(account)
-            color = get_rank_color(rank)
-            badge = None
-            if account.get('visible_badge_id') is not None:
-                try:
-                    badge_id = account['visible_badge_id']
-                    badge_id = badge_id if isinstance(badge_id, ObjectId) else ObjectId(str(badge_id))
-                    badge = serialize_badge(colbadges.find_one({'_id': badge_id}))
-                except Exception:
-                    badge = None
-            msgobj = {
-                'user': user,
-                'message': message,
-                'literal_emojis': literal_emojis,
-                'rank': rank,
-                'rank_color': color,
-                'timestamp': datetime.now(timezone.utc)
-            }
-            if badge:
-                msgobj['badge'] = badge
-            try:
-                insert_result = colchat.insert_one(msgobj)
-                public_message = {
-                    'user': user,
-                    'message': message,
-                    'literal_emojis': literal_emojis,
-                    'rank': rank,
-                    'rank_color': color,
-                }
-                inserted_id = getattr(insert_result, 'inserted_id', None)
-                if isinstance(inserted_id, ObjectId):
-                    public_message['id'] = str(inserted_id)
-                if badge:
-                    public_message['badge'] = badge
-                lastmessages.append(public_message)
-                if re.search(r'@([\w]+)', message):
-                    public_message = add_current_ranks([public_message])[0]
-                socketio.emit('chat_message', {
-                    **({'id': public_message['id']} if public_message.get('id') else {}),
-                    'user': user,
-                    'message': message,
-                    'literal_emojis': literal_emojis,
-                    'rank': rank,
-                    'rank_color': color,
-                    **({'mention_ranks': public_message['mention_ranks']} if public_message.get('mention_ranks') else {}),
-                    **({'badge': badge} if badge else {}),
-                })
-            except Exception as e:
-                logger.error(f"Chat save failed: {e}")
+            return {'status': 'error', 'message': 'Your login session is no longer valid. Refresh and log in again.'}
+        result, _ = _save_chat_message(account, data, socketio)
+        return result
 
     @socketio.on('delete_message')
     def handledeletemessage(data):
@@ -4779,18 +4856,32 @@ def registersocketiohandlers(socketio: SocketIO):
         if result.matched_count != 1:
             return {'status': 'error', 'message': 'Message is no longer available'}
 
-        for cached_message in lastmessages:
+        is_system_message = chat_message.get('system') is True
+        removed_cached_message = False
+        refilled_count = 0
+        for cached_message in list(lastmessages):
             if cached_message.get('id') == message_id:
-                cached_message.clear()
-                cached_message.update({
-                    'id': message_id,
-                    'system': True,
-                    'message': 'message deleted',
-                    'deleted': True,
-                })
+                if is_system_message:
+                    lastmessages.remove(cached_message)
+                    removed_cached_message = True
+                else:
+                    cached_message.clear()
+                    cached_message.update({
+                        'id': message_id,
+                        'system': True,
+                        'message': 'message deleted',
+                        'deleted': True,
+                    })
                 break
+        if is_system_message and removed_cached_message:
+            refilled_count = refill_lastmessages()
         try:
-            socketio.emit('chat_message_deleted', {'messageId': message_id})
+            socketio.emit('chat_message_deleted', {
+                'messageId': message_id,
+                'system': is_system_message,
+            })
+            if refilled_count:
+                socketio.emit('chat_history', add_current_ranks(list(lastmessages)))
         except Exception:
             logger.exception('Could not broadcast deletion of chat message %s', message_id)
             return {
@@ -5398,83 +5489,17 @@ def process_obs_reward_job(job_id, socketio=None):
         ):
             raise OBSRequestError('Stored OBS camera baseline is invalid')
 
-        if job.get('reward', {}).get('type') == 'camera_on':
-            camera_off_effects = [
-                effect for effect in active_effects
-                if effect.get('reward', {}).get('type') == 'camera_off'
-            ]
-            remaining_effects = [
-                effect for effect in active_effects
-                if effect.get('reward', {}).get('type') != 'camera_off'
-            ]
-            if not camera_off_effects:
-                baseline_enabled = True
-            transform, enabled = compute_scene_item_state(
-                baseline_transform,
-                baseline_enabled,
-                remaining_effects,
-                ratio_limits['maximum_x_ratio'],
-                ratio_limits['maximum_y_ratio'],
-                ratio_limits['minimum_x_ratio'],
-                ratio_limits['minimum_y_ratio'],
-            )
-            set_scene_item_state(target, transform, enabled)
-            now = datetime.now(timezone.utc)
-            if remaining_effects:
-                colsettings.update_one(
-                    {'_id': 'obs_rewards'},
-                    {'$set': {
-                        'target': target,
-                        'baseline_transform': baseline_transform,
-                        'baseline_enabled': baseline_enabled,
-                        'active_effects': remaining_effects,
-                        **ratio_limits,
-                    }},
-                    upsert=True,
-                )
-            else:
-                colsettings.update_one(
-                    {'_id': 'obs_rewards'},
-                    {'$unset': {
-                        'active_effects': '',
-                        'baseline_transform': '',
-                        'baseline_enabled': '',
-                        'minimum_x_ratio': '',
-                        'maximum_x_ratio': '',
-                        'minimum_y_ratio': '',
-                        'maximum_y_ratio': '',
-                    }},
-                )
-            for effect in camera_off_effects:
-                colobsrewardjobs.update_one(
-                    {
-                        '_id': effect.get('job_id'),
-                        'execution_state': {'$in': ['applied', 'uncertain']},
-                    },
-                    {'$set': {
-                        'execution_state': 'expired',
-                        'restored_at': now,
-                    }},
-                )
-            colobsrewardjobs.update_one(
-                {'_id': job['_id'], 'execution_state': 'processing'},
-                {'$set': {
-                    'execution_state': 'applied',
-                    'applied_at': now,
-                    'done': True,
-                }},
-            )
-            return 'applied'
-
+        duration_seconds = job.get('duration_seconds')
+        if (
+            isinstance(duration_seconds, bool)
+            or not isinstance(duration_seconds, int)
+            or not (duration_seconds == -1 or 1 <= duration_seconds <= 86_400)
+        ):
+            raise OBSRequestError('Stored OBS reward duration is invalid')
         expires_at = job.get('expires_at')
-        if not isinstance(expires_at, datetime):
-            duration_seconds = job.get('duration_seconds')
-            if (
-                isinstance(duration_seconds, bool)
-                or not isinstance(duration_seconds, int)
-                or not 1 <= duration_seconds <= 86_400
-            ):
-                raise OBSRequestError('Stored OBS reward duration is invalid')
+        if duration_seconds == -1:
+            expires_at = None
+        elif not isinstance(expires_at, datetime):
             expires_at = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
             colobsrewardjobs.update_one(
                 {'_id': job['_id'], 'execution_state': 'processing'},
@@ -5484,10 +5509,16 @@ def process_obs_reward_job(job_id, socketio=None):
             'job_id': job['_id'],
             'reward': job['reward'],
             'expires_at': expires_at,
+            'no_time_limit': duration_seconds == -1,
         }
+        power_reward = job.get('reward', {}).get('type') in {'camera_on', 'camera_off'}
+        replaced_effects = [
+            existing for existing in active_effects
+            if power_reward and existing.get('reward', {}).get('type') in {'camera_on', 'camera_off'}
+        ]
         effects = [
             existing for existing in active_effects
-            if existing.get('job_id') != job['_id']
+            if existing.get('job_id') != job['_id'] and existing not in replaced_effects
         ]
         effects.append(effect)
         colsettings.update_one(
@@ -5511,6 +5542,11 @@ def process_obs_reward_job(job_id, socketio=None):
             ratio_limits['minimum_y_ratio'],
         )
         set_scene_item_state(target, transform, enabled)
+        for replaced in replaced_effects:
+            colobsrewardjobs.update_one(
+                {'_id': replaced.get('job_id'), 'execution_state': {'$in': ['applied', 'uncertain']}},
+                {'$set': {'execution_state': 'expired', 'restored_at': datetime.now(timezone.utc)}},
+            )
         colobsrewardjobs.update_one(
             {'_id': job['_id'], 'execution_state': 'processing'},
             {'$set': {
@@ -5773,6 +5809,17 @@ def process_obs_video_bulk_reward_job(job_id, socketio=None):
         release_obs_effect_lock(owner)
 
 
+def obs_effect_is_active(effect, now):
+    expiry = effect.get('expires_at')
+    if expiry is None and effect.get('no_time_limit') is True:
+        return True
+    if not isinstance(expiry, datetime):
+        return False
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=timezone.utc)
+    return expiry > now
+
+
 def process_obs_camera_filter_job(job_id, socketio=None):
     owner = acquire_obs_effect_lock()
     if not owner:
@@ -5803,7 +5850,7 @@ def process_obs_camera_filter_job(job_id, socketio=None):
         if (
             isinstance(duration_seconds, bool)
             or not isinstance(duration_seconds, int)
-            or not 1 <= duration_seconds <= 86_400
+            or not (duration_seconds == -1 or 1 <= duration_seconds <= 86_400)
         ):
             raise OBSRequestError('Stored camera filter duration is invalid')
 
@@ -5813,10 +5860,7 @@ def process_obs_camera_filter_job(job_id, socketio=None):
             raise OBSRequestError('Stored camera filter state is invalid')
         now = datetime.now(timezone.utc)
         if isinstance(active_filter, dict) and active_filter.get('job_id') != job['_id']:
-            active_expiry = active_filter.get('expires_at')
-            if isinstance(active_expiry, datetime) and active_expiry.tzinfo is None:
-                active_expiry = active_expiry.replace(tzinfo=timezone.utc)
-            still_active = isinstance(active_expiry, datetime) and active_expiry > now
+            still_active = obs_effect_is_active(active_filter, now)
             if not still_active:
                 active_target = active_filter.get('target')
                 if not isinstance(active_target, dict):
@@ -5836,7 +5880,9 @@ def process_obs_camera_filter_job(job_id, socketio=None):
             )
 
         expires_at = job.get('expires_at')
-        if not isinstance(expires_at, datetime):
+        if duration_seconds == -1:
+            expires_at = None
+        elif not isinstance(expires_at, datetime):
             expires_at = now + timedelta(seconds=duration_seconds)
             colobsrewardjobs.update_one(
                 {'_id': job['_id'], 'execution_state': 'processing'},
@@ -5849,6 +5895,7 @@ def process_obs_camera_filter_job(job_id, socketio=None):
                     'job_id': job['_id'],
                     'target': target,
                     'expires_at': expires_at,
+                    'no_time_limit': duration_seconds == -1,
                     'filter_settings': filter_settings,
                 },
             }},
@@ -5912,11 +5959,7 @@ def restore_expired_obs_camera_filter(force=False):
         if not force:
             return True
     else:
-        expires_at = active_filter.get('expires_at')
-        now = datetime.now(timezone.utc)
-        if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
-        if not force and isinstance(expires_at, datetime) and expires_at > now:
+        if not force and obs_effect_is_active(active_filter, datetime.now(timezone.utc)):
             return True
 
     owner = acquire_obs_effect_lock()
@@ -5934,11 +5977,7 @@ def restore_expired_obs_camera_filter(force=False):
         if active_filter is not None and not isinstance(active_filter, dict):
             raise OBSRequestError('Stored camera filter state is invalid')
         if isinstance(active_filter, dict):
-            expires_at = active_filter.get('expires_at')
-            now = datetime.now(timezone.utc)
-            if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
-            if not force and isinstance(expires_at, datetime) and expires_at > now:
+            if not force and obs_effect_is_active(active_filter, datetime.now(timezone.utc)):
                 return True
             target = active_filter.get('target')
             if not isinstance(target, dict):
@@ -6002,7 +6041,7 @@ def process_obs_jumpscare_job(job_id, socketio=None):
             raise RuntimeError('The OBS overlay event service is unavailable')
         overlay_sids = tuple(jumpscare_overlay_clients)
         if not overlay_sids:
-            raise RuntimeError('The OBS jumpscare overlay is not connected')
+            raise RuntimeError('The Jumpscare overlay page is not connected')
 
         acknowledgements = {}
 
@@ -6020,8 +6059,8 @@ def process_obs_jumpscare_job(job_id, socketio=None):
         )
         event = {
             'job_id': str(job['_id']),
-            'image_url': f'/static/img/jumpscare/{filename}',
-            'audio_url': '/static/sounds/jumpscare/jumpscare.mp3',
+            'image_url': f'/img/jumpscare/{filename}',
+            'audio_url': '/sounds/jumpscare/jumpscare.mp3',
             'hold_seconds': job['hold_seconds'],
             'fade_seconds': job['fade_seconds'],
         }
@@ -6109,6 +6148,58 @@ def cleanup_expired_jumpscare_photos(now=None):
         )
 
 
+def reset_obs_camera_effects():
+    owner = acquire_obs_effect_lock()
+    if not owner:
+        return 'busy'
+    try:
+        if colobsrewardjobs.find_one({
+            'action_type': {'$in': ['obs_reward', 'obs_camera_filter']},
+            'execution_state': {'$in': ['pending', 'processing']},
+        }):
+            return 'busy'
+        state = colsettings.find_one({'_id': 'obs_rewards'}) or {}
+        target = obs_target_document()
+        if not isinstance(target, dict):
+            raise OBSRequestError('No OBS camera is configured')
+        effects = state.get('active_effects', [])
+        active_filter = state.get('active_camera_filter')
+        if not isinstance(effects, list) or (active_filter is not None and not isinstance(active_filter, dict)):
+            raise OBSRequestError('Stored camera effect state is invalid')
+        if effects:
+            baseline_transform = state.get('baseline_transform')
+            baseline_enabled = state.get('baseline_enabled')
+            if (
+                state.get('target') != target
+                or not isinstance(baseline_transform, dict)
+                or not isinstance(baseline_enabled, bool)
+            ):
+                raise OBSRequestError('Stored OBS camera baseline is invalid')
+            set_scene_item_state(target, baseline_transform, baseline_enabled)
+        if active_filter and active_filter.get('target') != target:
+            raise OBSRequestError('Stored camera filter target is invalid')
+        reset_camera_filter(target)
+        colsettings.update_one(
+            {'_id': 'obs_rewards'},
+            {'$unset': {
+                'active_effects': '', 'baseline_transform': '', 'baseline_enabled': '',
+                'minimum_x_ratio': '', 'maximum_x_ratio': '',
+                'minimum_y_ratio': '', 'maximum_y_ratio': '', 'active_camera_filter': '',
+            }},
+        )
+        for effect in effects + ([active_filter] if active_filter else []):
+            colobsrewardjobs.update_one(
+                {'_id': effect.get('job_id'), 'execution_state': {'$in': ['applied', 'uncertain']}},
+                {'$set': {'execution_state': 'expired', 'restored_at': datetime.now(timezone.utc)}},
+            )
+        return 'ok'
+    except Exception:
+        logger.exception('Could not reset OBS camera effects')
+        return 'error'
+    finally:
+        release_obs_effect_lock(owner)
+
+
 def restore_expired_obs_effects():
     state = colsettings.find_one({'_id': 'obs_rewards'})
     effects = state.get('active_effects', []) if isinstance(state, dict) else []
@@ -6117,12 +6208,7 @@ def restore_expired_obs_effects():
     now = datetime.now(timezone.utc)
 
     def is_active(effect):
-        expiry = effect.get('expires_at')
-        if not isinstance(expiry, datetime):
-            return False
-        if expiry.tzinfo is None:
-            expiry = expiry.replace(tzinfo=timezone.utc)
-        return expiry > now
+        return obs_effect_is_active(effect, now)
 
     remaining = [effect for effect in effects if is_active(effect)]
     if len(remaining) == len(effects):
@@ -7817,6 +7903,9 @@ def registerroutes(app, socketio: SocketIO):
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             return jsonify({'message': 'Request body must be an object'}), 400
+        announce_activity = data.get('announce_activity', False)
+        if not isinstance(announce_activity, bool):
+            return jsonify({'message': 'announce_activity must be true or false'}), 400
         try:
             pricing = validate_point_pricing(data.get('pricing'))
         except ValueError as error:
@@ -7838,7 +7927,8 @@ def registerroutes(app, socketio: SocketIO):
             return jsonify({'message': 'Pricing could not be saved'}), 503
         if socketio:
             socketio.emit('usage_costs_changed')
-        emit_chat_activity(socketio, 'Point Shop pricing was updated.')
+        if announce_activity:
+            emit_chat_activity(socketio, 'Point Shop pricing was updated.')
         return jsonify({'pricing': pricing})
 
     @app.route('/admin/obs/scenes', methods=['GET'])
@@ -8045,16 +8135,11 @@ def registerroutes(app, socketio: SocketIO):
     def admin_reset_obs_camera_filter():
         if not get_admin_user('admin_console'):
             return jsonify({'message': 'Admin login required'}), 403
-        pending_job = colobsrewardjobs.find_one({
-            'action_type': 'obs_camera_filter',
-            'execution_state': {'$in': ['pending', 'processing']},
-        })
-        if pending_job:
-            return jsonify({
-                'message': 'Wait for the camera filter purchase to finish before resetting it',
-            }), 409
-        if not restore_expired_obs_camera_filter(force=True):
-            return jsonify({'message': 'OBS camera filter could not be reset'}), 503
+        result = reset_obs_camera_effects()
+        if result == 'busy':
+            return jsonify({'message': 'Wait for camera rewards to finish before resetting'}), 409
+        if result != 'ok':
+            return jsonify({'message': 'OBS camera effects could not be reset'}), 503
         return jsonify({'status': 'ok'})
 
     @app.route('/admin/obs/jumpscare-presets', methods=['GET', 'POST'])
@@ -8416,8 +8501,19 @@ def registerroutes(app, socketio: SocketIO):
         try:
             upload = request.files.get('file')
             source_url = request.form.get('source_url', '').strip()
+            display_name = request.form.get('display_name')
             if upload and source_url:
                 raise ValueError('Choose a file or enter a URL, not both')
+            filename_stem = None
+            if display_name is not None:
+                display_name = display_name.strip() if isinstance(display_name, str) else ''
+                if (
+                    not display_name
+                    or len(display_name) > 80
+                    or any(ord(character) < 32 for character in display_name)
+                ):
+                    raise ValueError('Running-meme name must be 1 to 80 characters')
+                filename_stem = normalize_asset_name(display_name)
             if source_url:
                 upload = fetch_admin_asset_url(source_url, 'running_meme')
             temporary_path, extension, image_format, width, height, frames = (
@@ -8465,7 +8561,7 @@ def registerroutes(app, socketio: SocketIO):
                     'duplicate': True,
                 }), 200
 
-            filename = f'{uuid.uuid4().hex}.{extension}'
+            filename = f'{filename_stem or uuid.uuid4().hex}.{extension}'
             destination = running_meme_asset_path(filename)
             try:
                 os.link(temporary_path, destination)
@@ -8666,6 +8762,125 @@ def registerroutes(app, socketio: SocketIO):
         except Exception:
             logger.exception('Could not administer running-meme positions')
             return jsonify({'message': 'Running-meme position could not be saved'}), 503
+
+    @app.route('/admin/running-memes/<position_id>', methods=['DELETE'])
+    @require_login
+    def admin_remove_running_meme(position_id):
+        if not get_admin_user('admin_console'):
+            return jsonify({'message': 'Admin login required'}), 403
+        if not ObjectId.is_valid(position_id):
+            return jsonify({'message': 'Running-meme position was not found'}), 404
+
+        position_oid = ObjectId(position_id)
+        position = colrunningmemes.find_one({'_id': position_oid})
+        if not position:
+            return jsonify({'message': 'Running-meme position was not found'}), 404
+
+        asset_id = position.get('asset_id')
+        asset = (
+            colrunningmemeassets.find_one({'_id': asset_id})
+            if isinstance(asset_id, ObjectId)
+            else None
+        )
+        filename = asset.get('filename') if asset else position.get('filename')
+        other_positions = (
+            [
+                item for item in colrunningmemes.find({'asset_id': asset_id})
+                if item.get('_id') != position_oid
+            ]
+            if isinstance(asset_id, ObjectId)
+            else []
+        )
+        other_assets = (
+            [
+                item for item in colrunningmemeassets.find({'filename': filename})
+                if not asset or item.get('_id') != asset.get('_id')
+            ]
+            if isinstance(filename, str)
+            else []
+        )
+        remove_file = not other_positions and not other_assets
+        file_path = None
+        staged_path = None
+        if remove_file and filename:
+            try:
+                file_path = running_meme_asset_path(filename)
+            except ValueError:
+                logger.exception('Stored running-meme asset metadata is invalid for position %s', position_id)
+                return jsonify({'message': 'Stored running-meme asset metadata is invalid'}), 503
+            candidate_path = os.path.join(RUNNING_MEME_DIR, filename)
+            if os.path.islink(candidate_path):
+                return jsonify({'message': 'Stored running-meme asset metadata is invalid'}), 503
+
+        try:
+            pricing = load_point_pricing()
+            updated_pricing = copy.deepcopy(pricing)
+            position_key = str(position_oid)
+            updated_pricing['catalog']['running_meme']['purchase_items'].pop(position_key, None)
+            updated_pricing['catalog']['running_meme']['use_items'].pop(position_key, None)
+            normalized_pricing = validate_point_pricing(updated_pricing)
+
+            if file_path and os.path.isfile(file_path):
+                staged_path = os.path.join(
+                    RUNNING_MEME_DIR,
+                    f'.ats-remove-{uuid.uuid4().hex}',
+                )
+                os.replace(file_path, staged_path)
+
+            pricing_updated = False
+            position_deleted = False
+            asset_deleted = False
+            try:
+                colpricing.update_one(
+                    {'_id': POINT_PRICING_ID},
+                    {'$set': {
+                        'schema_version': 1,
+                        'pricing': normalized_pricing,
+                        'updated_at': datetime.now(timezone.utc),
+                    }},
+                    upsert=True,
+                )
+                pricing_updated = True
+                position_result = colrunningmemes.delete_one({'_id': position_oid})
+                if not position_result.deleted_count:
+                    raise RuntimeError('Running-meme position could not be removed')
+                position_deleted = True
+                if asset and remove_file:
+                    asset_result = colrunningmemeassets.delete_one({'_id': asset['_id']})
+                    asset_deleted = bool(asset_result.deleted_count)
+                if staged_path and os.path.exists(staged_path):
+                    os.remove(staged_path)
+                staged_path = None
+            except Exception:
+                if asset_deleted:
+                    colrunningmemeassets.insert_one(asset)
+                if position_deleted:
+                    colrunningmemes.insert_one(position)
+                if pricing_updated:
+                    colpricing.update_one(
+                        {'_id': POINT_PRICING_ID},
+                        {'$set': {
+                            'schema_version': 1,
+                            'pricing': pricing,
+                            'updated_at': datetime.now(timezone.utc),
+                        }},
+                        upsert=True,
+                    )
+                if staged_path and os.path.exists(staged_path) and file_path:
+                    os.replace(staged_path, file_path)
+                raise
+        except Exception:
+            logger.exception('Could not remove running-meme position %s', position_id)
+            return jsonify({'message': 'Running-meme position could not be removed'}), 503
+
+        if socketio:
+            socketio.emit('usage_costs_changed')
+            socketio.emit('asset_catalog_changed', {'asset_type': 'running_meme'})
+        emit_chat_activity(
+            socketio,
+            f"Removed running meme: {position.get('display_name', position_id)}.",
+        )
+        return jsonify({'status': 'ok', 'pricing': normalized_pricing})
 
     @app.route('/running-memes/catalog')
     @require_login
@@ -8872,7 +9087,7 @@ def registerroutes(app, socketio: SocketIO):
 
         if request.method == 'DELETE':
             if existing.get('is_standard') is True:
-                return jsonify({'message': 'The Standard theme cannot be removed'}), 400
+                return jsonify({'message': 'The Greawerling theme cannot be removed'}), 400
             try:
                 pricing = load_point_pricing()
                 original_pricing = copy.deepcopy(pricing)
@@ -10217,6 +10432,59 @@ def registerroutes(app, socketio: SocketIO):
             logger.error(f"/facememe/next error: {e}")
             return jsonify({})
 
+    @app.route('/imagememe/preview', methods=['POST'])
+    @require_login
+    def imagememe_preview():
+        payload = request.get_json(silent=True)
+        image_url = payload.get('url') if isinstance(payload, dict) else None
+        if not isinstance(image_url, str) or len(image_url) > 4096:
+            return jsonify({'message': 'Enter a valid image URL'}), 400
+        try:
+            parsed_url = urllib.parse.urlsplit(image_url)
+        except ValueError:
+            return jsonify({'message': 'Enter a valid image URL'}), 400
+        if parsed_url.scheme.lower() not in {'http', 'https'} or not parsed_url.hostname:
+            return jsonify({'message': 'Enter a valid image URL'}), 400
+        try:
+            prepared = prepare_imagememe_image(
+                image_url,
+                str(uuid.uuid4()),
+                PUBLIC_DIR,
+            )
+        except ValueError as error:
+            return jsonify({'message': str(error)}), 400
+        response = Response(prepared.jpeg_bytes, mimetype='image/jpeg')
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @app.route('/jumpscare/preview', methods=['POST'])
+    @require_login
+    def jumpscare_preview():
+        payload = request.get_json(silent=True)
+        image_url = payload.get('url') if isinstance(payload, dict) else None
+        if not isinstance(image_url, str) or len(image_url) > 4096:
+            return jsonify({'message': 'Enter a valid image URL'}), 400
+        try:
+            parsed_url = urllib.parse.urlsplit(image_url)
+        except ValueError:
+            return jsonify({'message': 'Enter a valid image URL'}), 400
+        if parsed_url.scheme.lower() not in {'http', 'https'} or not parsed_url.hostname:
+            return jsonify({'message': 'Enter a valid image URL'}), 400
+        try:
+            content, extension, _image_sha256 = read_jumpscare_photo(None, image_url)
+        except ValueError as error:
+            return jsonify({'message': str(error)}), 400
+        content_type = {
+            'jpg': 'image/jpeg',
+            'png': 'image/png',
+            'gif': 'image/gif',
+            'webp': 'image/webp',
+            'bmp': 'image/bmp',
+        }[extension]
+        response = Response(content, mimetype=content_type)
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
     @app.route('/normalmeme/next', methods=['GET', 'POST', 'OPTIONS', 'PUT'])
     @app.route('/imagememe/next', methods=['GET', 'POST', 'OPTIONS', 'PUT'])
     def imagememenext():
@@ -10236,9 +10504,57 @@ def registerroutes(app, socketio: SocketIO):
             username = doc.get('user', '')
             user = colusers.find_one({'username': username}) if isinstance(username, str) and username else None
             role = get_user_role(user)
+            stored_filepath = doc.get('filepath')
+            if not isinstance(stored_filepath, str):
+                return jsonify({'message': 'TTS audio path is invalid'}), 503
+            filename = os.path.basename(stored_filepath.replace('\\', '/'))
+            message_id = str(doc['_id'])
+            if filename not in {f'{message_id}_tts.mp3', f'{message_id}_tts.wav'}:
+                logger.error('Unexpected TTS filepath for message %s', message_id)
+                return jsonify({'message': 'TTS audio path is invalid'}), 503
+            filepath = f'sounds/tts/{filename}'
+            if socketio:
+                try:
+                    notification = colttsmeme.update_one(
+                        {'_id': doc['_id'], 'local_audio_event_sent': {'$ne': True}},
+                        {'$set': {'local_audio_event_sent': True}},
+                    )
+                except Exception:
+                    logger.exception(
+                        'Could not reserve the main-page audio event for TTS %s',
+                        message_id,
+                    )
+                else:
+                    if notification.matched_count == 1:
+                        try:
+                            socketio.emit(
+                                'tts_generated',
+                                {
+                                    '_id': message_id,
+                                    'filepath': filepath,
+                                    'text': doc.get('text', ''),
+                                    'user': username,
+                                },
+                                namespace='/',
+                            )
+                        except Exception:
+                            logger.exception(
+                                'Could not broadcast the main-page audio event for TTS %s',
+                                message_id,
+                            )
+                            try:
+                                colttsmeme.update_one(
+                                    {'_id': doc['_id']},
+                                    {'$unset': {'local_audio_event_sent': ''}},
+                                )
+                            except Exception:
+                                logger.exception(
+                                    'Could not release the main-page audio event for TTS %s',
+                                    message_id,
+                                )
             return jsonify({
-                'id': str(doc['_id']),
-                'filepath': f"/{doc.get('filepath', '').lstrip('/')}",
+                'id': message_id,
+                'filepath': f"/{filepath}",
                 'text': doc.get('text', ''),
                 'user': username,
                 'rank_color': role.get('color') if role else None,
@@ -10746,6 +11062,16 @@ def registerroutes(app, socketio: SocketIO):
                     action.get('state') != 'accepted'
                     and not (not action.get('state') and action.get('done') is True)
                 ) or action.get('action_type') not in (None, kind):
+                    skipped += 1
+                    if scanned >= scan_limit:
+                        return jsonify({
+                            'item': None,
+                            'cursor': last_cursor,
+                            'skipped': skipped,
+                            'done': False,
+                        })
+                    continue
+                if kind == 'facemememe' and not _facememe_requires_visible_text(action):
                     skipped += 1
                     if scanned >= scan_limit:
                         return jsonify({
@@ -11332,6 +11658,16 @@ def registerroutes(app, socketio: SocketIO):
             logger.error(f"/chathistory error: {e}")
             return dumps([])
 
+    @app.route('/chat-message', methods=['POST'])
+    def send_chat_message():
+        account = get_session_user()
+        if not account:
+            return jsonify({'status': 'error', 'message': 'Login required. Refresh and log in again.'}), 401
+        result, chat_message = _save_chat_message(account, request.get_json(silent=True), socketio)
+        if result['status'] != 'ok':
+            return jsonify(result), 400
+        return jsonify({**result, 'chat_message': chat_message})
+
     @app.route('/tts/done/<ttsmemeid>', methods=['PUT'])
     def ttsdonettsmemeid(ttsmemeid):
         try:
@@ -11342,17 +11678,22 @@ def registerroutes(app, socketio: SocketIO):
             logger.error(f"/tts done error: {e}")
             return jsonify({'status': 'bad id'}), 400
 
-    # Preserve existing URLs while serving shared files from Next.js's public directory.
-    @app.route('/static/<path:filename>')
-    def servepublicasset(filename):
-        return send_from_directory(PUBLIC_DIR, normalize_imagememe_public_path(filename))
+    @app.route('/img/<path:filename>')
+    def servepublicimage(filename):
+        public_path = normalize_imagememe_public_path(f'img/{filename}')
+        return send_from_directory(PUBLIC_DIR, public_path)
+
+    @app.route('/sounds/<path:filename>')
+    def servepublicsound(filename):
+        return send_from_directory(os.path.join(PUBLIC_DIR, 'sounds'), filename)
 
     @app.route('/emoji/<name>')
     def emojiname(name):
         for ext in ['.jpg', '.png', '.gif']:
-            path = os.path.join(EMOJIDIR, f"{name}{ext}")
+            filename = f"{name}{ext}"
+            path = os.path.join(EMOJIDIR, filename)
             if os.path.isfile(path):
-                return jsonify({'url': f"/static/img/emoji/{name}{ext}"})
+                return jsonify({'url': emoji_public_url(filename)})
         return jsonify({'url': None})
 
     @app.route('/api/list-emojis')
@@ -11374,13 +11715,15 @@ def registerroutes(app, socketio: SocketIO):
                 continue
             if name not in filenames or extension.lower() == '.jpg':
                 filenames[name] = filename
-        return jsonify([
+        response = jsonify([
             {
                 'name': name,
-                'url': f"/img/emoji/{filename}",
+                'url': emoji_public_url(filename),
             }
             for name, filename in sorted(filenames.items())
         ])
+        response.headers['Cache-Control'] = 'no-store'
+        return response
 
     @app.route('/usable-emojis')
     @require_login
@@ -12003,7 +12346,7 @@ def registerroutes(app, socketio: SocketIO):
             ),
             'reward': reward,
             'target': target,
-            'duration_seconds': pricing['duration_seconds'],
+            'duration_seconds': pricing['camera_effect_durations'][OBS_DURATION_CATEGORIES[reward_type]],
             'execution_state': 'pending',
             'timestamp': datetime.now(timezone.utc),
         }
@@ -12095,7 +12438,7 @@ def registerroutes(app, socketio: SocketIO):
             return jsonify({
                 'status': 'error',
                 'code': 'overlay_unavailable',
-                'message': 'The OBS jumpscare overlay is not connected. No points were charged.',
+                'message': 'The Jumpscare overlay page is not connected. No points were charged.',
             }), 503
         try:
             if preset_name:

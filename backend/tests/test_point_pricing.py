@@ -149,6 +149,9 @@ class PointPricingTests(unittest.TestCase):
                     'video_hide_all': 100,
                 },
                 'duration_seconds': 60,
+                'camera_effect_durations': {
+                    'zoom': 60, 'flip': 60, 'rotate': 60, 'power': 60, 'filter': 60,
+                },
                 'minimum_x_ratio': 0.5,
                 'maximum_x_ratio': 5.0,
                 'minimum_y_ratio': 0.75,
@@ -183,6 +186,24 @@ class PointPricingTests(unittest.TestCase):
         invalid['obs_rewards']['minimum_y_ratio'] = 4.1
         with self.assertRaises(ValueError):
             routes.validate_point_pricing(invalid)
+
+    def test_camera_durations_preserve_legacy_value_and_validate_each_category(self):
+        payload = self.admin_payload()
+        payload['obs_rewards']['duration_seconds'] = 73
+        del payload['obs_rewards']['camera_effect_durations']
+        normalized = routes.validate_point_pricing(payload)
+        self.assertEqual(
+            normalized['obs_rewards']['camera_effect_durations'],
+            dict.fromkeys(('zoom', 'flip', 'rotate', 'power', 'filter'), 73),
+        )
+        durations = normalized['obs_rewards']['camera_effect_durations']
+        durations.update({'zoom': -1, 'flip': 12, 'rotate': 23, 'power': 34, 'filter': 45})
+        self.assertEqual(routes.validate_point_pricing(normalized)['obs_rewards']['camera_effect_durations'], durations)
+        for invalid in (0, -2, True, 86401, 1.5, None):
+            candidate = copy.deepcopy(normalized)
+            candidate['obs_rewards']['camera_effect_durations']['filter'] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                routes.validate_point_pricing(candidate)
 
     def test_bulk_video_prices_fall_back_to_single_video_prices(self):
         payload = self.admin_payload()
@@ -230,6 +251,16 @@ class PointPricingTests(unittest.TestCase):
         with self.client.session_transaction() as session:
             session['user_id'] = str(account['_id'])
             session['admin_user_id'] = str(account['_id'])
+
+    def test_camera_durations_are_saved_and_reloaded(self):
+        self.login_as(self.admin)
+        payload = self.admin_payload()
+        durations = {'zoom': -1, 'flip': 10, 'rotate': 20, 'power': 30, 'filter': 40}
+        payload['obs_rewards']['camera_effect_durations'] = durations
+        response = self.client.put('/admin/pricing', json={'pricing': payload})
+        self.assertEqual(response.status_code, 200)
+        retrieved = self.client.get('/admin/pricing')
+        self.assertEqual(retrieved.get_json()['pricing']['obs_rewards']['camera_effect_durations'], durations)
 
     def test_admin_can_save_prices_and_retrieve_them_from_database(self):
         self.login_as(self.admin)
@@ -424,7 +455,7 @@ class PointPricingTests(unittest.TestCase):
         theme_id = str(ObjectId())
         pricing['catalog']['theme']['items'][theme_id] = -1
         normalized = routes.validate_point_pricing(pricing)
-        theme = {'_id': ObjectId(theme_id), 'name': 'Ocean'}
+        theme = {'_id': ObjectId(theme_id), 'name': 'Test Theme'}
 
         self.assertEqual(normalized['catalog']['theme']['default'], 10000)
         self.assertEqual(

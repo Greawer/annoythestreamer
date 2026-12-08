@@ -6,17 +6,24 @@ interface ImageMemeArtworkProps {
   image?: string
   toptext?: string
   bottomtext?: string
-  preview?: boolean
+  fullScreen?: boolean
 }
 
-export function ImageMemeArtwork({ image, toptext, bottomtext, preview = false }: ImageMemeArtworkProps) {
-  const textStyle = getMemeOverlayStyle(preview)
+export function ImageMemeArtwork({
+  image,
+  toptext,
+  bottomtext,
+  fullScreen = false,
+}: ImageMemeArtworkProps) {
+  const textStyle = getMemeOverlayStyle()
 
   return (
     <div style={{
-      position: "relative",
-      width: "100%",
-      height: "100%",
+      position: fullScreen ? "fixed" : "relative",
+      inset: fullScreen ? 0 : undefined,
+      width: fullScreen ? "100vw" : "100%",
+      height: fullScreen ? "100vh" : "100%",
+      zIndex: fullScreen ? 9999 : undefined,
       containerType: "inline-size",
       background: "black",
     }}>
@@ -48,7 +55,7 @@ export function ImageMemeArtwork({ image, toptext, bottomtext, preview = false }
           position="top"
           style={{
             ...textStyle,
-            padding: preview ? "4cqw 4cqw 4cqw" : "1rem 1rem 1rem",
+            padding: "2cqw",
           }}
         />
       ) : null}
@@ -58,7 +65,7 @@ export function ImageMemeArtwork({ image, toptext, bottomtext, preview = false }
           position="bottom"
           style={{
             ...textStyle,
-            padding: preview ? "4cqw 4cqw 4cqw" : "1rem 1rem 1rem",
+            padding: "2cqw",
           }}
         />
       ) : null}

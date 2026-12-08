@@ -103,12 +103,10 @@ def _read_image_source(image, public_dir):
     parsed = urllib.parse.urlsplit(image)
     if parsed.scheme.lower() in {'http', 'https'}:
         return _download_public_image(image)
-    if parsed.scheme or parsed.netloc or not parsed.path.startswith(('/img/', '/static/')):
+    if parsed.scheme or parsed.netloc or not parsed.path.startswith('/img/'):
         raise ValueError('Choose a valid image or image URL')
 
     relative_path = urllib.parse.unquote(parsed.path).lstrip('/')
-    if relative_path.startswith('static/'):
-        relative_path = relative_path[len('static/'):]
     relative_path = normalize_imagememe_public_path(relative_path)
     public_root = Path(public_dir).resolve()
     source_path = public_root / relative_path
@@ -194,7 +192,7 @@ def _download_public_image(source_url, include_content_type=False):
 
             connection = PinnedHTTPConnection(parsed.hostname, port=default_port, timeout=10)
 
-        request_path = parsed.path or '/'
+        request_path = f'/{parsed.path.lstrip("/")}' if parsed.path else '/'
         if parsed.query:
             request_path = f'{request_path}?{parsed.query}'
         headers = {
@@ -311,13 +309,13 @@ def _encode_jpeg(content):
             image.seek(0)
             image.load()
             rgba = image.convert('RGBA').resize(
-                (400, 300),
+                (800, 600),
                 Image.Resampling.LANCZOS,
             )
     except (OSError, Image.DecompressionBombError) as error:
         raise ValueError('The selected file is not a valid supported image') from error
 
-    background = Image.new('RGBA', (400, 300), (0, 0, 0, 255))
+    background = Image.new('RGBA', (800, 600), (0, 0, 0, 255))
     background.alpha_composite(rgba)
     output = io.BytesIO()
     background.convert('RGB').save(output, format='JPEG', quality=90)
@@ -325,11 +323,11 @@ def _encode_jpeg(content):
 
 
 def _empty_meme_jpeg():
-    image = Image.new('RGB', (400, 300))
+    image = Image.new('RGB', (800, 600))
     draw = ImageDraw.Draw(image)
-    for y in range(300):
-        shade = 51 + (51 * y // 299)
-        draw.line((0, y, 399, y), fill=(shade, shade, shade))
+    for y in range(600):
+        shade = 51 + (51 * y // 599)
+        draw.line((0, y, 799, y), fill=(shade, shade, shade))
     output = io.BytesIO()
     image.save(output, format='JPEG', quality=90)
     return output.getvalue()

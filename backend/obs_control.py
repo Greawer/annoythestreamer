@@ -74,7 +74,10 @@ def read_obs_config():
         configured[key] = value
 
     for key in OBS_CONFIG_KEYS:
-        configured[key] = os.environ.get(key, configured.get(key, '')).strip()
+        configured[key] = (
+            os.environ.get(key, '').strip()
+            or configured.get(key, '').strip()
+        )
 
     host = configured['ATS_OBS_HOST']
     password = configured['ATS_OBS_PASSWORD']
@@ -729,7 +732,7 @@ def compute_scene_item_state(
     rotation = 0.0
     horizontal_flip = False
     vertical_flip = False
-    camera_off = False
+    camera_enabled = base_enabled
 
     for effect in effects:
         reward = effect.get('reward', {})
@@ -745,9 +748,9 @@ def compute_scene_item_state(
                 ):
                     raise OBSRequestError('Stored camera framing ratio is invalid')
                 if axis == 'x':
-                    resize_x_ratio *= ratio
+                    resize_x_ratio = ratio
                 else:
-                    resize_y_ratio *= ratio
+                    resize_y_ratio = ratio
         elif reward_type == 'flip_horizontal':
             horizontal_flip = not horizontal_flip
         elif reward_type == 'flip_vertical':
@@ -757,7 +760,9 @@ def compute_scene_item_state(
             if isinstance(angle, (int, float)) and not isinstance(angle, bool):
                 rotation += angle
         elif reward_type == 'camera_off':
-            camera_off = True
+            camera_enabled = False
+        elif reward_type == 'camera_on':
+            camera_enabled = True
 
     resize_x_ratio = min(max(resize_x_ratio, minimum_x_ratio), maximum_x_ratio, 5.0)
     resize_y_ratio = min(max(resize_y_ratio, minimum_y_ratio), maximum_y_ratio, 5.0)
@@ -776,4 +781,4 @@ def compute_scene_item_state(
         or rotation
     ):
         _keep_scene_item_frame(base_transform, transform, bool(rotation))
-    return transform, base_enabled and not camera_off
+    return transform, camera_enabled

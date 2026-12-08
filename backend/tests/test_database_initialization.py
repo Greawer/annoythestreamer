@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 import unittest
 import uuid
 from pathlib import Path
@@ -204,6 +205,33 @@ class DatabaseInitializationTests(unittest.TestCase):
             'isolated_test_database',
         )
 
+    def test_uses_mongodb_uri_file_before_configured_uri(self):
+        uri = 'mongodb://secret-file.invalid:27017/'
+        fake_client = MagicMock()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            uri_path = Path(temp_dir) / 'mongodb-uri'
+            uri_path.write_text(uri + '\n', encoding='utf-8')
+            with (
+                patch.dict(os.environ, {
+                    'ATS_MONGODB_URI': 'mongodb://ignored.invalid:27017/',
+                    'ATS_MONGODB_URI_FILE': str(uri_path),
+                    'ATS_MONGODB_DATABASE': 'shared_test_database',
+                }),
+                patch.dict(client._mongo_clients, {}, clear=True),
+                patch.object(
+                    client,
+                    'MongoClient',
+                    return_value=fake_client,
+                ) as factory,
+            ):
+                client.get_database()
+
+        factory.assert_called_once_with(uri)
+        fake_client.__getitem__.assert_called_once_with(
+            'shared_test_database',
+        )
+
     def test_default_theme_registration_preserves_existing_colors(self):
         theme_id = 'isolated-default-theme'
         themes = self.database['themes']
@@ -232,6 +260,20 @@ class DatabaseInitializationTests(unittest.TestCase):
         self.assertEqual(theme['primary_color'], '#123456')
         self.assertEqual(theme['panel_color'], '#234567')
         self.assertEqual(theme['accent_color'], '#345678')
+
+    def test_default_theme_registration_seeds_only_greawerling(self):
+        themes = self.database['themes']
+        with (
+            patch.object(routes, 'colthemes', themes),
+            patch.object(routes, 'sync_theme_price_fields'),
+            patch.object(routes, 'load_point_pricing', return_value={}),
+        ):
+            routes.register_default_themes()
+
+        seeded_themes = list(themes.find({}))
+        self.assertEqual(len(seeded_themes), 1)
+        self.assertEqual(seeded_themes[0]['name'], 'Greawerling')
+        self.assertTrue(seeded_themes[0]['is_standard'])
 
     def test_startup_stream_state_is_off_and_preserves_configuration(self):
         settings = self.database['settings']

@@ -176,7 +176,7 @@ def process_next_tts_message(tts_folder, socketio, model_directory=None):
     model_directory = Path(model_directory) if model_directory else piper_model_directory()
     filepath = Path(tts_folder) / f"{tts_id}_tts.wav"
     temporary_filepath = filepath.with_name(f".{filepath.name}.{attempt}.tmp")
-    db_filepath = f"static/sounds/tts/{filepath.name}"
+    db_filepath = f"sounds/tts/{filepath.name}"
 
     try:
         model_path = resolve_piper_model(language, model_directory)

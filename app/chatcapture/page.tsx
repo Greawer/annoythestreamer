@@ -66,6 +66,22 @@ const ChatCapturePage = () => {
     socketRef.current.on("chat_history", (msgs: ChatMessage[]) => {
       setChatMessages(msgs.slice(-50));
     });
+    socketRef.current.on("chat_message_deleted", (event: { messageId: string; system?: boolean }) => {
+      if (!event?.messageId) return;
+      setChatMessages((messages) => event.system
+        ? messages.filter((message) => message.id !== event.messageId)
+        : messages.map((message) =>
+            message.id === event.messageId
+              ? {
+                  id: message.id,
+                  system: true,
+                  message: "message deleted",
+                  deleted: true,
+                }
+              : message,
+          ),
+      );
+    });
     socketRef.current.on("asset_catalog_changed", (event: { asset_type: "sound" | "emoji" }) => {
       if (event.asset_type !== "emoji") return;
       void fetch("/api/public-emojis")

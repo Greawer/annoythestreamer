@@ -246,7 +246,7 @@ class PointShopTests(unittest.TestCase):
         self.themes = MemoryAssetCollection([
             {
                 '_id': routes.STANDARD_THEME_ID,
-                'name': 'Standard',
+                'name': 'Greawerling',
                 'primary_color': '#f472b6',
                 'accent_color': '#ec4899',
                 'background_image_exists': False,
@@ -256,7 +256,7 @@ class PointShopTests(unittest.TestCase):
             },
             {
                 '_id': self.theme_id,
-                'name': 'Ocean',
+                'name': 'Sample Theme',
                 'primary_color': '#38bdf8',
                 'accent_color': '#14b8a6',
                 'background_image_exists': False,
@@ -390,9 +390,9 @@ class PointShopTests(unittest.TestCase):
         self.assertEqual(sound_by_name['unavailable']['status'], 'unavailable')
         self.assertEqual(catalog['emoji'][0]['price'], 35)
         theme_by_name = {asset['name']: asset for asset in catalog['theme']}
-        self.assertEqual(theme_by_name['Standard']['status'], 'owned')
-        self.assertEqual(theme_by_name['Ocean']['price'], 10000)
-        self.assertEqual(theme_by_name['Ocean']['status'], 'available')
+        self.assertEqual(theme_by_name['Greawerling']['status'], 'owned')
+        self.assertEqual(theme_by_name['Sample Theme']['price'], 10000)
+        self.assertEqual(theme_by_name['Sample Theme']['status'], 'available')
         self.assertEqual(theme_by_name['Unavailable Theme']['status'], 'unavailable')
 
     def test_catalog_includes_current_video_visibility(self):

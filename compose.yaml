@@ -2,7 +2,8 @@ name: annoy-the-streamer
 
 services:
   mongodb:
-    image: mongo:8.0
+    container_name: annoy-the-streamer-mongodb
+    image: mongo:8.2.12@sha256:e0ce8c35124d4a9f9785532d1f268f39e9728ffa1cb38f46fa482436424c4bd3
     restart: unless-stopped
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${ATS_MONGODB_ROOT_USERNAME:?Set ATS_MONGODB_ROOT_USERNAME in .env.docker}
@@ -20,13 +21,14 @@ services:
         - mongosh
         - --quiet
         - --eval
-        - "const app = db.getSiblingDB(process.env.ATS_MONGODB_DATABASE); if (app.auth(process.env.ATS_MONGODB_APP_USERNAME, process.env.ATS_MONGODB_APP_PASSWORD) !== 1 || app.runCommand({ ping: 1 }).ok !== 1) quit(1);"
+        - "const app = db.getSiblingDB(process.env.ATS_MONGODB_DATABASE); if (app.auth(process.env.ATS_MONGODB_APP_USERNAME, process.env.ATS_MONGODB_APP_PASSWORD).ok !== 1 || app.runCommand({ ping: 1 }).ok !== 1) quit(1);"
       interval: 10s
       timeout: 5s
       retries: 10
       start_period: 20s
 
   backend:
+    container_name: annoy-the-streamer-backend
     build:
       context: .
       dockerfile: backend/Dockerfile
@@ -36,8 +38,10 @@ services:
       ATS_BACKEND_HOST: 0.0.0.0
       ATS_BACKEND_PORT: "420"
       ATS_MONGODB_URI: "mongodb://${ATS_MONGODB_APP_USERNAME}:${ATS_MONGODB_APP_PASSWORD}@mongodb:27017/${ATS_MONGODB_DATABASE:-annoythestreamer}?authSource=${ATS_MONGODB_DATABASE:-annoythestreamer}"
+      ATS_MONGODB_URI_FILE: /run/secrets/mongodb_connection_string
       ATS_MONGODB_DATABASE: ${ATS_MONGODB_DATABASE:-annoythestreamer}
       ATS_SECRET_KEY: ${ATS_SECRET_KEY:?Set ATS_SECRET_KEY in .env.docker}
+      ATS_STREAM_CONTROL_TOKEN: ${ATS_STREAM_CONTROL_TOKEN:-}
       ATS_COOKIE_SECURE: ${ATS_COOKIE_SECURE:-false}
       ATS_ALLOWED_ORIGINS: ${ATS_ALLOWED_ORIGINS:-http://localhost:2137,http://127.0.0.1:2137}
       ATS_TTS_WORKER_ENABLED: ${ATS_TTS_WORKER_ENABLED:-true}
@@ -46,8 +50,15 @@ services:
       ATS_OBS_PASSWORD: ${ATS_OBS_PASSWORD:-}
       ATS_PIPER_MODEL_DIR: /models/piper
     volumes:
+      - ./.env.obs:/app/.env.obs:ro
       - ./public:/app/public
       - ${ATS_PIPER_MODELS_HOST_DIR:-../annoy-the-streamer-piper-models}:/models/piper:ro
+      - type: bind
+        source: /home/greawer/.secrets/annoy-the-streamer-shared-mongodb-uri
+        target: /run/secrets/mongodb_connection_string
+        read_only: true
+        bind:
+          create_host_path: false
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -68,6 +79,9 @@ services:
         ATS_BACKEND_URL: http://backend:420
     container_name: annoy-the-streamer
     restart: unless-stopped
+    networks:
+      - default
+      - caddy-backend
     environment:
       ATS_BACKEND_URL: http://backend:420
       ATS_FRONTEND_HOST: 0.0.0.0
@@ -86,6 +100,27 @@ services:
       timeout: 10s
       retries: 5
       start_period: 60s
+
+  cloudflare:
+    image: cloudflare/cloudflared:2026.10.7
+    container_name: cloudflare
+    profiles:
+      - tunnel
+    restart: unless-stopped
+    command:
+      - tunnel
+      - --no-autoupdate
+      - run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      frontend:
+        condition: service_healthy
+
+networks:
+  caddy-backend:
+    external: true
+    name: server-stack_backend
 
 volumes:
   mongodb-data:

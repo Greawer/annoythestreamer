@@ -852,7 +852,7 @@ Acceptance criteria:
 - Multiple presses must create multiple independently moving instances rather than replacing or blocking an existing animation.
 - Add a Random item at the top of the list. Pressing it selects a random eligible running-meme item.
 - Treat Random as its own configured item for display and pricing, but do not make it purchasable.
-- Use the provided `public/img/run/random.png` as the Random icon.
+- Show a rapidly cycling preview of the account's usable running-meme images for Random.
 - Make Random visible to accounts that own at least two eligible running-meme positions, including accounts with Admin access.
 - Permit users to use only positions they own or are otherwise entitled to use.
 - Enforce use prices, balance changes, and applicable discounts on the backend.

@@ -31,19 +31,19 @@ export default function SoundMeme() {
     socketRef.current.on("playsound", (data: { file: string; loudness?: number }) => {
       const filename = data.file.replace(/\.mp3$/i, '');
       playFromPool(
-        `/static/sounds/soundboard/${filename}.mp3`,
+        `/sounds/soundboard/${filename}.mp3`,
         typeof data.loudness === "number" ? data.loudness : 0.8,
       );
     });
 
     socketRef.current.on("button_press_audio", (data: { action_id?: unknown }) => {
       if (typeof data?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(data.action_id)) return
-      playFromPool("/static/sounds/button/button.mp3", 1)
+      playFromPool("/sounds/button/button.mp3", 1)
     });
 
     socketRef.current.on("button_reward_audio", (data: { action_id?: unknown }) => {
       if (typeof data?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(data.action_id)) return
-      playFromPool("/static/sounds/button/yay.mp3", 1)
+      playFromPool("/sounds/button/yay.mp3", 1)
     });
 
     const pooledAudio = audioPool.current;

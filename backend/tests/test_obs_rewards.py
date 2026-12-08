@@ -209,6 +209,34 @@ class OBSRewardRouteTests(unittest.TestCase):
         with self.client.session_transaction() as session:
             session['user_id'] = str(self.account['_id'])
 
+    def test_catalog_uses_the_duration_for_each_camera_category(self):
+        self.pricing['obs_rewards']['camera_effect_durations'] = {
+            'zoom': -1, 'flip': 10, 'rotate': 20, 'power': 30, 'filter': 40,
+        }
+        asset_collection, ownership, running, videos = Mock(), Mock(), Mock(), Mock()
+        asset_collection.find.return_value.sort.return_value = []
+        ownership.find.return_value = []
+        running.find.return_value = []
+        videos.find.return_value.sort.return_value = []
+        with (
+            patch.object(routes, 'asset_collection', return_value=asset_collection),
+            patch.object(routes, 'colassetownership', ownership),
+            patch.object(routes, 'colrunningmemes', running),
+            patch.object(routes, 'colobsvideos', videos),
+            patch.object(routes, 'running_meme_favorite_order', return_value={}),
+            patch.object(routes, 'role_permissions', return_value={}),
+            patch.object(routes, 'load_obs_filter_presets', return_value=[]),
+            patch.object(routes, 'load_jumpscare_presets', return_value=[]),
+        ):
+            rewards = routes.list_shop_assets(self.account)['obs_rewards']
+        durations = {reward['id']: reward['duration_seconds'] for reward in rewards}
+        self.assertEqual(
+            {key: durations[key] for key in ('resize', 'flip_horizontal', 'flip_vertical',
+                                             'rotate', 'camera_on', 'camera_off', 'camera_filter')},
+            {'resize': -1, 'flip_horizontal': 10, 'flip_vertical': 10, 'rotate': 20,
+             'camera_on': 30, 'camera_off': 30, 'camera_filter': 40},
+        )
+
     def test_camera_state_requires_login(self):
         response = self.client.get('/shop/obs/camera-state')
 
@@ -258,6 +286,7 @@ class OBSRewardRouteTests(unittest.TestCase):
         self.login()
         self.pricing['obs_rewards']['prices']['flip_horizontal'] = 250
         self.pricing['obs_rewards']['prices']['flip_vertical'] = 900
+        self.pricing['obs_rewards']['camera_effect_durations']['flip'] = -1
         job = self.make_job({'type': 'flip_vertical'})
 
         def accept(*_args, **_kwargs):
@@ -282,6 +311,7 @@ class OBSRewardRouteTests(unittest.TestCase):
         self.assertEqual(response.get_json()['execution_state'], 'applied')
         self.assertEqual(response.get_json()['points'], 900)
         self.assertEqual(accept_action.call_args.kwargs['point_cost_override'], 250)
+        self.assertEqual(accept_action.call_args.args[3]['duration_seconds'], -1)
         routes.get_scene_item_state.assert_called_once_with(self.target)
         routes.emit_chat_activity.assert_not_called()
 
@@ -749,16 +779,16 @@ class OBSRewardRouteTests(unittest.TestCase):
         self.assertEqual(added.status_code, 400)
         self.assertEqual(len(presets.documents), 1)
 
-    def test_admin_reset_uses_the_default_filter_reset_path(self):
+    def test_admin_reset_uses_the_camera_effect_reset_path(self):
         self.login()
         with (
             patch.object(routes, 'get_admin_user', return_value=self.account),
-            patch.object(routes, 'restore_expired_obs_camera_filter', return_value=True) as reset,
+            patch.object(routes, 'reset_obs_camera_effects', return_value='ok') as reset,
         ):
             response = self.client.post('/admin/obs/filter/reset')
 
         self.assertEqual(response.status_code, 200)
-        reset.assert_called_once_with(force=True)
+        reset.assert_called_once_with()
 
 
 class OBSRewardJobTests(unittest.TestCase):
@@ -814,7 +844,7 @@ class OBSRewardJobTests(unittest.TestCase):
             'applied',
         )
 
-    def test_camera_on_cancels_active_off_effect_and_restores_its_baseline(self):
+    def test_camera_on_replaces_active_off_effect_and_has_its_own_expiry(self):
         off_job_id = ObjectId()
         self.job['reward'] = {'type': 'camera_on'}
         self.jobs.find_one_and_update.return_value = copy.deepcopy(self.job)
@@ -844,15 +874,87 @@ class OBSRewardJobTests(unittest.TestCase):
             True,
         )
         settings_update = self.settings.update_one.call_args
-        self.assertIn('active_effects', settings_update.args[1]['$unset'])
+        effects = settings_update.args[1]['$set']['active_effects']
+        self.assertEqual(len(effects), 1)
+        self.assertEqual(effects[0]['reward']['type'], 'camera_on')
+        self.assertIsInstance(effects[0]['expires_at'], datetime)
         self.assertEqual(
-            self.jobs.update_one.call_args_list[0].args[1]['$set']['execution_state'],
+            self.jobs.update_one.call_args_list[-2].args[1]['$set']['execution_state'],
             'expired',
         )
         self.assertEqual(
             self.jobs.update_one.call_args_list[-1].args[1]['$set']['execution_state'],
             'applied',
         )
+
+    def test_camera_on_temporarily_enables_a_disabled_baseline(self):
+        self.job['reward'] = {'type': 'camera_on'}
+        self.jobs.find_one_and_update.return_value = copy.deepcopy(self.job)
+        routes.get_scene_item_state.return_value = ({'scaleX': 1}, False)
+        with patch.object(routes, 'set_scene_item_state') as set_state:
+            self.assertEqual(routes.process_obs_reward_job(self.job['_id']), 'applied')
+        self.assertTrue(set_state.call_args.args[2])
+        self.assertFalse(self.settings.update_one.call_args.args[1]['$set']['baseline_enabled'])
+
+    def test_expired_power_effect_restores_disabled_baseline(self):
+        state = {
+            'target': self.job['target'],
+            'baseline_transform': {'scaleX': 1, 'scaleY': 1},
+            'baseline_enabled': False,
+            'active_effects': [{
+                'job_id': self.job['_id'],
+                'reward': {'type': 'camera_on'},
+                'expires_at': datetime.now(timezone.utc) - timedelta(seconds=1),
+            }],
+        }
+        self.settings.find_one.return_value = state
+        with patch.object(routes, 'set_scene_item_state') as restore:
+            routes.restore_expired_obs_effects()
+        restore.assert_called_once_with(self.job['target'], state['baseline_transform'], False)
+        self.assertIn('active_effects', self.settings.update_one.call_args.args[1]['$unset'])
+        self.assertEqual(self.jobs.update_one.call_args.args[1]['$set']['execution_state'], 'expired')
+
+    def test_unlimited_effect_stays_active_until_reset(self):
+        self.job['duration_seconds'] = -1
+        self.jobs.find_one_and_update.return_value = copy.deepcopy(self.job)
+        with patch.object(routes, 'set_scene_item_state'):
+            self.assertEqual(routes.process_obs_reward_job(self.job['_id']), 'applied')
+        effect = self.settings.update_one.call_args.args[1]['$set']['active_effects'][0]
+        self.assertIsNone(effect['expires_at'])
+        self.assertTrue(routes.obs_effect_is_active(effect, datetime.now(timezone.utc)))
+        self.assertFalse(routes.obs_effect_is_active({'expires_at': None}, datetime.now(timezone.utc)))
+        self.settings.find_one.return_value = {'active_effects': [effect]}
+        with patch.object(routes, 'set_scene_item_state') as restore:
+            routes.restore_expired_obs_effects()
+        restore.assert_not_called()
+
+    def test_reset_restores_baseline_and_filter_and_expires_jobs(self):
+        effect_id, filter_id = ObjectId(), ObjectId()
+        state = {
+            'target': self.job['target'],
+            'baseline_transform': {'scaleX': 1, 'rotation': 0},
+            'baseline_enabled': True,
+            'active_effects': [{'job_id': effect_id, 'no_time_limit': True, 'expires_at': None}],
+            'active_camera_filter': {'job_id': filter_id, 'target': self.job['target']},
+        }
+        self.settings.find_one.return_value = state
+        self.jobs.find_one.return_value = None
+        with (
+            patch.object(routes, 'set_scene_item_state') as restore,
+            patch.object(routes, 'reset_camera_filter') as reset_filter,
+        ):
+            self.assertEqual(routes.reset_obs_camera_effects(), 'ok')
+        restore.assert_called_once_with(self.job['target'], state['baseline_transform'], True)
+        reset_filter.assert_called_once_with(self.job['target'])
+        self.assertIn('active_effects', self.settings.update_one.call_args.args[1]['$unset'])
+        self.assertEqual({call.args[0]['_id'] for call in self.jobs.update_one.call_args_list}, {effect_id, filter_id})
+
+    def test_reset_does_not_run_while_camera_jobs_are_pending(self):
+        self.jobs.find_one.return_value = self.job
+        with patch.object(routes, 'set_scene_item_state') as restore, patch.object(routes, 'reset_camera_filter') as reset_filter:
+            self.assertEqual(routes.reset_obs_camera_effects(), 'busy')
+        restore.assert_not_called()
+        reset_filter.assert_not_called()
 
     def test_ambiguous_obs_failure_is_marked_uncertain_without_replay(self):
         with patch.object(
@@ -900,6 +1002,17 @@ class OBSRewardJobTests(unittest.TestCase):
 
 
 class OBSCameraFilterExpiryTests(unittest.TestCase):
+    def test_unlimited_filter_does_not_expire(self):
+        state = {'_id': 'obs_rewards', 'active_camera_filter': {
+            'job_id': ObjectId(), 'target': {'source_name': 'Camera'},
+            'expires_at': None, 'no_time_limit': True,
+        }}
+        settings = Mock()
+        settings.find_one.return_value = state
+        with patch.object(routes, 'colsettings', settings), patch.object(routes, 'reset_camera_filter') as reset:
+            self.assertTrue(routes.restore_expired_obs_camera_filter())
+        reset.assert_not_called()
+
     def test_filter_job_persists_expiry_and_applies_to_the_selected_camera(self):
         job = {
             '_id': ObjectId(),
@@ -936,6 +1049,26 @@ class OBSCameraFilterExpiryTests(unittest.TestCase):
             60,
             delta=1,
         )
+
+    def test_filter_job_can_be_unlimited(self):
+        target = {'scene_name': 'Main', 'scene_item_id': 3, 'source_name': 'Camera'}
+        job = {'_id': ObjectId(), 'target': target, 'duration_seconds': -1,
+               'filter_settings': copy.deepcopy(routes.DEFAULT_OBS_FILTER_SETTINGS)}
+        jobs, settings = Mock(), Mock()
+        jobs.find_one_and_update.return_value = job
+        settings.find_one.return_value = {'_id': 'obs_rewards'}
+        with (
+            patch.object(routes, 'colobsrewardjobs', jobs),
+            patch.object(routes, 'colsettings', settings),
+            patch.object(routes, 'obs_target_document', return_value=target),
+            patch.object(routes, 'acquire_obs_effect_lock', return_value='lock-owner'),
+            patch.object(routes, 'release_obs_effect_lock'),
+            patch.object(routes, 'set_camera_filter'),
+        ):
+            self.assertEqual(routes.process_obs_camera_filter_job(job['_id']), 'applied')
+        active = settings.update_one.call_args.args[1]['$set']['active_camera_filter']
+        self.assertIsNone(active['expires_at'])
+        self.assertTrue(active['no_time_limit'])
 
     def test_expired_filter_restores_default_and_marks_the_job_expired(self):
         job_id = ObjectId()

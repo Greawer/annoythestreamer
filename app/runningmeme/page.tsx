@@ -20,13 +20,22 @@ interface RunningMemeAnimation {
   stationary: boolean
 }
 
-const VALID_RUNNING_MEME_ASSET = /^img\/run\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:jpe?g|png|gif)$/i
+const VALID_RUNNING_MEME_ASSET = /^img\/run\/[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\.(?:jpe?g|png|gif)$/i
 const IMAGE_SIZE = 100
 const BASE_DURATION_SECONDS = 6
 
 export default function RunningMemeOverlayPage() {
   const [animations, setAnimations] = useState<RunningMemeAnimation[]>([])
   const nextAnimationId = useRef(0)
+
+  useEffect(() => {
+    const root = document.documentElement
+    const previousZoom = root.style.zoom
+    root.style.zoom = "1"
+    return () => {
+      root.style.zoom = previousZoom
+    }
+  }, [])
 
   useEffect(() => {
     const socket = io(window.location.origin, {
