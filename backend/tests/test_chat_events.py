@@ -218,19 +218,19 @@ class ChatEventTests(unittest.TestCase):
             "question": "Will it happen?",
             "choices": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}],
             "stakes": [
-                {"choice_id": "yes", "amount": 10, "state": "placed"},
-                {"choice_id": "no", "amount": 9, "state": "placed"},
+                {"choice_id": "yes", "amount": 10_000, "state": "placed"},
+                {"choice_id": "no", "amount": 9_000, "state": "placed"},
             ],
             "settlement": {
                 "outcome": "yes",
                 "void": False,
-                "credits": [{"amount": 19}],
+                "credits": [{"amount": 19_000}],
             },
         }
 
         self.assertEqual(
             routes.bet_end_message(event),
-            'Bet "Will it happen?" ended with: "Yes". Total points in the bet: 19. Total points won: 9.',
+            'Bet "Will it happen?" ended with: "Yes". Total points in the bet: 19 000. Total points won: 9 000.',
         )
 
     def test_chat_event_log_deduplicates_retries(self):

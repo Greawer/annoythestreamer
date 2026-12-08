@@ -102,6 +102,12 @@ import warnings
 logging.basicConfig(level=logging.WARNING)
 logger = logging.getLogger(__name__)
 
+
+def _format_points(value, signed=False):
+    formatted = f'{value:+,}' if signed else f'{value:,}'
+    return formatted.replace(',', ' ')
+
+
 MAX_MESSAGES = 50
 ACTION_COSTS = {
     'normalmeme': 5,
@@ -3105,7 +3111,7 @@ def _finish_catalog_purchase(purchase, account, socketio=None):
                     return {
                         'status': 'error',
                         'code': 'insufficient_points',
-                        'message': f"This asset costs {price} points. You have {balance} points.",
+                        'message': f"This asset costs {_format_points(price)} points. You have {_format_points(balance)} points.",
                         'points': balance,
                     }, 402
 
@@ -3319,7 +3325,7 @@ def _finish_button_press(action, socketio=None):
                             action,
                             402,
                             'insufficient_points',
-                            f"The Button costs {price} points. You have {user.get('points', 0)} points.",
+                            f"The Button costs {_format_points(price)} points. You have {_format_points(user.get('points', 0))} points.",
                             user.get('points', 0),
                         )
                     return _button_press_failure(
@@ -3886,7 +3892,7 @@ def accept_paid_action(
         return {
             'status': 'error',
             'code': 'insufficient_points',
-            'message': f"This action costs {cost} points. You have {balance} points.",
+            'message': f"This action costs {_format_points(cost)} points. You have {_format_points(balance)} points.",
             'points': balance,
         }, 402
     if existing and existing.get('state') == 'accepted':
@@ -4012,7 +4018,7 @@ def accept_paid_action(
                 return {
                     'status': 'error',
                     'code': 'insufficient_points',
-                    'message': f"This action costs {cost} points. You have {balance} points.",
+                    'message': f"This action costs {_format_points(cost)} points. You have {_format_points(balance)} points.",
                     'points': balance,
                 }, 402
 
@@ -6769,7 +6775,8 @@ def bet_end_message(event):
     label = winning_choice.get('label', 'unknown') if winning_choice else 'unknown'
     return (
         f'Bet "{event["question"]}" ended with: "{label}". '
-        f'Total points in the bet: {total_points}. Total points won: {total_won}.'
+        f'Total points in the bet: {_format_points(total_points)}. '
+        f'Total points won: {_format_points(total_won)}.'
     )
 
 
@@ -7249,7 +7256,7 @@ def registerroutes(app, socketio: SocketIO):
             or amount > 1_000_000_000
             or not request_id
         ):
-            return jsonify({'message': 'Stake must be 1-1000000000 points and include a valid request ID'}), 400
+            return jsonify({'message': 'Stake must be 1-1 000 000 000 points and include a valid request ID'}), 400
 
         event = colchatevents.find_one({'_id': event_oid})
         if not event or event.get('kind') != 'bet':
@@ -7343,7 +7350,7 @@ def registerroutes(app, socketio: SocketIO):
             if reason == 'insufficient':
                 current = colusers.find_one({'_id': user['_id']}) or user
                 return jsonify({
-                    'message': f"You need {amount} points to place this stake.",
+                    'message': f"You need {_format_points(amount)} points to place this stake.",
                     'points': current.get('points', 0),
                 }), 402
             if reason == 'pending':
@@ -10254,7 +10261,7 @@ def registerroutes(app, socketio: SocketIO):
             if isinstance(applied_amount, bool) or not isinstance(applied_amount, int):
                 logger.error("Invalid applied point adjustment amount for %s", request_id)
                 applied_amount = amount
-            emit_chat_activity(socketio, f"{username} {applied_amount:+d}❖")
+            emit_chat_activity(socketio, f"{username} {_format_points(applied_amount, signed=True)}❖")
         return jsonify({'user': serialize_user(user)})
 
     @app.route('/admin/users/<username>/timeout', methods=['POST'])
@@ -12898,7 +12905,7 @@ def registerroutes(app, socketio: SocketIO):
                         return jsonify({
                             'status': 'error',
                             'code': 'insufficient_points',
-                            'message': f"This proposal costs {cost} points. You have {current_user.get('points', 0)} points.",
+                            'message': f"This proposal costs {_format_points(cost)} points. You have {_format_points(current_user.get('points', 0))} points.",
                             'points': current_user.get('points', 0),
                         }), 402
                     else:

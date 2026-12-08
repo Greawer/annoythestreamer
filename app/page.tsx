@@ -56,6 +56,9 @@ const createRequestId = () => {
 const naturalNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
 const compareNaturalNames = (left: string, right: string) =>
   naturalNameCollator.compare(left, right) || left.localeCompare(right)
+const pointNumberFormatter = new Intl.NumberFormat("pl-PL")
+const formatPoints = (points: number) =>
+  pointNumberFormatter.format(points).replace(/[\u00A0\u202F]/g, " ")
 
 type ChatMessage = {
   message: string
@@ -1551,7 +1554,7 @@ export default function AnnoyTheStreamer() {
     currentPoints !== null && getUsageCost(action) >= 0 && currentPoints >= getUsageCost(action)
   const actionButtonText = (action: string) => {
     const cost = displayedUsageCost(action)
-    return cost < 0 ? "Unavailable" : `${cost}❖`
+    return cost < 0 ? "Unavailable" : `${formatPoints(cost)}❖`
   }
   const canAffordSound = (sound: SoundAsset) =>
     isFreeAction("soundmeme") ||
@@ -6522,7 +6525,7 @@ useEffect(() => {
                 aria-label={
                   isCameraPowerReward && pendingCameraPowerAction
                     ? `${pendingCameraPowerAction} camera`
-                    : `Purchase ${reward.id.replace(/_/g, " ")} for ${reward.price} points`
+                    : `Purchase ${reward.id.replace(/_/g, " ")} for ${formatPoints(reward.price)} points`
                 }
                 disabled={
                   reward.status !== "available"
@@ -6538,7 +6541,7 @@ useEffect(() => {
                   ? "Submitting..."
                   : reward.status === "unavailable"
                     ? "Unavailable"
-                    : `${reward.price}❖`}
+                    : `${formatPoints(reward.price)}❖`}
               </Button>
             </div>
           )
@@ -6643,7 +6646,7 @@ useEffect(() => {
                 type="button"
                 size="sm"
                 className="mt-auto h-7 w-full text-xs sm:h-8 sm:text-sm"
-                aria-label={`Purchase camera filter for ${selectedPrice} points`}
+                aria-label={`Purchase camera filter for ${formatPoints(selectedPrice)} points`}
                 disabled={
                   reward.status !== "available"
                   || (obsFilterMode === "preset" && !selectedPreset)
@@ -6665,7 +6668,7 @@ useEffect(() => {
                   ? "Submitting..."
                   : reward.status === "unavailable" || selectedPrice < 0
                     ? "Unavailable"
-                    : `${selectedPrice}❖`}
+                    : `${formatPoints(selectedPrice)}❖`}
               </Button>
             </div>
           )
@@ -6803,7 +6806,7 @@ useEffect(() => {
                 type="button"
                 size="sm"
                 className="mt-auto h-7 w-full text-xs sm:h-8 sm:text-sm"
-                aria-label={`Purchase jumpscare for ${selectedPrice} points`}
+                aria-label={`Purchase jumpscare for ${formatPoints(selectedPrice)} points`}
                 disabled={
                   reward.status !== "available"
                   || !hasPhoto
@@ -6818,7 +6821,7 @@ useEffect(() => {
               >
                 {reward.status === "unavailable" || selectedPrice < 0
                   ? "Unavailable"
-                  : `${selectedPrice}❖`}
+                  : `${formatPoints(selectedPrice)}❖`}
               </Button>
             </div>
           )
@@ -6876,7 +6879,7 @@ useEffect(() => {
                           type="button"
                           size="sm"
                           className="h-7 flex-1 text-xs sm:h-8"
-                          aria-label={`Show all videos for ${showAllReward.price} points`}
+                          aria-label={`Show all videos for ${formatPoints(showAllReward.price)} points`}
                           disabled={
                             !visibilityKnown
                             || showAllReward.status !== "available"
@@ -6890,7 +6893,7 @@ useEffect(() => {
                             ? "Submitting..."
                             : showAllReward.status === "unavailable"
                               ? "Unavailable"
-                              : `Show all · ${showAllReward.price}❖`}
+                              : `Show all · ${formatPoints(showAllReward.price)}❖`}
                         </Button>
                       )}
                       {!noneVisible && hideAllReward && (
@@ -6898,7 +6901,7 @@ useEffect(() => {
                           type="button"
                           size="sm"
                           className="h-7 flex-1 text-xs sm:h-8"
-                          aria-label={`Hide all videos for ${hideAllReward.price} points`}
+                          aria-label={`Hide all videos for ${formatPoints(hideAllReward.price)} points`}
                           disabled={
                             !visibilityKnown
                             || hideAllReward.status !== "available"
@@ -6912,7 +6915,7 @@ useEffect(() => {
                             ? "Submitting..."
                             : hideAllReward.status === "unavailable"
                               ? "Unavailable"
-                              : `Hide all · ${hideAllReward.price}❖`}
+                              : `Hide all · ${formatPoints(hideAllReward.price)}❖`}
                         </Button>
                       )}
                     </div>
@@ -6924,7 +6927,7 @@ useEffect(() => {
                         className="mt-auto h-7 w-full text-xs sm:h-8"
                         aria-label={
                           visibilityKnown
-                            ? `${action} ${video.display_name} for ${reward.price} points`
+                            ? `${action} ${video.display_name} for ${formatPoints(reward.price)} points`
                             : `${video.display_name} visibility unavailable`
                         }
                         disabled={
@@ -6942,7 +6945,7 @@ useEffect(() => {
                             ? "Submitting..."
                             : reward.status === "unavailable"
                               ? "Unavailable"
-                              : `${action} · ${reward.price}❖`}
+                              : `${action} · ${formatPoints(reward.price)}❖`}
                       </Button>
                     )
                   )}
@@ -7462,7 +7465,7 @@ if (!username) {
             <div className="text-xs text-muted-foreground" aria-live="polite">
               <span className="relative inline-block">
                 {currentPoints !== null
-                  ? `${currentPoints}❖`
+                  ? `${formatPoints(currentPoints)}❖`
                   : pointsLoading
                     ? "Loading ❖..."
                     : pointsError
@@ -7484,8 +7487,8 @@ if (!username) {
                     }}
                   >
                     {animation.amount > 0
-                      ? `+${animation.amount}`
-                      : `-${Math.abs(animation.amount)}`}
+                      ? `+${formatPoints(animation.amount)}`
+                      : `-${formatPoints(Math.abs(animation.amount))}`}
                   </span>
                 ))}
               </span>
@@ -7818,7 +7821,7 @@ if (!username) {
           </Button>
           <div className="min-w-0 flex-1">
             <p className="truncate text-xs font-medium">{sound.title}</p>
-            <p className="text-[10px] text-muted-foreground">{sound.play_cost}❖</p>
+            <p className="text-[10px] text-muted-foreground">{formatPoints(sound.play_cost)}❖</p>
           </div>
           <Button
             type="button"
@@ -7863,7 +7866,7 @@ if (!username) {
                             <p className="text-[10px] text-muted-foreground">
                               {runningMemeRandom.effective_use_price < 0
                                 ? "Unavailable"
-                                : `${runningMemeRandom.effective_use_price}❖`}
+                                : `${formatPoints(runningMemeRandom.effective_use_price)}❖`}
                             </p>
                           </div>
                           <Button
@@ -7894,7 +7897,7 @@ if (!username) {
                             <p className="text-[10px] text-muted-foreground">
                               {meme.effective_use_price < 0
                                 ? "Unavailable"
-                                : `${meme.effective_use_price}❖`}
+                                : `${formatPoints(meme.effective_use_price)}❖`}
                             </p>
                           </div>
                           <Button
@@ -8072,7 +8075,7 @@ if (!username) {
                           <div className="space-y-1 text-sm">
                             <p className="font-semibold">{managedUser.username} · {managedUser.rank}</p>
                             <p>Messages: {managedUser.message_count}</p>
-                            <p>❖: {managedUser.points}</p>
+                            <p>❖: {formatPoints(managedUser.points)}</p>
                             <p>
                               Chat timeout: {managedUser.chat_timeout_until
                                 && isActiveTimeout(managedUser.chat_timeout_until)
@@ -10892,7 +10895,7 @@ if (!username) {
                                 ? "Loading..."
                                 : shopAssets.button_price === -1
                                   ? "Unavailable"
-                                  : `${shopAssets.button_price.toLocaleString()}❖`}
+                                  : `${formatPoints(shopAssets.button_price)}❖`}
                             </p>
                           </div>
                         ) : category === "add" ? (
@@ -10914,7 +10917,7 @@ if (!username) {
                                   ? submitLabel
                                   : submissionPrice === -1
                                     ? `${submitLabel} · Unavailable`
-                                    : `${submitLabel} · ${submissionPrice}❖`
+                                    : `${submitLabel} · ${formatPoints(submissionPrice)}❖`
                                 return (
                                   <form
                                     key={assetType}
@@ -11137,7 +11140,7 @@ if (!username) {
                                             ? "Owned"
                                             : asset.status === "unavailable"
                                               ? "Unavailable"
-                                              : `${asset.price}❖`}
+                                              : `${formatPoints(asset.price)}❖`}
                                         </p>
                                       </div>
                                       {asset.status === "available" && (
@@ -11333,7 +11336,7 @@ if (!username) {
                         )}
                         {selectedChatEvent.my_stake && (
                           <p className="text-[10px] text-muted-foreground">
-                            Your stake: {selectedChatEvent.my_stake.amount} points
+                            Your stake: {formatPoints(selectedChatEvent.my_stake.amount)} points
                           </p>
                         )}
                         {selectedChatEvent.kind === "poll"
@@ -11754,7 +11757,7 @@ if (!username) {
                                 : userInfo.banned ? "Banned" : "Not banned"}
                             </dd>
                             <dt className="text-muted-foreground">Points</dt>
-                            <dd>{userInfo.points}❖</dd>
+                            <dd>{formatPoints(userInfo.points)}❖</dd>
                           </dl>
                         </details>
 
