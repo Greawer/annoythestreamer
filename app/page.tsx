@@ -56,7 +56,7 @@ const createRequestId = () => {
 const naturalNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
 const compareNaturalNames = (left: string, right: string) =>
   naturalNameCollator.compare(left, right) || left.localeCompare(right)
-const pointNumberFormatter = new Intl.NumberFormat("pl-PL")
+const pointNumberFormatter = new Intl.NumberFormat("pl-PL", { useGrouping: true })
 const formatPoints = (points: number) =>
   pointNumberFormatter.format(points).replace(/[\u00A0\u202F]/g, " ")
 
