@@ -79,6 +79,36 @@ Do not manually edit account documents to assign the initial Admin.
 
 ## Media files
 
+The Archive link opens `/archive`, with Face Meme and Image Meme galleries and
+on-demand ZIP downloads. Archive pages require a website login. Each gallery
+requires its own permanent account purchase; its ZIP download is a separate
+purchase available after unlocking that gallery. Gallery access includes
+viewing and manually saving individual full-size images. Admins must also
+unlock each option, but pay zero points; VIP discounts do not apply. Direct image, thumbnail, list
+and ZIP endpoints enforce the same account permissions. The gallery loads a stable list until the page is
+refreshed; dated filenames appear newest first, followed by legacy filenames
+alphabetically. Face Meme galleries and downloads contain the composited
+`_face.png` variants. ZIP downloads are streamed without saving ZIP files.
+New Image Meme and Face Meme archive filenames begin with the UTC action
+timestamp and a stable action ID; paired Face Meme files share that stem and
+the composited image ends in `_face.png`. Historical files are preserved until
+the admin runs the archive backfill.
+Gallery thumbnails are 320x240 WebP files generated when a meme is archived,
+including during historical backfill. They are stored in the `thumbnail/`
+subdirectory of each archive, with the original PNG's stem and a `.webp`
+extension; Face Meme thumbnails use the composited image.
+The authenticated gallery loads thumbnails lazily, while the full-size viewer
+and ZIP downloads use the original PNGs. Thumbnail responses are not cached.
+Admins can permanently delete a meme from its gallery after confirmation. This
+removes its archive image, thumbnail, archive records and source meme action;
+Face Meme deletion also removes the associated transparent image, while Image
+Meme deletion removes associated base images not referenced by another action.
+Existing
+legacy `.png.webp` thumbnails for the selected meme are removed as well.
+Paid-action transaction records are retained to prevent charging a replay.
+The Docker frontend expects the existing Compose `public/` bind mount; runtime
+media is excluded from the build context and is not copied into the image.
+
 All shared website images and media have one physical home under root
 `public/`. Next.js serves these files directly; Flask's `/static/<path>`
 compatibility route serves from the same tree. The Next.js server forwards API
@@ -149,6 +179,11 @@ named exceptions, theme prices, proposal rewards, upload limits, and sound play
 costs.
 Price `-1` makes an item unavailable for purchase; the backend enforces prices,
 balances, ownership, and idempotency.
+Rank discounts apply to usage prices, not Point Shop purchases.
+
+The Admin pricing panel stores separate Face Meme and Image Meme archive
+access and download prices. Purchases are permanent per account, with no VIP
+discount and a zero price for Admins.
 
 Admins manage sound and emoji uploads, metadata, availability, and removal in
 separate tabs. Users can purchase available catalog assets or submit sound
@@ -162,6 +197,8 @@ additional local setup or pricing file is required.
 
 The first account created through registration is assigned the Admin rank;
 subsequent new accounts receive the User rank.
+VIP Moderator has Moderator permissions and a 50% usage discount. Moderators
+and VIP Moderators cannot grant or remove staff ranks.
 
 Account recovery supports password and email changes using one-time recovery
 codes. Users can choose and save an owned visual theme and one visible owned

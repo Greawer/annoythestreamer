@@ -23,10 +23,27 @@ class InMemoryPricing:
         return None
 
     def update_one(self, query, update, upsert=False):
-        self.document = {
-            '_id': query['_id'],
-            **copy.deepcopy(update['$set']),
-        }
+        if self.document is None:
+            if not upsert:
+                return Mock(matched_count=0, modified_count=0)
+            self.document = {'_id': query['_id']}
+        for key, condition in query.items():
+            if key == '_id':
+                continue
+            current = self.document
+            for part in key.split('.'):
+                if not isinstance(current, dict) or part not in current:
+                    current = None
+                    break
+                current = current[part]
+            if condition == {'$exists': False} and current is not None:
+                return Mock(matched_count=0, modified_count=0)
+        for key, value in update['$set'].items():
+            current = self.document
+            parts = key.split('.')
+            for part in parts[:-1]:
+                current = current.setdefault(part, {})
+            current[parts[-1]] = copy.deepcopy(value)
         return Mock(matched_count=1, modified_count=1)
 
 
@@ -86,6 +103,12 @@ class PointPricingTests(unittest.TestCase):
     @staticmethod
     def admin_payload():
         return {
+            'archive': {
+                'facememe_access': 0,
+                'imagememe_access': 0,
+                'facememe_download': 0,
+                'imagememe_download': 0,
+            },
             'send_your_chaos': {
                 'normalmeme': 9,
                 'facemememe': 8,
@@ -300,6 +323,49 @@ class PointPricingTests(unittest.TestCase):
         invalid = self.client.put('/admin/pricing', json={'pricing': payload})
         self.assertEqual(invalid.status_code, 400)
 
+    def test_archive_prices_are_saved_reloaded_and_validated(self):
+        self.login_as(self.admin)
+        payload = self.admin_payload()
+        prices = {
+            'facememe_access': 15,
+            'imagememe_access': 25,
+            'facememe_download': 0,
+            'imagememe_download': -1,
+        }
+        payload['archive'] = prices
+        saved = self.client.put('/admin/pricing', json={'pricing': payload})
+        retrieved = self.client.get('/admin/pricing')
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(retrieved.get_json()['pricing']['archive'], prices)
+        self.assertEqual(self.pricing.document['pricing']['archive'], prices)
+        self.assertEqual(self.pricing.document['pricing']['send_your_chaos'], payload['send_your_chaos'])
+        for invalid in (-2, 1.5, True, None, routes.MAX_POINT_PRICE + 1):
+            with self.subTest(invalid=invalid):
+                candidate = copy.deepcopy(payload)
+                candidate['archive']['facememe_access'] = invalid
+                self.assertEqual(self.client.put('/admin/pricing', json={'pricing': candidate}).status_code, 400)
+                self.assertEqual(self.pricing.document['pricing']['archive'], prices)
+        del payload['archive']['imagememe_download']
+        self.assertEqual(self.client.put('/admin/pricing', json={'pricing': payload}).status_code, 400)
+
+    def test_legacy_pricing_gets_defaults_and_stale_save_preserves_archive_prices(self):
+        self.login_as(self.admin)
+        legacy = self.admin_payload()
+        del legacy['archive']
+        self.pricing.document = {'_id': routes.POINT_PRICING_ID, 'pricing': copy.deepcopy(legacy)}
+        response = self.client.get('/admin/pricing')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['pricing']['archive'], routes.DEFAULT_POINT_PRICING['archive'])
+        self.assertEqual(self.pricing.document['pricing']['archive'], routes.DEFAULT_POINT_PRICING['archive'])
+        prices = dict.fromkeys(routes.DEFAULT_POINT_PRICING['archive'], 75)
+        self.pricing.document['pricing']['archive'] = prices
+        legacy['send_your_chaos']['tts'] = 33
+        response = self.client.put('/admin/pricing', json={'pricing': legacy})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['pricing']['archive'], prices)
+        self.assertEqual(self.pricing.document['pricing']['archive'], prices)
+        self.assertEqual(self.pricing.document['pricing']['send_your_chaos']['tts'], 33)
+
     def test_admin_play_prices_persist_separately_from_sound_purchase_prices(self):
         self.login_as(self.admin)
         payload = self.admin_payload()
@@ -319,7 +385,7 @@ class PointPricingTests(unittest.TestCase):
         self.assertEqual(sound_pricing['play_default'], 12)
         self.assertEqual(sound_pricing['play_items']['sample_sound'], 4)
 
-    def test_running_meme_prices_persist_separately_and_reuse_rank_discounts(self):
+    def test_running_meme_prices_persist_separately_and_only_usage_is_discounted(self):
         self.login_as(self.admin)
         payload = self.admin_payload()
         item_id = str(ObjectId())
@@ -354,7 +420,7 @@ class PointPricingTests(unittest.TestCase):
         self.assertEqual(run_pricing['use_items'][item_id], 8)
         self.assertEqual(run_pricing['random'], {'purchase': -1, 'use': 4})
         self.assertEqual(resolved['purchase_price'], 75)
-        self.assertEqual(resolved['effective_purchase_price'], 38)
+        self.assertEqual(resolved['effective_purchase_price'], 75)
         self.assertEqual(resolved['use_price'], 8)
         self.assertEqual(resolved['effective_use_price'], 4)
         self.assertEqual(random_prices['purchase_price'], -1)
@@ -369,12 +435,20 @@ class PointPricingTests(unittest.TestCase):
         ])
         routes.seed_role_permissions()
 
-        for rank in ('VIP', 'Greawerling', 'Greawerling Moderator'):
+        for rank in ('VIP', 'VIP Moderator', 'Greawerling', 'Greawerling Moderator'):
             with self.subTest(rank=rank):
                 account = {**self.user, 'rank': rank}
                 profile = routes.role_permissions(account)
 
                 self.assertEqual(profile['capabilities']['discount_percent'], 50)
+                self.assertEqual(
+                    routes.resolve_running_meme_prices(
+                        {'_id': ObjectId()},
+                        routes.DEFAULT_POINT_PRICING,
+                        account,
+                    )['effective_purchase_price'],
+                    routes.DEFAULT_POINT_PRICING['catalog']['running_meme']['purchase_default'],
+                )
                 self.assertEqual(
                     routes.apply_send_your_chaos_price(
                         100,

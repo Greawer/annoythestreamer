@@ -8,11 +8,14 @@ import mimetypes
 import os
 import re
 import socket
+import tempfile
 import urllib.parse
 import uuid
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageOps
+
+from archive_gallery import archive_thumbnail_name, open_archive_thumbnail
 
 
 MAX_IMAGEMEME_IMAGE_BYTES = 16 * 1024 * 1024
@@ -374,6 +377,54 @@ def _create_managed_file(path, content):
                     'A partial Image Meme image could not be removed'
                 ) from cleanup_error
         raise ValueError('Image Meme image could not be stored') from error
+
+
+def store_archive_thumbnail(content, archive_dir, filename):
+    thumbnail_name = archive_thumbnail_name(filename)
+    if not isinstance(content, bytes) or not content or len(content) > 8 * 1024 * 1024:
+        raise ValueError('The archive image is invalid or too large')
+    fingerprint = f'ats-thumbnail-v1:{hashlib.sha256(content).hexdigest()}'.encode('ascii')
+    thumbnail_dir = _ensure_directory(Path(archive_dir) / 'thumbnail')
+
+    def existing_matches():
+        try:
+            with open_archive_thumbnail(archive_dir, filename) as existing:
+                with Image.open(existing) as image:
+                    if image.format != 'WEBP' or image.size != (320, 240) or image.info.get('xmp') != fingerprint:
+                        raise ValueError('An existing archive thumbnail conflicts with its original')
+                    image.load()
+            return True
+        except FileNotFoundError:
+            return False
+        except (OSError, Image.DecompressionBombError) as error:
+            raise ValueError('The existing archive thumbnail could not be read') from error
+
+    if existing_matches():
+        return False
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            if image.format != 'PNG' or image.size != MEME_ARCHIVE_SIZE:
+                raise ValueError('The archive image is not a valid 800 x 600 PNG')
+            image.load()
+            image.thumbnail((320, 240), Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            image.save(output, format='WEBP', quality=80, method=4, xmp=fingerprint)
+    except (OSError, Image.DecompressionBombError) as error:
+        raise ValueError('The archive thumbnail could not be generated') from error
+
+    descriptor, temporary_name = tempfile.mkstemp(prefix='.thumbnail-', dir=thumbnail_dir)
+    try:
+        with os.fdopen(descriptor, 'wb') as temporary:
+            temporary.write(output.getvalue())
+        try:
+            os.link(temporary_name, thumbnail_dir / thumbnail_name)
+        except FileExistsError:
+            if not existing_matches():
+                raise ValueError('The archive thumbnail could not be published')
+            return False
+    finally:
+        os.unlink(temporary_name)
+    return True
 
 
 def create_active_imagememe_image(prepared, request_id, public_dir):

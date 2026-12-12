@@ -514,6 +514,113 @@ class PointShopTests(unittest.TestCase):
             'owned',
         )
 
+    def test_archive_purchases_are_separate_permanent_and_not_discounted_for_vip(self):
+        self.pricing['archive'].update({
+            'facememe_access': 60, 'facememe_download': 40,
+            'imagememe_access': 75, 'imagememe_download': 25,
+        })
+        with patch.object(routes, 'role_permissions', return_value={
+            'capabilities': {'admin_console': False, 'discount_percent': 50},
+        }):
+            result, status = self.buy('archive', 'facememe_download', expected_price=40)
+            self.assertEqual((status, result['code']), (403, 'archive_access_required'))
+            access, status = self.buy('archive', 'facememe_access', expected_price=60)
+            self.assertEqual((status, access['points']), (200, 190))
+            self.assertTrue(routes.has_archive_entitlement(self.user, 'facememe'))
+            self.assertFalse(routes.has_archive_entitlement(self.user, 'imagememe'))
+            self.assertFalse(routes.has_archive_entitlement(self.user, 'facememe', 'download'))
+            duplicate, status = self.buy('archive', 'facememe_access', expected_price=60)
+            self.assertEqual((status, duplicate['points'], duplicate['duplicate']), (200, 190, True))
+            download, status = self.buy(
+                'archive', 'facememe_download',
+                request_id='10ce68ad-d1f7-4d18-a9f4-7458a6d8ed4b', expected_price=40,
+            )
+            self.assertEqual((status, download['points']), (200, 150))
+            self.assertTrue(routes.has_archive_entitlement(self.user, 'facememe', 'download'))
+            self.assertFalse(routes.has_archive_entitlement(self.user, 'imagememe', 'download'))
+        self.assertEqual(len(self.transactions.documents), 2)
+
+    def test_archive_purchase_rejects_stale_unavailable_and_insufficient_prices(self):
+        self.pricing['archive']['facememe_access'] = 300
+        result, status = self.buy('archive', 'facememe_access', expected_price=100)
+        self.assertEqual((status, result['code']), (409, 'price_changed'))
+        result, status = self.buy('archive', 'facememe_access', expected_price=300)
+        self.assertEqual((status, result['code']), (402, 'insufficient_points'))
+        self.assertFalse(self.ownership.documents)
+        self.assertEqual(self.users.find_one({'_id': self.user_id})['points'], 250)
+        self.pricing['archive']['imagememe_access'] = -1
+        result, status = self.buy(
+            'archive', 'imagememe_access',
+            request_id='10ce68ad-d1f7-4d18-a9f4-7458a6d8ed4b', expected_price=0,
+        )
+        self.assertEqual((status, result['code']), (403, 'asset_unavailable'))
+
+    def test_archive_concurrent_purchase_charges_once(self):
+        self.pricing['archive']['facememe_access'] = 60
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(
+                lambda request_id: self.buy('archive', 'facememe_access', request_id, 60),
+                ('10ce68ad-d1f7-4d18-a9f4-7458a6d8ed4a',
+                 '10ce68ad-d1f7-4d18-a9f4-7458a6d8ed4b'),
+            ))
+        self.assertTrue(all(status == 200 for _, status in results))
+        self.assertEqual(self.users.find_one({'_id': self.user_id})['points'], 190)
+        self.assertEqual(len(self.ownership.documents), 1)
+        self.assertEqual(len(self.transactions.documents), 1)
+    def test_archive_status_is_per_account_and_admin_must_unlock_for_free(self):
+        self.pricing['archive']['facememe_access'] = 60
+        self.assertEqual(self.client.get('/archive/status').status_code, 401)
+        with self.client.session_transaction() as session:
+            session['user_id'] = str(self.user_id)
+        with patch.object(routes, 'role_permissions', return_value={
+            'capabilities': {'admin_console': False, 'discount_percent': 50},
+        }):
+            section = self.client.get('/archive/status').json['sections']['facememe']
+            self.assertEqual(section['access_price'], 60)
+            self.assertFalse(section['access'])
+            self.assertFalse(section['download'])
+        with patch.object(routes, 'has_permission', return_value=True):
+            section = self.client.get('/archive/status').json['sections']['facememe']
+            self.assertEqual(section['access_price'], 0)
+            self.assertFalse(section['access'])
+            self.assertFalse(section['download'])
+            denied, status = self.buy('archive', 'facememe_download', expected_price=0)
+            self.assertEqual((status, denied['code']), (403, 'archive_access_required'))
+            access, status = self.buy('archive', 'facememe_access', expected_price=0)
+            self.assertEqual((status, access['points']), (200, 250))
+            section = self.client.get('/archive/status').json['sections']['facememe']
+            self.assertTrue(section['access'])
+            self.assertFalse(section['download'])
+            download, status = self.buy(
+                'archive', 'facememe_download',
+                request_id='10ce68ad-d1f7-4d18-a9f4-7458a6d8ed4b', expected_price=0,
+            )
+            self.assertEqual((status, download['points']), (200, 250))
+            section = self.client.get('/archive/status').json['sections']['facememe']
+            self.assertTrue(section['access'])
+            self.assertTrue(section['download'])
+            self.assertFalse(self.client.get('/archive/status').json['sections']['imagememe']['access'])
+            self.assertEqual(len(self.transactions.documents), 0)
+
+    def test_archive_status_finishes_a_purchase_after_a_ledger_failure(self):
+        self.pricing['archive']['facememe_access'] = 60
+        with self.client.session_transaction() as session:
+            session['user_id'] = str(self.user_id)
+        self.transactions.fail_next = True
+        response = self.client.post('/archive/purchase', json={
+            'asset_id': 'facememe_access',
+            'expected_price': 60,
+            'request_id': '10ce68ad-d1f7-4d18-a9f4-7458a6d8ed4a',
+        })
+        self.assertEqual(response.status_code, 503)
+        self.assertTrue(self.users.find_one({'_id': self.user_id}).get('pending_point_operation'))
+        status = self.client.get('/archive/status')
+        self.assertEqual(status.status_code, 200)
+        self.assertTrue(status.json['sections']['facememe']['access'])
+        self.assertFalse(self.users.find_one({'_id': self.user_id}).get('pending_point_operation'))
+        self.assertEqual(self.users.find_one({'_id': self.user_id})['points'], 190)
+        self.assertEqual(len(self.transactions.documents), 1)
+
     def test_running_meme_catalog_uses_database_positions_and_effective_prices(self):
         catalog = routes.list_shop_assets(self.user)
         run_items = {asset['name']: asset for asset in catalog['running_meme']}
@@ -550,7 +657,7 @@ class PointShopTests(unittest.TestCase):
                     for reward in rewards
                 ))
 
-    def test_running_meme_purchase_uses_effective_discount_and_stable_position_identity(self):
+    def test_running_meme_purchase_is_not_discounted_and_uses_stable_position_identity(self):
         with patch.object(
             routes,
             'role_permissions',
@@ -560,17 +667,17 @@ class PointShopTests(unittest.TestCase):
                 'running_meme',
                 self.running_meme_id,
                 request_id='110ce68a-d1f7-4d18-a9f4-7458a6d8ed4a',
-                expected_price=38,
+                expected_price=75,
             )
 
         self.assertEqual(status, 200)
-        self.assertEqual(result['points'], 212)
-        self.assertEqual(self.users.find_one({'_id': self.user_id})['points'], 212)
+        self.assertEqual(result['points'], 175)
+        self.assertEqual(self.users.find_one({'_id': self.user_id})['points'], 175)
         self.assertEqual(len(self.ownership.documents), 1)
         self.assertEqual(self.ownership.documents[0]['asset_type'], 'running_meme')
         self.assertEqual(self.ownership.documents[0]['asset_id'], self.running_meme_id)
         transaction = next(iter(self.transactions.documents.values()))
-        self.assertEqual(transaction['amount'], -38)
+        self.assertEqual(transaction['amount'], -75)
 
     def test_running_meme_purchase_rejects_stale_client_price_without_charging(self):
         with self.client.session_transaction() as session:

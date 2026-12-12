@@ -363,6 +363,43 @@
   box-shadow: 0 8px 24px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
+html:has([data-archive-page]) {
+  scrollbar-gutter: stable both-edges;
+}
+
+.archive-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-content: center;
+  gap: 1rem;
+  max-width: 1664px;
+  margin-inline: auto;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .archive-delete {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .archive-card:hover .archive-delete,
+  .archive-delete:focus-visible {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .archive-card:hover .archive-delete:disabled {
+    opacity: 0.5;
+    pointer-events: none;
+  }
+}
+
+@media (min-width: 768px) {
+  .archive-grid {
+    grid-template-columns: repeat(auto-fit, 320px);
+  }
+}
+
 html:has([data-running-meme-overlay]),
 body:has([data-running-meme-overlay]),
 html:has([data-jumpscare-overlay]),

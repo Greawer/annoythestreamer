@@ -14,6 +14,8 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { Badge } from "@/components/ui/badge"
 import { FaceMemeArtwork } from "@/components/facememe-artwork"
 import { ImageMemeArtwork } from "@/components/imagememe-artwork"
+import { applySiteTheme, contrastingTextColor } from "@/lib/site-theme"
+import { createRequestId, formatPoints } from "@/lib/utils"
 import {
   Aperture,
   MessageSquare,
@@ -39,27 +41,20 @@ import {
   ExternalLink,
   Footprints,
   Film,
+  Archive,
 } from "lucide-react"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 
-const createRequestId = () => {
-  const cryptoApi = globalThis.crypto
-  if (typeof cryptoApi.randomUUID === "function") return cryptoApi.randomUUID()
-
-  const bytes = cryptoApi.getRandomValues(new Uint8Array(16))
-  bytes[6] = (bytes[6] & 0x0f) | 0x40
-  bytes[8] = (bytes[8] & 0x3f) | 0x80
-  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+function returnToArchive() {
+  const destination = new URLSearchParams(window.location.search).get("returnTo")
+  if (destination === "/archive" || destination === "/archive/facememe" || destination === "/archive/imagememe") {
+    window.location.replace(destination)
+  }
 }
 
 const naturalNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
 const compareNaturalNames = (left: string, right: string) =>
   naturalNameCollator.compare(left, right) || left.localeCompare(right)
-const pointNumberFormatter = new Intl.NumberFormat("pl-PL", { useGrouping: true })
-const formatPoints = (points: number) =>
-  pointNumberFormatter.format(points).replace(/[\u00A0\u202F]/g, " ")
-
 type ChatMessage = {
   message: string
   literal_emojis?: string[]
@@ -373,6 +368,12 @@ interface StreamPointSettings {
 
 interface PointPricing {
   send_your_chaos: Record<string, number>
+  archive: {
+    facememe_access: number
+    imagememe_access: number
+    facememe_download: number
+    imagememe_download: number
+  }
   catalog: {
     emoji: {
       default: number
@@ -894,11 +895,16 @@ const STANDARD_THEME: ThemeOption = {
   url: "",
 }
 
-const ANNOY_THE_STREAMER_ACTIONS = [
+const MEME_PRICING_ACTIONS = [
+  { key: "facemememe", label: "Face Meme" },
   { key: "normalmeme", label: "Image Meme" },
-  { key: "facemememe", label: "Face meme" },
-  { key: "soundmeme", label: "Soundboard" },
-  { key: "tts", label: "TTS" },
+] as const
+
+const ARCHIVE_PRICING_FIELDS = [
+  { key: "facememe_access", label: "Face Meme archive access" },
+  { key: "imagememe_access", label: "Image Meme archive access" },
+  { key: "facememe_download", label: "Face Meme archive download" },
+  { key: "imagememe_download", label: "Image Meme archive download" },
 ] as const
 
 function isValidPointBalance(value: unknown): value is number {
@@ -910,17 +916,6 @@ function parsePointPrice(value: string): number | null {
   if (!/^(?:-1|\d+)$/.test(normalized)) return null
   const price = Number(normalized)
   return Number.isSafeInteger(price) && price >= -1 ? price : null
-}
-
-function contrastingTextColor(color: string): "#000000" | "#ffffff" {
-  const match = /^#([0-9a-f]{6})$/i.exec(color)
-  if (!match) return "#ffffff"
-  const channels = [0, 2, 4].map((offset) => {
-    const value = Number.parseInt(match[1].slice(offset, offset + 2), 16) / 255
-    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
-  })
-  const luminance = 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
-  return luminance > 0.179 ? "#000000" : "#ffffff"
 }
 
 function formatBanUntil(value: string) {
@@ -1563,6 +1558,12 @@ export default function AnnoyTheStreamer() {
   const updateActionPrice = (action: string, value: number) => {
     setPointPricing((current) => current
       ? { ...current, send_your_chaos: { ...current.send_your_chaos, [action]: value } }
+      : current)
+  }
+
+  const updateArchivePrice = (key: keyof PointPricing["archive"], value: number) => {
+    setPointPricing((current) => current
+      ? { ...current, archive: { ...current.archive, [key]: value } }
       : current)
   }
 
@@ -3299,44 +3300,7 @@ export default function AnnoyTheStreamer() {
 
   // THEME HANDLER
   useEffect(() => {
-    const root = document.documentElement
-    root.classList.add("dark")
-    const backgroundText = contrastingTextColor(activeTheme.primary_color)
-    const panelText = contrastingTextColor(activeTheme.panel_color)
-    const mutedText = `color-mix(in srgb, ${panelText}, ${panelText === "#ffffff" ? "#000000" : "#ffffff"} 40%)`
-    const accentText = contrastingTextColor(activeTheme.accent_color)
-    const borderColor = `color-mix(in srgb, ${activeTheme.panel_color}, ${panelText} 35%)`
-    const systemMessageBackground = `color-mix(in srgb, ${activeTheme.panel_color}, ${panelText === "#ffffff" ? "#000000" : "#ffffff"} 10%)`
-    const systemMessageForeground = mutedText
-
-    root.style.setProperty("--background", activeTheme.primary_color)
-    root.style.setProperty("--foreground", backgroundText)
-    root.style.setProperty("--card", activeTheme.panel_color)
-    root.style.setProperty("--card-foreground", panelText)
-    root.style.setProperty("--popover", activeTheme.panel_color)
-    root.style.setProperty("--popover-foreground", panelText)
-    root.style.setProperty("--primary", activeTheme.accent_color)
-    root.style.setProperty("--primary-foreground", accentText)
-    root.style.setProperty("--ring", activeTheme.accent_color)
-    root.style.setProperty("--secondary", activeTheme.panel_color)
-    root.style.setProperty("--secondary-foreground", panelText)
-    root.style.setProperty("--muted", activeTheme.panel_color)
-    root.style.setProperty("--muted-foreground", mutedText)
-    root.style.setProperty("--accent", activeTheme.accent_color)
-    root.style.setProperty("--accent-foreground", accentText)
-    root.style.setProperty("--destructive-foreground", "#ffffff")
-    root.style.setProperty("--border", borderColor)
-    root.style.setProperty("--input", borderColor)
-    root.style.setProperty("--sidebar", activeTheme.panel_color)
-    root.style.setProperty("--sidebar-foreground", panelText)
-    root.style.setProperty("--sidebar-primary", activeTheme.accent_color)
-    root.style.setProperty("--sidebar-primary-foreground", accentText)
-    root.style.setProperty("--sidebar-accent", activeTheme.panel_color)
-    root.style.setProperty("--sidebar-accent-foreground", panelText)
-    root.style.setProperty("--sidebar-border", borderColor)
-    root.style.setProperty("--sidebar-ring", activeTheme.accent_color)
-    root.style.setProperty("--chat-system-message-background", systemMessageBackground)
-    root.style.setProperty("--chat-system-message-foreground", systemMessageForeground)
+    applySiteTheme(activeTheme)
   }, [activeTheme])
 
   useEffect(() => {
@@ -3372,6 +3336,7 @@ export default function AnnoyTheStreamer() {
           setPointsLoading(false)
           return
         }
+        returnToArchive()
         acceptPointBalance(result.points)
         setUsername(result.username)
         setCookie("ats_username", result.username, 7)
@@ -4267,6 +4232,7 @@ useEffect(() => {
   const moderatorRankNames = ["vip", "user"]
   const rankPowerOrder = [
     "greawerling moderator",
+    "vip moderator",
     "moderator",
     "greawerling",
     "vip",
@@ -4356,6 +4322,7 @@ useEffect(() => {
       })
       const result = await response.json()
       if (!response.ok) throw new Error(result.message || "Login failed")
+      returnToArchive()
       if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
       joinAsUsername(result.username, result.rank, result.permissions ?? null)
       acceptPointBalance(result.points)
@@ -4401,6 +4368,7 @@ useEffect(() => {
       })
       const result = await response.json()
       if (!response.ok) throw new Error(result.message || "Account creation failed")
+      returnToArchive()
       if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
       joinAsUsername(result.username, result.rank, result.permissions ?? null)
       acceptPointBalance(result.points)
@@ -7381,6 +7349,11 @@ if (!username) {
               </svg>
             </a>
             {username && (
+              <a href="/archive" aria-label="Archive" title="Archive" className="flex h-8 w-8 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                <Archive aria-hidden="true" className="h-5 w-5" />
+              </a>
+            )}
+            {username && (
               <Popover open={themePickerOpen} onOpenChange={handleThemePickerOpenChange}>
               <PopoverTrigger asChild>
                 <Button
@@ -8511,10 +8484,10 @@ if (!username) {
                     {pointPricing && (
                       <div className="flex flex-col gap-3">
                         <details className="order-1 pt-3">
-                          <summary className="cursor-pointer text-sm font-semibold">Annoy the Streamer</summary>
+                          <summary className="cursor-pointer text-sm font-semibold">Meme</summary>
                           <section className="space-y-2 pt-3">
                           <div className="grid grid-cols-2 gap-2">
-                            {ANNOY_THE_STREAMER_ACTIONS.map(({ key, label }) => (
+                            {MEME_PRICING_ACTIONS.map(({ key, label }) => (
                               <label key={key} className="space-y-1 text-xs">
                                 <span>{label}</span>
                                 <Input
@@ -8532,7 +8505,7 @@ if (!username) {
                           </section>
                         </details>
 
-                        <details className="order-8 border-t pt-3">
+                        <details className="order-9 border-t pt-3">
                           <summary className="cursor-pointer text-sm font-semibold">Button</summary>
                           <section className="space-y-2 pt-3">
                           <label className="block space-y-1 text-xs">
@@ -8872,7 +8845,7 @@ if (!username) {
                           </section>
                         </details>
 
-                        <details className="order-9 border-t pt-3">
+                        <details className="order-10 border-t pt-3">
                           <summary className="cursor-pointer text-sm font-semibold">Themes</summary>
                           <section className="space-y-2 pt-3">
                             <label className="block space-y-1 text-xs">
@@ -8971,6 +8944,24 @@ if (!username) {
                         </details>
 
                         <details className="order-4 border-t pt-3">
+                          <summary className="cursor-pointer text-sm font-semibold">TTS</summary>
+                          <section className="space-y-2 pt-3">
+                            <label className="block space-y-1 text-xs">
+                              <span>TTS</span>
+                              <Input
+                                aria-label="TTS price"
+                                type="number"
+                                min={-1}
+                                step={1}
+                                value={pointPricing.send_your_chaos.tts}
+                                onChange={(event) => updateActionPrice("tts", event.target.valueAsNumber)}
+                                className="w-full [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                              />
+                            </label>
+                          </section>
+                        </details>
+
+                        <details className="order-5 border-t pt-3">
                           <summary className="cursor-pointer text-sm font-semibold">Run</summary>
                           <section className="space-y-3 pt-3">
                             <div className="space-y-2">
@@ -9014,7 +9005,7 @@ if (!username) {
                           </section>
                         </details>
 
-                        <details className="order-5 border-t pt-3">
+                        <details className="order-6 border-t pt-3">
                         <summary className="cursor-pointer text-sm font-semibold">OBS</summary>
                         <section className="space-y-3 pt-3">
                           <div className="grid grid-cols-2 gap-2">
@@ -9055,7 +9046,7 @@ if (!username) {
                         </section>
                         </details>
 
-                        <details className="order-6 border-t pt-3">
+                        <details className="order-7 border-t pt-3">
                           <summary className="cursor-pointer text-sm font-semibold">Jumpscare</summary>
                           <section className="space-y-2 pt-3">
                             <div className="grid grid-cols-2 gap-2">
@@ -9094,7 +9085,7 @@ if (!username) {
                           </section>
                         </details>
 
-                        <details className="order-7 border-t pt-3">
+                        <details className="order-8 border-t pt-3">
                           <summary className="cursor-pointer text-sm font-semibold">Video</summary>
                           <section className="space-y-2 pt-3">
                             <div className="grid grid-cols-2 gap-2">
@@ -9158,7 +9149,27 @@ if (!username) {
                           </section>
                         </details>
 
-                        <div className="order-10 space-y-2 pt-3">
+                        <details className="order-11 border-t pt-3">
+                          <summary className="cursor-pointer text-sm font-semibold">Archive</summary>
+                          <section className="grid grid-cols-2 gap-2 pt-3">
+                            {ARCHIVE_PRICING_FIELDS.map(({ key, label }) => (
+                              <label key={key} className="space-y-1 text-xs">
+                                <span>{label}</span>
+                                <Input
+                                  aria-label={`${label} price`}
+                                  type="number"
+                                  min={-1}
+                                  step={1}
+                                  value={pointPricing.archive[key]}
+                                  onChange={(event) => updateArchivePrice(key, event.target.valueAsNumber)}
+                                  className="[appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                                />
+                              </label>
+                            ))}
+                          </section>
+                        </details>
+
+                        <div className="order-12 space-y-2 pt-3">
                           <Button type="button" className="w-full" onClick={() => void savePointPricing(true)} disabled={pricingSaving || pricingLoading}>
                             {pricingSaving ? "Saving..." : "Save"}
                           </Button>
@@ -11412,6 +11423,7 @@ if (!username) {
               "vip",
               "mod",
               "moderator",
+              "vip moderator",
               "admin",
               "administrator",
             ].includes(currentRank.toLowerCase())
@@ -11422,7 +11434,7 @@ if (!username) {
                 (!msg.system && canDeleteOwnMessage && (
                   msg.user.toLowerCase() === username.toLowerCase() ||
                   (
-                    ["mod", "moderator"].includes(currentRank.toLowerCase()) &&
+                    ["mod", "moderator", "vip moderator"].includes(currentRank.toLowerCase()) &&
                     ["user", "vip"].includes((msg.rank ?? "").toLowerCase())
                   )
                 ))

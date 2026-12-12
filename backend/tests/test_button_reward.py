@@ -340,6 +340,22 @@ class ButtonRewardTests(unittest.TestCase):
         self.assertFalse(profile["capabilities"]["admin_console"])
         self.assertEqual(result["usage_costs"]["normalmeme"], 3)
 
+    def test_vip_moderator_can_receive_special_moderator_rank(self):
+        vip_moderator = self.user_document(self.moderator)
+        vip_moderator["rank"] = "VIP Moderator"
+        vip_moderator.pop("rank_id", None)
+        self.users.documents = [
+            vip_moderator if user["_id"] == vip_moderator["_id"] else user
+            for user in self.users.documents
+        ]
+        result, status = routes.press_point_shop_button(
+            vip_moderator,
+            "a80b2b3c-91b5-4eab-bb7c-c0e52ddf8a78",
+            self.socketio,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(result["rank"], "Greawerling Moderator")
+
     def test_admin_and_existing_special_rank_are_rejected_without_charge(self):
         admin_result, admin_status = routes.press_point_shop_button(
             self.admin,

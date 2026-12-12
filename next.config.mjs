@@ -19,6 +19,10 @@ const nextConfig = {
     return {
       beforeFiles: [
         {
+          source: '/archive/:kind/download',
+          destination: `${backendUrl}/archive/:kind/download`,
+        },
+        {
           source: '/img/meme/normalmeme/normalmeme-template.avif',
           destination: '/img/meme/imagememe/imagememe-template-placeholder.png',
         },

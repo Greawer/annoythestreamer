@@ -176,6 +176,20 @@ class ChatMessageDeletionTests(unittest.TestCase):
                 self.assertEqual(result["status"], "error")
                 self.chat.update_one.assert_not_called()
 
+    def test_vip_moderator_has_moderator_chat_deletion_permissions(self):
+        for owner_rank, system, same_owner, expected in (
+            ("VIP Moderator", False, True, "ok"),
+            ("User", False, False, "ok"),
+            ("VIP", False, False, "ok"),
+            ("Moderator", False, False, "error"),
+            ("User", True, False, "error"),
+        ):
+            with self.subTest(owner_rank=owner_rank, system=system, same_owner=same_owner):
+                result, _events, _actor, _owner, _message = self._delete(
+                    "VIP Moderator", owner_rank, system=system, same_owner=same_owner,
+                )
+                self.assertEqual(result["status"], expected)
+
     def test_admin_can_delete_system_messages(self):
         result, events, _actor, _owner, message = self._delete(
             "Admin",

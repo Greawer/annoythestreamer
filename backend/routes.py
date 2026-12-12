@@ -1,11 +1,12 @@
-from flask import request, jsonify, send_from_directory, session, Response
+from flask import request, jsonify, send_file, send_from_directory, session, Response, redirect
 from functools import wraps
+from archive_gallery import archive_files, open_archive_file, open_archive_thumbnail, remove_archive_files, stream_archive_zip
 from threading import Lock
 from flask_socketio import SocketIO, join_room
 from bson.json_util import dumps
 from bson import BSON, ObjectId
 from pymongo import ReturnDocument
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from werkzeug.security import check_password_hash, generate_password_hash
 from client import (
     colfacememe,
@@ -70,6 +71,7 @@ from imagememe_files import (
     read_historical_imagememe_source,
     remove_active_imagememe_image,
     store_imagememe_archive_image,
+    store_archive_thumbnail,
     store_imagememe_base_image,
     store_historical_imagememe_source,
     store_facememe_archive_image,
@@ -78,6 +80,7 @@ from imagememe_files import (
 from datetime import datetime, timedelta, timezone
 import math
 import os
+import errno
 import logging
 import re
 import uuid
@@ -102,6 +105,16 @@ import warnings
 logging.basicConfig(level=logging.WARNING)
 logger = logging.getLogger(__name__)
 
+_meme_archive_lock = Lock()
+
+
+def _serialize_meme_archive(handler):
+    @wraps(handler)
+    def wrapped(*args, **kwargs):
+        with _meme_archive_lock:
+            return handler(*args, **kwargs)
+    return wrapped
+
 
 def _format_points(value, signed=False):
     formatted = f'{value:+,}' if signed else f'{value:,}'
@@ -116,6 +129,12 @@ ACTION_COSTS = {
     'tts': 5,
 }
 MAX_POINT_PRICE = 9_007_199_254_740_991
+ARCHIVE_KINDS = ('facememe', 'imagememe')
+ARCHIVE_PURCHASES = {
+    f'{kind}_{feature}'
+    for kind in ARCHIVE_KINDS
+    for feature in ('access', 'download')
+}
 DEFAULT_INITIAL_ACCOUNT_POINTS = 1000
 MAX_INITIAL_ACCOUNT_POINTS = MAX_POINT_PRICE
 DEFAULT_STREAM_POINTS = 100
@@ -163,6 +182,12 @@ OBS_DURATION_CATEGORIES = {
 }
 DEFAULT_POINT_PRICING = {
     'send_your_chaos': dict(ACTION_COSTS),
+    'archive': {
+        'facememe_access': 0,
+        'imagememe_access': 0,
+        'facememe_download': 0,
+        'imagememe_download': 0,
+    },
     'catalog': {
         'emoji': {'default': 100, 'categories': {}, 'items': {}},
         'theme': {'default': 10_000, 'categories': {}, 'items': {}},
@@ -504,21 +529,55 @@ def _historical_imagememe_source_id(action):
     return hashlib.sha256(BSON.encode({'value': source_id})).hexdigest()
 
 
+def imagememe_base_names(action):
+    source_id = _historical_imagememe_source_id(action)
+    request_id = normalize_request_id(action.get('request_id'))
+    request_hex = (
+        uuid.UUID(request_id).hex if request_id else
+        uuid.uuid5(uuid.NAMESPACE_URL, f'ats-historical-normalmeme:{action["_id"]}').hex
+    )
+    names = {
+        f'{stem}.{extension}'
+        for stem in (source_id, request_hex)
+        for extension in ('jpg', 'png', 'gif', 'webp', 'bmp', 'avif', 'svg')
+    }
+    for field in ('image', 'normalmeme_archive_image'):
+        value = action.get(field)
+        if not isinstance(value, str) or value.startswith('data:'):
+            continue
+        path = urllib.parse.unquote(urllib.parse.urlsplit(value).path).lstrip('/')
+        if path.startswith('static/'):
+            path = path[len('static/'):]
+        path = normalize_imagememe_public_path(path)
+        prefix = 'img/meme/imagememe/base/'
+        if path.startswith(prefix):
+            name = path[len(prefix):]
+            if re.fullmatch(r'[A-Za-z0-9_-]+\.(?:jpg|png|gif|webp|bmp|avif|svg)', name, re.IGNORECASE):
+                names.add(name)
+    return names
+
+
 def _imagememe_archive_filename(action):
     timestamp = action.get('timestamp')
     if not isinstance(timestamp, datetime):
         raise ValueError('A valid meme timestamp is required')
+    if timestamp.tzinfo is not None:
+        timestamp = timestamp.astimezone(timezone.utc).replace(tzinfo=None)
     return f'{timestamp.isoformat(timespec="milliseconds").replace(":", "_")}.png'
 
 
-def _timestamped_meme_archive_filename(action, kind, archive_dir, record=None, suffix=''):
+def _timestamped_meme_archive_filename(action, kind, archive_dir, record=None, suffix='', expected_content=None):
     timestamp = _imagememe_archive_filename(action)[:-4]
-    base_filename = f'{timestamp}{suffix}.png'
+    action_id = action['_id']
+    if isinstance(action_id, ObjectId):
+        source_id = f'o{action_id}'
+    else:
+        source_id = f'h{hashlib.sha256(BSON.encode({"value": action_id})).hexdigest()}'
+    base_filename = f'{timestamp}_{source_id}{suffix}.png'
     owner = colmemearchives.find_one({
         'filename': base_filename,
         'kind': kind,
     })
-    action_id = action['_id']
     record_matches = (
         record
         and record.get('filename') == base_filename
@@ -527,6 +586,7 @@ def _timestamped_meme_archive_filename(action, kind, archive_dir, record=None, s
     path_occupied = os.path.lexists(os.path.join(archive_dir, base_filename))
     owner_matches = owner and owner.get('source_action_id') in (None, action_id)
     invalid_existing = False
+    content_matches = False
     if path_occupied:
         encoder = (
             encode_facememe_archive
@@ -534,37 +594,14 @@ def _timestamped_meme_archive_filename(action, kind, archive_dir, record=None, s
             else encode_imagememe_archive
         )
         try:
-            _read_backfill_archive(os.path.join(archive_dir, base_filename), encoder)
+            existing_content = _read_backfill_archive(os.path.join(archive_dir, base_filename), encoder)
+            content_matches = expected_content is not None and existing_content == expected_content
         except InvalidArchiveImageError:
             invalid_existing = True
-    if (
-        invalid_existing
-        or (owner and not owner_matches)
-        or (path_occupied and not record_matches and not owner_matches)
+    if invalid_existing or (owner and not owner_matches) or (
+        path_occupied and not record_matches and not owner_matches and not content_matches
     ):
-        source_id = _historical_imagememe_source_id(action)
-        base_filename = f'{timestamp}_{source_id}{suffix}.png'
-        owner = colmemearchives.find_one({
-            'filename': base_filename,
-            'kind': kind,
-        })
-        record_matches = (
-            record
-            and record.get('filename') == base_filename
-            and record.get('source_action_id') in (None, action_id)
-        )
-        path_occupied = os.path.lexists(os.path.join(archive_dir, base_filename))
-        owner_matches = owner and owner.get('source_action_id') in (None, action_id)
-        invalid_existing = False
-        if path_occupied:
-            try:
-                _read_backfill_archive(os.path.join(archive_dir, base_filename), encoder)
-            except InvalidArchiveImageError:
-                invalid_existing = True
-        if (owner and not owner_matches) or (
-            path_occupied and not record_matches and not owner_matches
-        ) or invalid_existing:
-            raise ValueError('A timestamp archive filename is already in use')
+        raise ValueError('A timestamp archive filename is already in use')
     return base_filename
 
 
@@ -663,14 +700,7 @@ def _imagememe_archive_image_for_action(action, archive_id, record, filename):
     legacy_filename = f'{archive_id}.png'
     candidates = []
     if previous_filename:
-        if (
-            previous_filename != legacy_filename
-            and not re.fullmatch(
-                r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}_[0-9]{2}_[0-9]{2}(?:\.[0-9]{1,6})?(?:[+-][0-9]{2}_[0-9]{2})?\.png',
-                previous_filename,
-            )
-        ):
-            raise ValueError('An existing archive record has a conflicting filename')
+        _archive_record_path(IMAGEMEME_ARCHIVE_DIR, previous_filename)
         candidates.append(previous_filename)
     if legacy_filename not in candidates and legacy_filename != filename:
         candidates.append(legacy_filename)
@@ -1000,7 +1030,7 @@ def validate_point_pricing(value):
     if not isinstance(value, dict):
         raise ValueError('Pricing must be an object')
     required_sections = {'send_your_chaos', 'catalog', 'proposal_rewards'}
-    if not required_sections.issubset(value) or set(value) - required_sections - {'asset_limits', 'obs_rewards'}:
+    if not required_sections.issubset(value) or set(value) - required_sections - {'asset_limits', 'obs_rewards', 'archive'}:
         raise ValueError('Pricing must include Annoy the Streamer, catalog, and proposal reward settings')
 
     chaos = value['send_your_chaos']
@@ -1009,6 +1039,13 @@ def validate_point_pricing(value):
     normalized_chaos = {
         action: validate_price(chaos[action], f'{action} price')
         for action in ACTION_COSTS
+    }
+    archive = value.get('archive', DEFAULT_POINT_PRICING['archive'])
+    if not isinstance(archive, dict) or set(archive) != set(DEFAULT_POINT_PRICING['archive']):
+        raise ValueError('Archive pricing must include all four access and download prices')
+    normalized_archive = {
+        key: validate_price(price, f'Archive {key} price')
+        for key, price in archive.items()
     }
 
     catalog = copy.deepcopy(value['catalog'])
@@ -1279,6 +1316,7 @@ def validate_point_pricing(value):
 
     return {
         'send_your_chaos': normalized_chaos,
+        'archive': normalized_archive,
         'catalog': normalized_catalog,
         'proposal_rewards': normalized_proposals,
         'asset_limits': normalized_limits,
@@ -1321,6 +1359,7 @@ def load_point_pricing():
     if document is None:
         return copy.deepcopy(DEFAULT_POINT_PRICING)
     pricing = document.get('pricing')
+    legacy_missing_archive = isinstance(pricing, dict) and 'archive' not in pricing
     legacy_missing_theme = (
         isinstance(pricing, dict)
         and isinstance(pricing.get('catalog'), dict)
@@ -1399,6 +1438,11 @@ def load_point_pricing():
         logger.error('Stored point pricing is invalid: %s', error)
         raise ValueError('Stored point pricing is invalid; an administrator must correct it') from error
     if isinstance(pricing, dict):
+        if legacy_missing_archive:
+            colpricing.update_one(
+                {'_id': POINT_PRICING_ID, 'pricing.archive': {'$exists': False}},
+                {'$set': {'pricing.archive': normalized['archive']}},
+            )
         if legacy_missing_theme:
             colpricing.update_one(
                 {'_id': POINT_PRICING_ID, 'pricing.catalog.theme': {'$exists': False}},
@@ -1561,7 +1605,7 @@ def resolve_running_meme_prices(item, pricing=None, account=None):
     return {
         'purchase_price': purchase_price,
         'use_price': use_price,
-        'effective_purchase_price': apply_capability_discount(purchase_price, capabilities),
+        'effective_purchase_price': purchase_price,
         'effective_use_price': apply_send_your_chaos_price(use_price, capabilities),
     }
 
@@ -2856,32 +2900,57 @@ def broadcast_proposed_asset(asset_type, asset, socketio):
         socketio.emit('chat_history', add_current_ranks(list(lastmessages)))
 
 
+def has_archive_entitlement(account, kind, feature='access'):
+    if kind not in ARCHIVE_KINDS or feature not in ('access', 'download'):
+        return False
+    if not isinstance(account, dict) or not isinstance(account.get('_id'), ObjectId):
+        return False
+    identity = {'user_id': account['_id'], 'asset_type': 'archive'}
+    if not colassetownership.find_one({**identity, 'asset_id': f'{kind}_access'}):
+        return False
+    return feature == 'access' or bool(
+        colassetownership.find_one({**identity, 'asset_id': f'{kind}_download'})
+    )
+
+
 def purchase_catalog_asset(account, asset_type, asset_id, request_id, expected_price=None, socketio=None):
     if not isinstance(account, dict) or not isinstance(account.get('_id'), ObjectId):
         return {'status': 'error', 'message': 'Login required'}, 401
-    if has_permission(account, 'admin_console'):
+    if asset_type != 'archive' and has_permission(account, 'admin_console'):
         return {'status': 'error', 'message': 'Admins already have access to all assets'}, 403
-    if asset_type not in {'sound', 'emoji', 'theme', 'running_meme'}:
+    if asset_type not in {'sound', 'emoji', 'theme', 'running_meme', 'archive'}:
         return {'status': 'error', 'message': 'Unsupported asset type'}, 400
     request_id = normalize_request_id(request_id)
     if not request_id:
         return {'status': 'error', 'message': 'A valid purchase request ID is required'}, 400
-    if expected_price is not None and (
+    if (asset_type == 'archive' and expected_price is None) or (expected_price is not None and (
         isinstance(expected_price, bool)
         or not isinstance(expected_price, int)
         or expected_price < 0
-    ):
+    )):
         return {'status': 'error', 'message': 'Expected price must be a non-negative whole number'}, 400
-    try:
-        asset_id = ObjectId(asset_id)
-    except Exception:
-        return {'status': 'error', 'message': 'Asset not found'}, 404
+    if asset_type == 'archive':
+        if not isinstance(asset_id, str) or asset_id not in ARCHIVE_PURCHASES:
+            return {'status': 'error', 'message': 'Archive purchase not found'}, 404
+        kind, feature = asset_id.rsplit('_', 1)
+        if feature == 'download' and not has_archive_entitlement(account, kind):
+            return {
+                'status': 'error',
+                'code': 'archive_access_required',
+                'message': 'Unlock this gallery before buying its download.',
+            }, 403
+        asset = None
+    else:
+        try:
+            asset_id = ObjectId(asset_id)
+        except Exception:
+            return {'status': 'error', 'message': 'Asset not found'}, 404
+        asset = asset_collection(asset_type).find_one({'_id': asset_id})
+        if not asset:
+            return {'status': 'error', 'message': 'Asset not found'}, 404
 
     user_id = account['_id']
     identity = {'user_id': user_id, 'asset_type': asset_type, 'asset_id': asset_id}
-    asset = asset_collection(asset_type).find_one({'_id': asset_id})
-    if not asset:
-        return {'status': 'error', 'message': 'Asset not found'}, 404
 
     request_purchase = colshoppurchases.find_one({
         'user_id': user_id,
@@ -2917,11 +2986,13 @@ def purchase_catalog_asset(account, asset_type, asset_id, request_id, expected_p
 
     if purchase and purchase.get('state') == 'completed':
         return _finish_catalog_purchase(purchase, account, socketio)
-    if purchase and purchase.get('state') in {'reserved', 'debited'}:
+    if purchase and purchase.get('state') in {'reserved', 'charging', 'debited'}:
         return _finish_catalog_purchase(purchase, account, socketio)
     try:
         pricing = load_point_pricing()
-        if asset_type == 'running_meme':
+        if asset_type == 'archive':
+            price = 0 if has_permission(account, 'admin_console') else pricing['archive'][asset_id]
+        elif asset_type == 'running_meme':
             asset_path = running_meme_asset_path(asset.get('filename'))
             uploaded_asset = colrunningmemeassets.find_one({
                 '_id': asset.get('asset_id'),
@@ -3489,7 +3560,7 @@ def press_point_shop_button(account, request_id, socketio=None):
     vip_role = roles_by_name.get('vip')
     moderator_role_ids = {
         roles_by_name[name]['_id']
-        for name in ('moderator', 'mod')
+        for name in ('moderator', 'mod', 'vip moderator')
         if name in roles_by_name
     }
     if role['_id'] in moderator_role_ids:
@@ -3605,12 +3676,13 @@ def seed_role_permissions():
     configured_ranks = (
         ('Greawerling', user_color, False),
         ('Greawerling Moderator', '#86cecb', True),
+        ('VIP Moderator', '#ababab', True),
     )
     for rank_name, color, staff in configured_ranks:
         role = find_role(rank_name)
         if role:
             updates = {'rank': rank_name, 'staff': staff}
-            if rank_name == 'Greawerling Moderator':
+            if rank_name in {'Greawerling Moderator', 'VIP Moderator'}:
                 updates['color'] = color
             elif not isinstance(role.get('color'), str):
                 updates['color'] = color
@@ -3650,7 +3722,7 @@ def seed_role_permissions():
             continue
         role_name = role['rank'].casefold()
         is_admin_role = role_name == 'admin'
-        is_moderator_role = role_name in {'mod', 'moderator', 'greawerling moderator'}
+        is_moderator_role = role_name in {'mod', 'moderator', 'vip moderator', 'greawerling moderator'}
         staff = is_admin_role or is_moderator_role
         colranks.update_one(
             {'_id': role['_id'], 'staff': {'$exists': False}},
@@ -3666,7 +3738,7 @@ def seed_role_permissions():
         ]
         for kind, names in {
             'admin': {'admin'},
-            'moderator': {'mod', 'moderator', 'greawerling moderator'},
+            'moderator': {'mod', 'moderator', 'vip moderator', 'greawerling moderator'},
             'vip': {'vip'},
             'user': {'user'},
         }.items()
@@ -3683,9 +3755,10 @@ def seed_role_permissions():
             continue
         role_name = role['rank'].casefold()
         is_admin_role = role_name == 'admin'
-        is_moderator_role = role_name in {'mod', 'moderator', 'greawerling moderator'}
+        is_moderator_role = role_name in {'mod', 'moderator', 'vip moderator', 'greawerling moderator'}
         is_special_discount_role = role_name in {
             'vip',
+            'vip moderator',
             'greawerling',
             'greawerling moderator',
         }
@@ -3727,6 +3800,18 @@ def seed_role_permissions():
                     'capabilities.edit_staff_role_ids': admin_editable_staff_role_ids,
                 }},
             )
+            vip_moderator_ids = [
+                candidate['_id'] for candidate in roles
+                if isinstance(candidate.get('rank'), str)
+                and candidate['rank'].casefold() == 'vip moderator'
+            ]
+            if vip_moderator_ids:
+                colpermissions.update_one(
+                    {'rank_id': role['_id']},
+                    {'$addToSet': {
+                        'capabilities.timeout_staff_role_ids': {'$each': vip_moderator_ids},
+                    }},
+                )
         colpermissions.update_one(
             {
                 'rank_id': role['_id'],
@@ -3915,6 +4000,15 @@ def accept_paid_action(
         }, 200
 
     if existing is None:
+        if document.get('action_type') in {'normalmeme', 'facemememe'}:
+            transaction_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"paid-action:{user_id}:{request_id}"))
+            transaction = colpointtransactions.find_one({'user_id': user_id, 'request_id': transaction_id})
+            if transaction and transaction.get('action_type') == document['action_type']:
+                return {
+                    'status': 'error',
+                    'code': 'action_already_processed',
+                    'message': 'This meme request was already processed. Submit a new request.',
+                }, 409
         cost = get_paid_action_cost(
             document['action_type'],
             account,
@@ -4859,6 +4953,7 @@ def registersocketiohandlers(socketio: SocketIO):
                 'vip',
                 'mod',
                 'moderator',
+                'vip moderator',
                 'admin',
                 'administrator',
             }
@@ -4866,7 +4961,7 @@ def registersocketiohandlers(socketio: SocketIO):
                 isinstance(message_username, str)
                 and message_username.casefold() == actor_username.casefold()
             )
-            if not can_delete and actor_rank in {'mod', 'moderator'}:
+            if not can_delete and actor_rank in {'mod', 'moderator', 'vip moderator'}:
                 message_owner = colusers.find_one({'username': message_username})
                 owner_rank = get_user_rank(message_owner, default='').casefold() if message_owner else ''
                 can_delete = owner_rank in {'user', 'vip'}
@@ -7081,6 +7176,289 @@ def latest_chat_bet_settlement():
 
 
 def registerroutes(app, socketio: SocketIO):
+    archive_dirs = {
+        'imagememe': IMAGEMEME_ARCHIVE_DIR,
+        'facememe': FACEMEME_ARCHIVE_DIR,
+    }
+
+    @app.before_request
+    def protect_archive_images():
+        path = request.path.lstrip('/')
+        if path.startswith('static/'):
+            path = path[len('static/'):]
+        path = normalize_imagememe_public_path(path)
+        for kind in ARCHIVE_KINDS:
+            if not path.startswith(f'img/meme/{kind}/archive/'):
+                continue
+            account = get_session_user()
+            if not account:
+                return jsonify({'message': 'Login required'}), 401, {'Cache-Control': 'private, no-store'}
+            if not has_archive_entitlement(account, kind):
+                return jsonify({'message': 'Archive access required'}), 403, {'Cache-Control': 'private, no-store'}
+            # Archive assets are never cached by shared proxies or browsers.
+            request.environ['ats.private_archive'] = True
+            break
+
+    @app.after_request
+    def prevent_archive_cache(response):
+        if request.environ.get('ats.private_archive') or request.path.startswith('/archive/'):
+            response.headers['Cache-Control'] = 'private, no-store'
+            response.headers['Vary'] = 'Cookie'
+        return response
+
+    @app.route('/archive/status')
+    @require_login
+    def archive_status():
+        account = get_session_user()
+        try:
+            pending = account.get('pending_point_operation')
+            prefix = 'shop-purchase:'
+            if isinstance(pending, str) and pending.startswith(prefix):
+                purchase_id = pending[len(prefix):]
+                if ObjectId.is_valid(purchase_id):
+                    purchase = colshoppurchases.find_one({
+                        '_id': ObjectId(purchase_id),
+                        'user_id': account['_id'],
+                        'asset_type': 'archive',
+                    })
+                    if purchase:
+                        result, status = _finish_catalog_purchase(purchase, account, socketio)
+                        if status != 200:
+                            return jsonify({'message': result.get('message', 'Archive purchase is still being finalized.')}), status
+            prices = load_point_pricing()['archive']
+            admin = has_permission(account, 'admin_console')
+            sections = {
+                kind: {
+                    'access': has_archive_entitlement(account, kind),
+                    'download': has_archive_entitlement(account, kind, 'download'),
+                    'access_price': 0 if admin else prices[f'{kind}_access'],
+                    'download_price': 0 if admin else prices[f'{kind}_download'],
+                }
+                for kind in ARCHIVE_KINDS
+            }
+        except (ValueError, PyMongoError):
+            logger.exception('Could not load archive purchase status')
+            return jsonify({'message': 'Could not load archive prices and access.'}), 503
+        response = jsonify({'sections': sections})
+        response.headers['Cache-Control'] = 'private, no-store'
+        return response
+
+    @app.route('/archive/purchase', methods=['POST'])
+    @require_login
+    def archive_purchase():
+        account = get_session_user()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or 'expected_price' not in data:
+            return jsonify({'status': 'error', 'message': 'Purchase and expected price are required.'}), 400
+        try:
+            result, status = purchase_catalog_asset(
+                account, 'archive', data.get('asset_id'),
+                data.get('request_id'), data.get('expected_price'), socketio,
+            )
+        except (ValueError, PyMongoError):
+            logger.exception('Archive purchase could not be completed')
+            return jsonify({
+                'status': 'error',
+                'message': 'Purchase could not be confirmed; retry it shortly.',
+            }), 503
+        return jsonify(result), status
+
+    @app.route('/archive/<kind>/files')
+    @require_login
+    def list_archive_files(kind):
+        directory = archive_dirs.get(kind)
+        if directory is None:
+            return jsonify({'message': 'Unknown archive'}), 404
+        if not has_archive_entitlement(get_session_user(), kind):
+            return jsonify({'message': 'Archive access required'}), 403
+        try:
+            names = archive_files(directory, kind)
+        except OSError:
+            logger.exception('Could not list %s archive', kind)
+            return jsonify({'message': 'Could not load archive'}), 500
+        response = jsonify({'files': names})
+        response.headers['Cache-Control'] = 'private, no-store'
+        return response
+
+    @app.route('/archive/<kind>/files/<name>', methods=['DELETE'])
+    @require_login
+    @_serialize_meme_archive
+    def delete_archive_file(kind, name):
+        user = get_session_user()
+        if not user or not has_permission(user, 'admin_console'):
+            return jsonify({'message': 'Admin permission required'}), 403
+        directory = archive_dirs.get(kind)
+        if (
+            directory is None or not name or os.path.basename(name) != name
+            or not name.endswith('.png')
+            or (kind == 'facememe' and not name.endswith('_face.png'))
+        ):
+            return jsonify({'message': 'Archive image not found'}), 404
+        archive_kind = 'normalmeme' if kind == 'imagememe' else 'facememe_face'
+        collection = colimagememe if kind == 'imagememe' else colfacememe
+        try:
+            matches = list(colmemearchives.find({'kind': archive_kind, 'filename': name}).limit(2))
+            if len(matches) > 1:
+                raise ValueError('Multiple archive records refer to this image')
+            record = matches[0] if matches else None
+            records = [record] if record else []
+            names = [name]
+            source_id = None
+            action = None
+            base_names = []
+            if record:
+                source_id = record.get('source_action_id')
+                if source_id is None:
+                    raise ValueError('The archive record has no source action')
+                same_source = list(colmemearchives.find({
+                    'kind': archive_kind, 'source_action_id': source_id,
+                }).limit(2))
+                if len(same_source) != 1 or same_source[0]['_id'] != record['_id']:
+                    raise ValueError('Multiple archive records refer to this action')
+                action = collection.find_one({'_id': source_id})
+                action_kind = 'normalmeme' if kind == 'imagememe' else 'facemememe'
+                if action and action.get('action_type') not in (None, action_kind):
+                    raise ValueError('The archive source action has the wrong type')
+                if action and action.get('charged') and action.get('point_cost', 0) > 0:
+                    user_id = action.get('user_id')
+                    request_id = action.get('request_id')
+                    if not user_id or not request_id:
+                        raise ValueError('The paid meme action has incomplete accounting information')
+                    transaction_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"paid-action:{user_id}:{request_id}"))
+                    transaction = colpointtransactions.find_one({'user_id': user_id, 'request_id': transaction_id})
+                    if not transaction or transaction.get('action_type') != action.get('action_type'):
+                        raise ValueError('The paid meme action has no matching transaction')
+            if kind == 'imagememe':
+                if not record:
+                    raise ValueError('The archive image has no source record; its base cannot be identified safely')
+                stored_names = record.get('deletion_base_names')
+                if stored_names is None:
+                    if not action:
+                        raise ValueError('The archive source action is missing; its base cannot be identified safely')
+                    stored_names = sorted(imagememe_base_names(action))
+                    result = colmemearchives.update_one(
+                        {'_id': record['_id'], 'deletion_base_names': {'$exists': False}},
+                        {'$set': {'deletion_base_names': stored_names}},
+                    )
+                    if result.matched_count != 1:
+                        raise ValueError('The archive deletion changed; retry it')
+                if (
+                    not isinstance(stored_names, list)
+                    or any(
+                        not isinstance(base_name, str)
+                        or not re.fullmatch(
+                            r'[A-Za-z0-9_-]+\.(?:jpg|png|gif|webp|bmp|avif|svg)',
+                            base_name, re.IGNORECASE,
+                        )
+                        for base_name in stored_names
+                    )
+                ):
+                    raise ValueError('The archive deletion has invalid base filenames')
+                shared_names = set()
+                for other_action in colimagememe.find(
+                    {}, {'_id': 1, 'request_id': 1, 'image': 1, 'normalmeme_archive_image': 1},
+                ):
+                    if other_action.get('_id') != source_id:
+                        shared_names.update(imagememe_base_names(other_action))
+                base_names = [base_name for base_name in stored_names if base_name not in shared_names]
+            if kind == 'facememe':
+                transparent_name = name[:-len('_face.png')] + '.png'
+                if record:
+                    related_matches = list(colmemearchives.find({
+                        'kind': 'facememe_transparent',
+                        'source_action_id': source_id,
+                    }).limit(2))
+                    if len(related_matches) > 1:
+                        raise ValueError('Multiple Face Meme records refer to this action')
+                    related = related_matches[0] if related_matches else None
+                    if related:
+                        if (
+                            record.get('related_archive_id') not in (None, related['_id'])
+                            or related.get('related_archive_id') not in (None, record['_id'])
+                        ):
+                            raise ValueError('The Face Meme archive records do not match')
+                        transparent_name = related.get('filename')
+                        if (
+                            not isinstance(transparent_name, str)
+                            or not transparent_name.endswith('.png')
+                            or transparent_name == name
+                        ):
+                            raise ValueError('The Face Meme archive record has an invalid filename')
+                        records.insert(0, related)
+                names.append(transparent_name)
+            removed = remove_archive_files(
+                directory, names, name,
+                base_dir=IMAGEMEME_BASE_DIR if kind == 'imagememe' else None,
+                base_names=base_names,
+            )
+            if not removed and not record:
+                return jsonify({'message': 'Archive image not found'}), 404
+            if source_id is not None:
+                collection.delete_one({'_id': source_id})
+            for archive_record in records:
+                colmemearchives.delete_one({'_id': archive_record['_id']})
+        except ValueError as error:
+            logger.warning('Cannot delete %s archive image: %s', kind, error)
+            return jsonify({'message': str(error)}), 409
+        except (OSError, PyMongoError):
+            logger.exception('Could not delete %s archive image', kind)
+            return jsonify({'message': 'Could not completely delete the meme; retry the deletion.'}), 503
+        return jsonify({'status': 'ok'})
+
+    @app.route('/archive/<kind>/thumbnail/<name>')
+    @require_login
+    def serve_archive_thumbnail(kind, name):
+        directory = archive_dirs.get(kind)
+        if directory is None or (kind == 'facememe' and not name.endswith('_face.png')):
+            return jsonify({'message': 'Thumbnail not found'}), 404
+        if not has_archive_entitlement(get_session_user(), kind):
+            return jsonify({'message': 'Archive access required'}), 403
+        try:
+            image = open_archive_thumbnail(directory, name)
+        except ValueError:
+            return jsonify({'message': 'Thumbnail not found'}), 404
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                return jsonify({'message': 'Thumbnail not found'}), 404
+            logger.exception('Could not read archive thumbnail')
+            return jsonify({'message': 'Could not load thumbnail'}), 500
+        response = send_file(image, mimetype='image/webp', download_name=name + '.webp')
+        response.headers['Cache-Control'] = 'private, no-store'
+        response.headers['Vary'] = 'Cookie'
+        return response
+
+    @app.route('/archive/<kind>/download')
+    def download_archive(kind):
+        directory = archive_dirs.get(kind)
+        if directory is None:
+            return jsonify({'message': 'Unknown archive'}), 404
+        account = get_session_user()
+        if not account:
+            return redirect('/?returnTo=%2Farchive')
+        if not has_archive_entitlement(account, kind, 'download'):
+            return redirect('/archive')
+        try:
+            names = archive_files(directory, kind)
+            for name in names:
+                with open_archive_file(directory, name):
+                    pass
+        except (OSError, ValueError):
+            logger.exception('Could not prepare %s archive download', kind)
+            return jsonify({'message': 'Could not prepare download'}), 500
+
+        def generate():
+            try:
+                yield from stream_archive_zip(directory, names)
+            except (OSError, ValueError):
+                logger.exception('Archive download failed while streaming: %s', kind)
+                raise
+
+        return Response(generate(), mimetype='application/zip', headers={
+            'Content-Disposition': f'attachment; filename="{kind}-archive.zip"',
+            'Cache-Control': 'private, no-store',
+            'X-Accel-Buffering': 'no',
+        })
+
     @app.route('/chat-events', methods=['GET', 'POST'])
     def chatevents():
         if request.method == 'GET':
@@ -7935,19 +8313,27 @@ def registerroutes(app, socketio: SocketIO):
         if not isinstance(announce_activity, bool):
             return jsonify({'message': 'announce_activity must be true or false'}), 400
         try:
-            pricing = validate_point_pricing(data.get('pricing'))
+            submitted_pricing = data.get('pricing')
+            pricing = validate_point_pricing(submitted_pricing)
         except ValueError as error:
             return jsonify({'message': str(error)}), 400
         try:
+            fields = {
+                'schema_version': 1,
+                'updated_at': datetime.now(timezone.utc),
+                **{
+                    f'pricing.{section}': section_pricing
+                    for section, section_pricing in pricing.items()
+                    if section != 'archive' or 'archive' in submitted_pricing
+                },
+            }
             colpricing.update_one(
                 {'_id': POINT_PRICING_ID},
-                {'$set': {
-                    'schema_version': 1,
-                    'pricing': pricing,
-                    'updated_at': datetime.now(timezone.utc),
-                }},
+                {'$set': fields},
                 upsert=True,
             )
+            if 'archive' not in submitted_pricing:
+                pricing = load_point_pricing()
             sync_theme_price_fields(pricing)
             sync_running_meme_price_fields(pricing)
         except Exception:
@@ -10783,6 +11169,7 @@ def registerroutes(app, socketio: SocketIO):
     @app.route('/normalmeme/archive', methods=['POST'])
     @app.route('/imagememe/archive', methods=['POST'])
     @require_login
+    @_serialize_meme_archive
     def archive_imagememe():
         user = get_session_user()
         request_id = normalize_request_id(request.form.get('request_id'))
@@ -10844,6 +11231,7 @@ def registerroutes(app, socketio: SocketIO):
                 filename,
             )
             if existing_image is not None and existing:
+                store_archive_thumbnail(existing_image, IMAGEMEME_ARCHIVE_DIR, filename)
                 return jsonify({
                     'status': 'ok',
                     'duplicate': True,
@@ -10857,38 +11245,31 @@ def registerroutes(app, socketio: SocketIO):
                     IMAGEMEME_ARCHIVE_DIR,
                     filename=filename,
                 )
+                existing_image = image_bytes
             if existing:
                 _set_imagememe_archive_filename(existing, filename)
-                return jsonify({
-                    'status': 'ok',
-                    'duplicate': True,
-                    'archive_id': archive_id,
-                    'name': archive_name,
-                })
-            colmemearchives.insert_one(record)
-        except DuplicateKeyError:
-            existing = colmemearchives.find_one({'_id': archive_id})
-            if existing and existing.get('filename') == filename:
-                return jsonify({
-                    'status': 'ok',
-                    'duplicate': True,
-                    'archive_id': archive_id,
-                    'name': archive_name,
-                })
-            logger.exception("Conflicting Image Meme archive record %s", archive_id)
-            return jsonify({'message': 'Image Meme archive identity conflicts'}), 409
+            else:
+                try:
+                    colmemearchives.insert_one(record)
+                except DuplicateKeyError:
+                    existing = colmemearchives.find_one({'_id': archive_id})
+                    if not existing or existing.get('filename') != filename:
+                        logger.exception("Conflicting Image Meme archive record %s", archive_id)
+                        return jsonify({'message': 'Image Meme archive identity conflicts'}), 409
+            store_archive_thumbnail(existing_image, IMAGEMEME_ARCHIVE_DIR, filename)
         except Exception:
             logger.exception("Could not save Image Meme archive %s", archive_id)
-            return jsonify({'message': 'Rendered Image Meme archive could not be saved'}), 503
+            return jsonify({'message': 'Rendered Image Meme archive or thumbnail could not be saved'}), 503
         return jsonify({
             'status': 'ok',
-            'duplicate': False,
+            'duplicate': existing is not None,
             'archive_id': archive_id,
             'name': archive_name,
-        }), 201
+        }), 200 if existing is not None else 201
 
     @app.route('/facememe/archive', methods=['POST'])
     @require_login
+    @_serialize_meme_archive
     def archive_facememe():
         user = get_session_user()
         request_id = normalize_request_id(request.form.get('request_id'))
@@ -10930,6 +11311,7 @@ def registerroutes(app, socketio: SocketIO):
                 'facememe_transparent',
                 FACEMEME_ARCHIVE_DIR,
                 transparent_record,
+                expected_content=submitted_transparent_bytes,
             )
             composite_filename = _timestamped_meme_archive_filename(
                 action,
@@ -10937,6 +11319,7 @@ def registerroutes(app, socketio: SocketIO):
                 FACEMEME_ARCHIVE_DIR,
                 composite_record,
                 suffix='_face',
+                expected_content=composite_bytes,
             )
             transparent_bytes, created_transparent = _read_or_migrate_archive(
                 os.path.join(FACEMEME_ARCHIVE_DIR, filename),
@@ -11058,10 +11441,11 @@ def registerroutes(app, socketio: SocketIO):
                 )
                 if updated.matched_count != 1:
                     raise RuntimeError('Facememe archive identity could not be completed')
+            store_archive_thumbnail(composite_bytes, FACEMEME_ARCHIVE_DIR, composite_filename)
         except Exception as error:
             logger.exception("Could not save Facememe archive %s", archive_id)
             return jsonify({
-                'message': f'Rendered Facememe archive could not be saved: '
+                'message': f'Rendered Facememe archive or thumbnail could not be saved: '
                 f'{_archive_failure_detail(error)}',
             }), 503
         duplicate = already_complete and not created_transparent and not created_composite
@@ -11076,6 +11460,7 @@ def registerroutes(app, socketio: SocketIO):
 
     @app.route('/admin/meme-archives/backfill/next')
     @require_login
+    @_serialize_meme_archive
     def next_meme_archive_backfill_item():
         if not get_admin_user('admin_console'):
             return jsonify({'message': 'Admin permission required'}), 403
@@ -11162,15 +11547,14 @@ def registerroutes(app, socketio: SocketIO):
                             if request_id:
                                 archive_record['source_request_id'] = request_id
                             _ensure_backfill_archive_records([archive_record])
+                            store_archive_thumbnail(existing_image, IMAGEMEME_ARCHIVE_DIR, filename)
                             skipped += 1
-                            if scanned >= scan_limit:
-                                return jsonify({
-                                    'item': None,
-                                    'cursor': last_cursor,
-                                    'skipped': skipped,
-                                    'done': False,
-                                })
-                            continue
+                            return jsonify({
+                                'item': None,
+                                'cursor': last_cursor,
+                                'skipped': skipped,
+                                'done': False,
+                            })
 
                         request_id = normalize_request_id(action.get('request_id'))
                         source_id = _historical_imagememe_source_id(action)
@@ -11365,8 +11749,14 @@ def registerroutes(app, socketio: SocketIO):
                         _migrate_archive_filename(transparent_record, transparent_name)
                         _migrate_archive_filename(composite_record, composite_name)
                         _ensure_backfill_archive_records(records)
+                        store_archive_thumbnail(composite_bytes, FACEMEME_ARCHIVE_DIR, composite_name)
                         skipped += 1
-                        continue
+                        return jsonify({
+                            'item': None,
+                            'cursor': last_cursor,
+                            'skipped': skipped,
+                            'done': False,
+                        })
 
                     request_id = normalize_request_id(action.get('request_id'))
                     partial_records = []
@@ -11449,6 +11839,7 @@ def registerroutes(app, socketio: SocketIO):
 
     @app.route('/admin/meme-archives/backfill/save', methods=['POST'])
     @require_login
+    @_serialize_meme_archive
     def save_meme_archive_backfill_item():
         if not get_admin_user('admin_console'):
             return jsonify({'message': 'Admin permission required'}), 403
@@ -11520,6 +11911,11 @@ def registerroutes(app, socketio: SocketIO):
                 if request_id:
                     archive_record['source_request_id'] = request_id
                 _ensure_backfill_archive_records([archive_record])
+                store_archive_thumbnail(
+                    existing_image if existing_image is not None else archive_bytes,
+                    IMAGEMEME_ARCHIVE_DIR,
+                    filename,
+                )
                 duplicate = existing_image is not None and record is not None
                 return jsonify({'status': 'ok', 'duplicate': duplicate}), 200 if duplicate else 201
             except ValueError as error:
@@ -11674,6 +12070,7 @@ def registerroutes(app, socketio: SocketIO):
                 )
                 if updated.matched_count != 1:
                     raise RuntimeError('Facememe archive identity could not be completed')
+            store_archive_thumbnail(composite_bytes, FACEMEME_ARCHIVE_DIR, composite_name)
             duplicate = (
                 existing_transparent is not None
                 and existing_composite is not None
@@ -11727,6 +12124,19 @@ def registerroutes(app, socketio: SocketIO):
     @app.route('/img/<path:filename>')
     def servepublicimage(filename):
         public_path = normalize_imagememe_public_path(f'img/{filename}')
+        for kind, directory in archive_dirs.items():
+            prefix = f'img/meme/{kind}/archive/'
+            if public_path.startswith(prefix):
+                try:
+                    image = open_archive_file(directory, public_path[len(prefix):])
+                except ValueError:
+                    return jsonify({'message': 'Image not found'}), 404
+                except OSError as error:
+                    if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                        return jsonify({'message': 'Image not found'}), 404
+                    logger.exception('Could not read archive image')
+                    return jsonify({'message': 'Could not load image'}), 500
+                return send_file(image, mimetype='image/png', download_name=os.path.basename(public_path))
         return send_from_directory(PUBLIC_DIR, public_path)
 
     @app.route('/sounds/<path:filename>')

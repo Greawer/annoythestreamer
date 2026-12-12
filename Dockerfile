@@ -23,7 +23,7 @@ ENV PORT=2137
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --legacy-peer-deps
 COPY --from=builder --chown=node:node /app/.next ./.next
-COPY --from=builder --chown=node:node /app/public ./public
+RUN mkdir -p /app/public && chown node:node /app/public
 COPY --from=builder --chown=node:node /app/server.mjs ./server.mjs
 COPY --from=builder --chown=node:node /app/next.config.mjs ./next.config.mjs
 

@@ -10,6 +10,9 @@ const app = next({ dev: development, hostname, port });
 const handleNext = app.getRequestHandler();
 const socketProxy = httpProxy.createProxyServer({ target: backend.origin, ws: true, changeOrigin: true });
 const themeApiProxy = httpProxy.createProxyServer({ target: backend.origin, changeOrigin: true });
+const archiveScanProxy = httpProxy.createProxyServer({
+  target: backend.origin, changeOrigin: true, proxyTimeout: 180000,
+});
 
 socketProxy.on('error', (error, _request, response) => {
   console.error('Socket.IO proxy error:', error.message);
@@ -33,6 +36,17 @@ themeApiProxy.on('error', (error, _request, response) => {
   }
 });
 
+archiveScanProxy.on('error', (error, _request, response) => {
+  console.error('Archive scan proxy error:', error.message);
+  if (!response) return;
+  if ('writeHead' in response) {
+    if (!response.headersSent) response.writeHead(502);
+    response.end('Archive scan backend unavailable');
+  } else {
+    response.destroy();
+  }
+});
+
 await app.prepare();
 
 const isSocketIoPath = (pathname) => pathname === '/socket.io' || pathname.startsWith('/socket.io/');
@@ -47,6 +61,11 @@ const server = http.createServer((request, response) => {
   if (isThemeApiPath(pathname)) {
     request.url = (request.url || '/').replace(/^\/api(?=\/)/, '');
     themeApiProxy.web(request, response);
+    return;
+  }
+  if (pathname === '/api/admin/meme-archives/backfill/next') {
+    request.url = (request.url || '/').replace(/^\/api(?=\/)/, '');
+    archiveScanProxy.web(request, response);
     return;
   }
   void handleNext(request, response);

@@ -103,6 +103,7 @@ class ModeratorPermissionTests(unittest.TestCase):
                 "Subscriber": False,
                 "Greawerling": False,
                 "Greawerling Moderator": True,
+                "VIP Moderator": True,
             },
         )
         self.assertTrue(routes.role_permissions(self.actor)["staff"])
@@ -201,9 +202,9 @@ class ModeratorPermissionTests(unittest.TestCase):
             or {"rank": query["rank"]}
         )
 
-        for actor_rank in ("Moderator", "Greawerling Moderator"):
+        for actor_rank in ("Moderator", "VIP Moderator", "Greawerling Moderator"):
             self.actor["rank"] = actor_rank
-            for rank in ("Subscriber", "Greawerling", "Greawerling Moderator", "Moderator", "Mod"):
+            for rank in ("Subscriber", "Greawerling", "Greawerling Moderator", "VIP Moderator", "Moderator", "Mod"):
                 self._set_target_rank("User")
                 with self.subTest(actor_rank=actor_rank, destination_rank=rank):
                     denied = self.client.post(
@@ -212,7 +213,7 @@ class ModeratorPermissionTests(unittest.TestCase):
                     )
                     self.assertEqual(denied.status_code, 403)
 
-            for source_rank in ("Greawerling", "Greawerling Moderator", "Subscriber", "Moderator", "Mod"):
+            for source_rank in ("Greawerling", "Greawerling Moderator", "Subscriber", "VIP Moderator", "Moderator", "Mod"):
                 self._set_target_rank(source_rank)
                 with self.subTest(actor_rank=actor_rank, source_rank=source_rank):
                     denied = self.client.post(
@@ -233,6 +234,23 @@ class ModeratorPermissionTests(unittest.TestCase):
                 json={"rank": "User"},
             )
             self.assertEqual(user.status_code, 200)
+
+    def test_vip_moderator_role_matches_moderator_and_seeding_is_idempotent(self):
+        roles_by_name = {role["rank"]: role for role in self.roles}
+        moderator = roles_by_name["Moderator"]
+        vip_moderator = roles_by_name["VIP Moderator"]
+        moderator_caps = self.permissions_by_id[moderator["_id"]]["capabilities"]
+        vip_caps = self.permissions_by_id[vip_moderator["_id"]]["capabilities"]
+        self.assertEqual(vip_moderator["color"], "#ababab")
+        self.assertEqual(vip_caps, {**moderator_caps, "discount_percent": 50})
+
+        admin_caps = self.permissions_by_id[roles_by_name["Admin"]["_id"]]["capabilities"]
+        admin_caps["timeout_staff_role_ids"].remove(vip_moderator["_id"])
+        routes.seed_role_permissions()
+        routes.seed_role_permissions()
+        self.assertEqual(sum(role["rank"] == "VIP Moderator" for role in self.roles), 1)
+        self.assertEqual(admin_caps["timeout_staff_role_ids"].count(vip_moderator["_id"]), 1)
+        self.assertIn(vip_moderator["_id"], admin_caps["edit_staff_role_ids"])
 
     def test_moderator_cannot_escalate_ranks_or_modify_self_or_staff(self):
         for rank in ("Mod", "admin"):

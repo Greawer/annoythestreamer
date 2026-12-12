@@ -62,6 +62,14 @@ def configure_role_permissions(routes, ranks, permissions):
                 for part in parts[:-1]:
                     target = target.setdefault(part, {})
                 target[parts[-1]] = value
+            for field, value in update.get("$addToSet", {}).items():
+                target = profile
+                parts = field.split(".")
+                for part in parts[:-1]:
+                    target = target[part]
+                for item in value["$each"]:
+                    if item not in target[parts[-1]]:
+                        target[parts[-1]].append(item)
         elif upsert:
             permissions_by_id[rank_id] = update["$setOnInsert"]
 

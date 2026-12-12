@@ -91,6 +91,9 @@ env/
 !/public/img/meme/facememe/archive/
 /public/img/meme/facememe/archive/*
 !/public/img/meme/facememe/archive/.gitkeep
+!/public/img/meme/facememe/archive/thumbnail/
+/public/img/meme/facememe/archive/thumbnail/*
+!/public/img/meme/facememe/archive/thumbnail/.gitkeep
 /public/img/meme/imagememe/*
 !/public/img/meme/imagememe/.gitkeep
 !/public/img/meme/imagememe/imagememe-template-placeholder.png
@@ -100,6 +103,9 @@ env/
 !/public/img/meme/imagememe/archive/
 /public/img/meme/imagememe/archive/*
 !/public/img/meme/imagememe/archive/.gitkeep
+!/public/img/meme/imagememe/archive/thumbnail/
+/public/img/meme/imagememe/archive/thumbnail/*
+!/public/img/meme/imagememe/archive/thumbnail/.gitkeep
 /public/sounds/button/*
 !/public/sounds/button/.gitkeep
 /public/sounds/jumpscare/*
