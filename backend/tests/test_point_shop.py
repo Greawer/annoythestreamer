@@ -14,8 +14,11 @@ from flask import Flask
 from pymongo.errors import DuplicateKeyError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_env  # noqa: F401  (must come before the backend imports)
+from memory_db import isolate_routes_collections
 import routes
-from backend.tests.permission_fixtures import configure_role_permissions
+from permission_fixtures import configure_role_permissions
 
 
 class MemoryCollection:
@@ -181,6 +184,7 @@ class MemoryTransactions:
 
 class PointShopTests(unittest.TestCase):
     def setUp(self):
+        isolate_routes_collections(self, routes)
         self.user_id = ObjectId()
         self.sound_id = ObjectId()
         self.other_sound_id = ObjectId()
@@ -246,7 +250,7 @@ class PointShopTests(unittest.TestCase):
         self.themes = MemoryAssetCollection([
             {
                 '_id': routes.STANDARD_THEME_ID,
-                'name': 'Greawerling',
+                'name': 'Streamerling',
                 'primary_color': '#f472b6',
                 'accent_color': '#ec4899',
                 'background_image_exists': False,
@@ -390,7 +394,7 @@ class PointShopTests(unittest.TestCase):
         self.assertEqual(sound_by_name['unavailable']['status'], 'unavailable')
         self.assertEqual(catalog['emoji'][0]['price'], 35)
         theme_by_name = {asset['name']: asset for asset in catalog['theme']}
-        self.assertEqual(theme_by_name['Greawerling']['status'], 'owned')
+        self.assertEqual(theme_by_name['Streamerling']['status'], 'owned')
         self.assertEqual(theme_by_name['Sample Theme']['price'], 10000)
         self.assertEqual(theme_by_name['Sample Theme']['status'], 'available')
         self.assertEqual(theme_by_name['Unavailable Theme']['status'], 'unavailable')

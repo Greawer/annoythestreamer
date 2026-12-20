@@ -13,6 +13,9 @@ from flask import Flask
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_env  # noqa: F401  (must come before the backend imports)
+from memory_db import isolate_routes_collections
 import routes
 
 
@@ -167,6 +170,7 @@ class SocketHandlerRegistry:
 
 class OBSRewardRouteTests(unittest.TestCase):
     def setUp(self):
+        isolate_routes_collections(self, routes)
         self.app = Flask(__name__)
         self.app.secret_key = 'test-only-secret'
         self.socketio = Mock()
@@ -195,6 +199,8 @@ class OBSRewardRouteTests(unittest.TestCase):
             patch.object(routes, 'obs_target_document', return_value=self.target),
             patch.object(routes, 'load_point_pricing', return_value=self.pricing),
             patch.object(routes, 'get_scene_item_state', return_value=({'scaleX': 1}, True)),
+            patch.object(routes, 'acquire_obs_effect_lock', return_value='test-lock'),
+            patch.object(routes, 'release_obs_effect_lock'),
             patch.object(routes, 'emit_chat_activity', return_value=True),
         ]
         for active_patch in self.patches:
@@ -209,12 +215,102 @@ class OBSRewardRouteTests(unittest.TestCase):
         with self.client.session_transaction() as session:
             session['user_id'] = str(self.account['_id'])
 
+    def test_selecting_camera_resets_old_effects_and_cancels_pending_camera_jobs(self):
+        self.login()
+        new_target = {'scene_name': 'Other', 'scene_item_id': 4, 'source_name': 'New Camera'}
+        self.settings.find_one.return_value = {
+            'target': self.target,
+            'baseline_transform': {'scaleX': 1},
+            'baseline_enabled': True,
+            'active_effects': [{'job_id': ObjectId()}],
+            'active_camera_filter': {'job_id': ObjectId(), 'target': self.target,
+                                     'baseline_filter': {'enabled': False, 'settings': {}}},
+        }
+        jobs = Mock()
+        jobs.find_one.return_value = None
+        order = Mock()
+        with (
+            patch.object(routes, 'get_admin_user', return_value=self.account),
+            patch.object(routes, 'list_camera_items', return_value=[{**new_target, 'input_kind': 'dshow_input'}]),
+            patch.object(routes, 'colobsrewardjobs', jobs),
+            patch.object(routes, 'set_scene_item_state', side_effect=order.restore),
+            patch.object(routes, 'get_camera_filter_state'),
+            patch.object(routes, 'reset_camera_filter', side_effect=order.reset_filter),
+        ):
+            response = self.client.put('/admin/obs/target', json=new_target)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['target'], new_target)
+        self.assertEqual([call[0] for call in order.mock_calls], ['restore', 'reset_filter'])
+        self.assertEqual(jobs.update_many.call_args.args[0], {
+            'action_type': {'$in': ['obs_reward', 'obs_camera_filter']},
+            'execution_state': 'pending',
+        })
+        self.assertEqual(jobs.update_many.call_args.args[1]['$set']['refund_status'], 'pending')
+        self.assertEqual(self.settings.update_one.call_args.args[1]['$set']['target'], new_target)
+
+    def test_camera_selection_keeps_old_target_if_reset_fails(self):
+        self.login()
+        new_target = {'scene_name': 'Other', 'scene_item_id': 4, 'source_name': 'New Camera'}
+        self.settings.find_one.return_value = {
+            'target': self.target,
+            'active_camera_filter': {'job_id': ObjectId(), 'target': self.target,
+                                     'baseline_filter': {'enabled': False, 'settings': {}}},
+        }
+        jobs = Mock()
+        jobs.find_one.return_value = None
+        with (
+            patch.object(routes, 'get_admin_user', return_value=self.account),
+            patch.object(routes, 'list_camera_items', return_value=[new_target]),
+            patch.object(routes, 'colobsrewardjobs', jobs),
+            patch.object(routes, 'get_camera_filter_state'),
+            patch.object(routes, 'reset_camera_filter', side_effect=routes.OBSRequestError('failure')),
+        ):
+            response = self.client.put('/admin/obs/target', json=new_target)
+
+        self.assertEqual(response.status_code, 503)
+        self.settings.update_one.assert_not_called()
+        jobs.update_many.assert_not_called()
+
+    def test_selecting_current_camera_does_not_reset_or_cancel(self):
+        self.login()
+        jobs = Mock()
+        with (
+            patch.object(routes, 'get_admin_user', return_value=self.account),
+            patch.object(routes, 'list_camera_items', return_value=[{**self.target, 'input_kind': 'dshow_input'}]),
+            patch.object(routes, 'colobsrewardjobs', jobs),
+            patch.object(routes, 'reset_camera_filter') as reset,
+        ):
+            response = self.client.put('/admin/obs/target', json=self.target)
+        self.assertEqual(response.status_code, 200)
+        reset.assert_not_called()
+        jobs.update_many.assert_not_called()
+
+    def test_selecting_camera_waits_only_for_processing_camera_jobs(self):
+        self.login()
+        new_target = {'scene_name': 'Other', 'scene_item_id': 4, 'source_name': 'New Camera'}
+        jobs = Mock()
+        jobs.find_one.return_value = {'execution_state': 'processing'}
+        with (
+            patch.object(routes, 'get_admin_user', return_value=self.account),
+            patch.object(routes, 'list_camera_items', return_value=[new_target]),
+            patch.object(routes, 'colobsrewardjobs', jobs),
+            patch.object(routes, 'reset_camera_filter') as reset,
+        ):
+            response = self.client.put('/admin/obs/target', json=new_target)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(jobs.find_one.call_args.args[0], {
+            'action_type': {'$in': ['obs_reward', 'obs_camera_filter']},
+            'execution_state': 'processing',
+        })
+        reset.assert_not_called()
+
     def test_catalog_uses_the_duration_for_each_camera_category(self):
         self.pricing['obs_rewards']['camera_effect_durations'] = {
             'zoom': -1, 'flip': 10, 'rotate': 20, 'power': 30, 'filter': 40,
         }
         asset_collection, ownership, running, videos = Mock(), Mock(), Mock(), Mock()
-        asset_collection.find.return_value.sort.return_value = []
+        asset_collection.find.return_value = []
         ownership.find.return_value = []
         running.find.return_value = []
         videos.find.return_value.sort.return_value = []
@@ -314,6 +410,22 @@ class OBSRewardRouteTests(unittest.TestCase):
         self.assertEqual(accept_action.call_args.args[3]['duration_seconds'], -1)
         routes.get_scene_item_state.assert_called_once_with(self.target)
         routes.emit_chat_activity.assert_not_called()
+
+    def test_camera_change_during_purchase_preflight_does_not_charge(self):
+        self.login()
+        changed_target = {'scene_name': 'Other', 'scene_item_id': 4, 'source_name': 'New Camera'}
+        with (
+            patch.object(routes, 'obs_target_document', side_effect=[self.target, changed_target]),
+            patch.object(routes, 'accept_paid_action') as accept,
+        ):
+            response = self.client.post('/shop/obs/reward', json={
+                'type': 'flip_horizontal',
+                'expected_price': 100,
+                'request_id': 'a92107f2-4c63-4e8e-9e90-0c1a8da42d0f',
+            })
+        self.assertEqual(response.status_code, 409)
+        accept.assert_not_called()
+        routes.release_obs_effect_lock.assert_called_once_with('test-lock')
 
     def test_send_your_chaos_obs_reward_uses_rank_discount(self):
         self.login()
@@ -693,18 +805,21 @@ class OBSRewardRouteTests(unittest.TestCase):
                 'name': 'PS3 Filter (Test)',
                 'settings': settings,
             })
-            updated_settings = {**settings, 'gamma': 1}
+            updated_settings = {**settings, 'gamma': 0.46, 'brightness': -0.0158, 'hue_shift': -31.23}
             second = self.client.post('/admin/obs/filter-presets', json={
                 'name': 'PS3 Filter (Test)',
                 'settings': updated_settings,
             })
+            reloaded = self.client.get('/admin/obs/filter-presets')
 
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
         self.assertEqual(second.get_json()['preset']['name'], 'PS3 Filter (Test)')
         self.assertEqual(len(presets.documents), 1)
         self.assertEqual(presets.documents[0]['name'], 'PS3 Filter (Test)')
-        self.assertEqual(presets.documents[0]['settings']['gamma'], 1.0)
+        self.assertEqual(presets.documents[0]['settings'], updated_settings)
+        saved = next(preset for preset in reloaded.get_json()['presets'] if preset['name'] == 'PS3 Filter (Test)')
+        self.assertEqual(saved['settings'], updated_settings)
         self.assertEqual(
             [call.args[1] for call in routes.emit_chat_activity.call_args_list],
             [
@@ -820,6 +935,7 @@ class OBSRewardJobTests(unittest.TestCase):
             patch.object(routes, 'acquire_obs_effect_lock', return_value='test-lock'),
             patch.object(routes, 'release_obs_effect_lock'),
             patch.object(routes, 'get_scene_item_state', return_value=({'scaleX': 1}, True)),
+            patch.object(routes, 'get_camera_filter_state'),
             patch.object(routes, 'load_point_pricing', return_value=routes.DEFAULT_POINT_PRICING),
         ]
         for active_patch in self.patches:
@@ -945,7 +1061,7 @@ class OBSRewardJobTests(unittest.TestCase):
         ):
             self.assertEqual(routes.reset_obs_camera_effects(), 'ok')
         restore.assert_called_once_with(self.job['target'], state['baseline_transform'], True)
-        reset_filter.assert_called_once_with(self.job['target'])
+        reset_filter.assert_called_once_with(self.job['target'], None)
         self.assertIn('active_effects', self.settings.update_one.call_args.args[1]['$unset'])
         self.assertEqual({call.args[0]['_id'] for call in self.jobs.update_one.call_args_list}, {effect_id, filter_id})
 
@@ -955,6 +1071,41 @@ class OBSRewardJobTests(unittest.TestCase):
             self.assertEqual(routes.reset_obs_camera_effects(), 'busy')
         restore.assert_not_called()
         reset_filter.assert_not_called()
+
+    def test_reset_checks_filters_before_changing_transform(self):
+        self.settings.find_one.return_value = {
+            'target': self.job['target'],
+            'baseline_transform': {'scaleX': 1},
+            'baseline_enabled': True,
+            'active_effects': [{'job_id': self.job['_id']}],
+            'active_camera_filter': {'job_id': ObjectId(), 'target': self.job['target']},
+        }
+        self.jobs.find_one.return_value = None
+        with (
+            patch.object(routes, 'get_camera_filter_state', side_effect=routes.OBSRequestError('missing')),
+            patch.object(routes, 'set_scene_item_state') as restore,
+            patch.object(routes, 'reset_camera_filter') as reset_filter,
+        ):
+            self.assertEqual(routes.reset_obs_camera_effects(), 'error')
+        restore.assert_not_called()
+        reset_filter.assert_not_called()
+        self.settings.update_one.assert_not_called()
+
+    def test_reset_does_not_expire_uncertain_jobs_with_pending_refunds(self):
+        self.settings.find_one.return_value = {
+            'target': self.job['target'],
+            'baseline_transform': {'scaleX': 1},
+            'baseline_enabled': True,
+            'active_effects': [{'job_id': self.job['_id']}],
+        }
+        self.jobs.find_one.return_value = None
+        with patch.object(routes, 'set_scene_item_state'), patch.object(routes, 'reset_camera_filter'):
+            self.assertEqual(routes.reset_obs_camera_effects(), 'ok')
+        query = self.jobs.update_one.call_args.args[0]
+        self.assertIn(
+            {'execution_state': 'uncertain', 'refund_status': {'$in': ['refunded', 'not_required']}},
+            query['$or'],
+        )
 
     def test_ambiguous_obs_failure_is_marked_uncertain_without_replay(self):
         with patch.object(
@@ -1035,6 +1186,7 @@ class OBSCameraFilterExpiryTests(unittest.TestCase):
             patch.object(routes, 'obs_target_document', return_value=job['target']),
             patch.object(routes, 'acquire_obs_effect_lock', return_value='lock-owner'),
             patch.object(routes, 'release_obs_effect_lock'),
+            patch.object(routes, 'get_camera_filter_state', return_value={'enabled': False, 'settings': {}}),
             patch.object(routes, 'set_camera_filter') as apply_filter,
         ):
             result = routes.process_obs_camera_filter_job(job['_id'])
@@ -1063,12 +1215,37 @@ class OBSCameraFilterExpiryTests(unittest.TestCase):
             patch.object(routes, 'obs_target_document', return_value=target),
             patch.object(routes, 'acquire_obs_effect_lock', return_value='lock-owner'),
             patch.object(routes, 'release_obs_effect_lock'),
+            patch.object(routes, 'get_camera_filter_state', return_value={'enabled': False, 'settings': {}}),
             patch.object(routes, 'set_camera_filter'),
         ):
             self.assertEqual(routes.process_obs_camera_filter_job(job['_id']), 'applied')
         active = settings.update_one.call_args.args[1]['$set']['active_camera_filter']
         self.assertIsNone(active['expires_at'])
         self.assertTrue(active['no_time_limit'])
+
+    def test_replacing_active_filter_preserves_original_baseline(self):
+        target = {'scene_name': 'Main', 'scene_item_id': 3, 'source_name': 'Camera'}
+        baseline = {'enabled': False, 'settings': {'gamma': 0.46, 'brightness': -0.0158}}
+        job = {'_id': ObjectId(), 'target': target, 'duration_seconds': 60,
+               'filter_settings': copy.deepcopy(routes.DEFAULT_OBS_FILTER_SETTINGS)}
+        jobs, settings = Mock(), Mock()
+        jobs.find_one_and_update.return_value = job
+        settings.find_one.return_value = {'active_camera_filter': {
+            'job_id': ObjectId(), 'target': target, 'baseline_filter': baseline,
+            'expires_at': datetime.now(timezone.utc) + timedelta(seconds=30),
+        }}
+        with (
+            patch.object(routes, 'colobsrewardjobs', jobs),
+            patch.object(routes, 'colsettings', settings),
+            patch.object(routes, 'obs_target_document', return_value=target),
+            patch.object(routes, 'acquire_obs_effect_lock', return_value='lock-owner'),
+            patch.object(routes, 'release_obs_effect_lock'),
+            patch.object(routes, 'get_camera_filter_state') as read_filter,
+            patch.object(routes, 'set_camera_filter'),
+        ):
+            self.assertEqual(routes.process_obs_camera_filter_job(job['_id']), 'applied')
+        self.assertEqual(settings.update_one.call_args.args[1]['$set']['active_camera_filter']['baseline_filter'], baseline)
+        read_filter.assert_not_called()
 
     def test_expired_filter_restores_default_and_marks_the_job_expired(self):
         job_id = ObjectId()
@@ -1102,7 +1279,7 @@ class OBSCameraFilterExpiryTests(unittest.TestCase):
             'scene_name': 'Main',
             'scene_item_id': 3,
             'source_name': 'Camera',
-        })
+        }, None)
         self.assertEqual(
             settings.update_one.call_args_list[0].args[1],
             {'$unset': {'active_camera_filter': ''}},
@@ -1140,13 +1317,247 @@ class OBSMediaRewardTests(unittest.TestCase):
         Image.new('RGB', (2, 2), 'red').save(buffer, format='PNG')
         return buffer.getvalue()
 
-    def test_admin_can_add_rename_and_remove_jumpscare_preset(self):
+    def test_jumpscare_presets_are_sorted_alphabetically(self):
+        presets = InMemoryJumpscarePresets()
+        presets.documents.extend([
+            {'name': 'zulu'},
+            {'name': 'Alpha'},
+            {'name': 'beta'},
+        ])
+        with (
+            patch.object(routes, 'colobsjumpscarepresets', presets),
+            patch.object(
+                routes, 'serialize_jumpscare_preset',
+                side_effect=lambda preset, obs_pricing=None: preset,
+            ),
+            patch.object(routes, 'load_point_pricing', return_value=routes.DEFAULT_POINT_PRICING),
+        ):
+            result = routes.load_jumpscare_presets()
+        self.assertEqual([item['name'] for item in result], ['Alpha', 'beta', 'zulu'])
+
+    def test_jumpscare_url_uses_extended_download_timeout(self):
+        content = self.make_png()
+        with patch.object(
+            routes, 'read_historical_imagememe_source',
+            return_value=(content, 'image/png', 'png'),
+        ) as download:
+            result, extension, _ = routes.read_jumpscare_photo(None, 'https://example.com/image.png')
+        self.assertEqual(result, content)
+        self.assertEqual(extension, 'png')
+        download.assert_called_once_with('https://example.com/image.png', routes.PUBLIC_DIR, timeout=30)
+
+    def pricing_state(self):
+        state = {'pricing': copy.deepcopy(routes.DEFAULT_POINT_PRICING)}
+
+        def save(pricing):
+            state['pricing'] = routes.validate_point_pricing(copy.deepcopy(pricing))
+            return state['pricing']
+
+        return state, (
+            patch.object(routes, 'load_point_pricing', side_effect=lambda: copy.deepcopy(state['pricing'])),
+            patch.object(routes, 'save_jumpscare_use_items', side_effect=save),
+        )
+
+    def test_jumpscare_hold_fade_and_use_price_per_item(self):
         self.login()
         presets = InMemoryJumpscarePresets()
+        state, (load_patch, save_patch) = self.pricing_state()
+        state['pricing']['obs_rewards']['jumpscare_hold_seconds'] = 4
+        state['pricing']['obs_rewards']['jumpscare_fade_seconds'] = 2
+        state['pricing']['obs_rewards']['prices']['jumpscare_preset'] = 1000
         with tempfile.TemporaryDirectory() as temporary_dir:
             public_dir = Path(temporary_dir, 'public')
             jumpscare_dir = public_dir / 'img' / 'jumpscare'
             with (
+                patch.object(routes, 'colusers', self.users),
+                patch.object(routes, 'colobsjumpscarepresets', presets),
+                patch.object(routes, 'get_admin_user', return_value=self.account),
+                patch.object(routes, 'PUBLIC_DIR', str(public_dir)),
+                patch.object(routes, 'JUMPSCARE_DIR', str(jumpscare_dir)),
+                patch.object(routes, 'emit_chat_activity'),
+                load_patch,
+                save_patch,
+            ):
+                blank = self.client.post('/admin/obs/jumpscare-presets', data={
+                    'name': 'Plain',
+                    'hold_seconds': '', 'fade_seconds': '', 'use_price': '',
+                    'file': (io.BytesIO(self.make_png()), 'photo.png'),
+                }, content_type='multipart/form-data')
+                self.assertEqual(blank.status_code, 201)
+                plain = blank.get_json()['preset']
+                self.assertEqual(
+                    (plain['hold_seconds'], plain['fade_seconds'], plain['use_price'], plain['use_price_exception']),
+                    (4, 2, 1000, False),
+                )
+                self.assertEqual(state['pricing']['obs_rewards']['jumpscare_use_items'], {})
+
+                added = self.client.post('/admin/obs/jumpscare-presets', data={
+                    'name': 'Long Gif',
+                    'hold_seconds': '10', 'fade_seconds': '5', 'use_price': '2500',
+                    'file': (io.BytesIO(self.make_png()), 'photo.png'),
+                }, content_type='multipart/form-data')
+                self.assertEqual(added.status_code, 201)
+                preset = added.get_json()['preset']
+                self.assertEqual(
+                    (preset['hold_seconds'], preset['fade_seconds'], preset['use_price'], preset['use_price_exception']),
+                    (10, 5, 2500, True),
+                )
+                self.assertEqual(
+                    state['pricing']['obs_rewards']['jumpscare_use_items'], {'longgif.png': 2500},
+                )
+
+                renamed = self.client.patch(
+                    '/admin/obs/jumpscare-presets/Long%20Gif',
+                    data={'name': 'Longer Gif', 'hold_seconds': '10', 'fade_seconds': '5'},
+                    content_type='multipart/form-data',
+                )
+                self.assertEqual(renamed.status_code, 200)
+                self.assertEqual(
+                    state['pricing']['obs_rewards']['jumpscare_use_items'], {'longergif.png': 2500},
+                )
+
+                changed = self.client.patch(
+                    '/admin/obs/jumpscare-presets/Longer%20Gif',
+                    data={'name': 'Longer Gif', 'hold_seconds': '', 'fade_seconds': '7', 'use_price': '300'},
+                    content_type='multipart/form-data',
+                )
+                self.assertEqual(changed.status_code, 200)
+                self.assertEqual(changed.get_json()['preset']['hold_seconds'], 4)
+                self.assertEqual(changed.get_json()['preset']['fade_seconds'], 7)
+                self.assertEqual(changed.get_json()['preset']['use_price'], 300)
+
+                invalid = self.client.patch(
+                    '/admin/obs/jumpscare-presets/Longer%20Gif',
+                    data={'name': 'Longer Gif', 'fade_seconds': '31'},
+                    content_type='multipart/form-data',
+                )
+                self.assertEqual(invalid.status_code, 400)
+
+                cleared = self.client.patch(
+                    '/admin/obs/jumpscare-presets/Longer%20Gif',
+                    data={'name': 'Longer Gif', 'use_price': ''},
+                    content_type='multipart/form-data',
+                )
+                self.assertEqual(cleared.status_code, 200)
+                self.assertEqual(cleared.get_json()['preset']['use_price'], 1000)
+                self.assertEqual(state['pricing']['obs_rewards']['jumpscare_use_items'], {})
+
+                self.client.patch(
+                    '/admin/obs/jumpscare-presets/Longer%20Gif',
+                    data={'name': 'Longer Gif', 'use_price': '99'},
+                    content_type='multipart/form-data',
+                )
+                removed = self.client.delete('/admin/obs/jumpscare-presets/Longer%20Gif')
+                self.assertEqual(removed.status_code, 200)
+                self.assertEqual(state['pricing']['obs_rewards']['jumpscare_use_items'], {})
+
+    def test_jumpscare_use_items_accept_legacy_pricing_and_reject_bad_prices(self):
+        legacy = copy.deepcopy(routes.DEFAULT_POINT_PRICING)
+        del legacy['obs_rewards']['jumpscare_use_items']
+        self.assertEqual(
+            routes.validate_point_pricing(legacy)['obs_rewards']['jumpscare_use_items'], {},
+        )
+        for bad in (-1, 1.5, True, '5'):
+            invalid = copy.deepcopy(routes.DEFAULT_POINT_PRICING)
+            invalid['obs_rewards']['jumpscare_use_items'] = {'thing.png': bad}
+            with self.assertRaises(ValueError):
+                routes.validate_point_pricing(invalid)
+
+    def test_jumpscare_hold_and_fade_accept_one_decimal(self):
+        for good, expected in ((0, 0), (0.5, 0.5), (1.5, 1.5), (1.2, 1.2), (30, 30), ('2.5', 2.5), ('4', 4)):
+            self.assertEqual(routes.parse_optional_jumpscare_fade(good), expected)
+        self.assertEqual(routes.parse_optional_jumpscare_hold('60'), 60)
+        self.assertEqual(routes.parse_optional_jumpscare_hold('0.5'), 0.5)
+        self.assertIsNone(routes.parse_optional_jumpscare_fade(''))
+        for bad in (-0.1, 30.1, 1.25, '1.25', 'abc', True, float('nan')):
+            with self.assertRaises(ValueError):
+                routes.parse_optional_jumpscare_fade(bad)
+        for bad in (60.1, '2.25', -1):
+            with self.assertRaises(ValueError):
+                routes.parse_optional_jumpscare_hold(bad)
+        pricing = copy.deepcopy(routes.DEFAULT_POINT_PRICING)
+        pricing['obs_rewards']['jumpscare_fade_seconds'] = 0
+        pricing['obs_rewards']['jumpscare_hold_seconds'] = 0.5
+        normalized = routes.validate_point_pricing(pricing)['obs_rewards']
+        self.assertEqual((normalized['jumpscare_fade_seconds'], normalized['jumpscare_hold_seconds']), (0, 0.5))
+        pricing['obs_rewards']['jumpscare_fade_seconds'] = 1.25
+        with self.assertRaises(ValueError):
+            routes.validate_point_pricing(pricing)
+        resolved = routes.resolve_jumpscare_preset_settings(
+            {'name': 'a', 'name_key': 'a', 'filename': 'a.png', 'fade_seconds': 0, 'hold_seconds': 0.5},
+            routes.DEFAULT_POINT_PRICING['obs_rewards'],
+        )
+        self.assertEqual((resolved['fade_seconds'], resolved['hold_seconds']), (0, 0.5))
+
+    def test_preset_without_stored_timing_uses_defaults_and_exception_beats_default_price(self):
+        obs = copy.deepcopy(routes.DEFAULT_POINT_PRICING['obs_rewards'])
+        obs['prices']['jumpscare_preset'] = 1000
+        obs['jumpscare_use_items'] = {'special.gif': 40}
+        plain = routes.resolve_jumpscare_preset_settings({'name': 'a', 'name_key': 'a', 'filename': 'a.png'}, obs)
+        self.assertEqual((plain['hold_seconds'], plain['fade_seconds'], plain['use_price']), (3, 1, 1000))
+        special = routes.resolve_jumpscare_preset_settings(
+            {'name': 'Special', 'name_key': 'special', 'filename': 'special.gif', 'hold_seconds': 8, 'fade_seconds': 2},
+            obs,
+        )
+        self.assertEqual(
+            (special['hold_seconds'], special['fade_seconds'], special['use_price'], special['use_price_exception']),
+            (8, 2, 40, True),
+        )
+
+    def test_jumpscare_purchase_uses_item_price_hold_and_fade(self):
+        self.login()
+        pricing = copy.deepcopy(routes.DEFAULT_POINT_PRICING)
+        pricing['obs_rewards']['prices']['jumpscare_preset'] = 1000
+        pricing['obs_rewards']['jumpscare_use_items'] = {'savedphoto.png': 40}
+        presets = InMemoryJumpscarePresets()
+        jobs = Mock()
+        request_id = 'a92107f2-4c63-4e8e-9e90-0c1a8da42d0f'
+        jobs.find_one.side_effect = [None, {
+            '_id': ObjectId(), 'user_id': self.account['_id'], 'request_id': request_id,
+            'action_type': 'obs_jumpscare', 'execution_state': 'pending',
+        }]
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            public_dir = Path(temporary_dir, 'public')
+            photo_dir = public_dir / 'img' / 'jumpscare'
+            photo_dir.mkdir(parents=True)
+            (photo_dir / 'savedphoto.png').write_bytes(self.make_png())
+            presets.documents.append({
+                'name': 'Saved photo', 'name_key': 'savedphoto', 'filename': 'savedphoto.png',
+                'hold_seconds': 9, 'fade_seconds': 6, '_id': ObjectId(),
+            })
+            with (
+                patch.object(routes, 'colusers', self.users),
+                patch.object(routes, 'colobsjumpscarepresets', presets),
+                patch.object(routes, 'colobsrewardjobs', jobs),
+                patch.object(routes, 'load_point_pricing', return_value=pricing),
+                patch.object(routes, 'PUBLIC_DIR', str(public_dir)),
+                patch.object(routes, 'JUMPSCARE_DIR', str(photo_dir)),
+                patch.object(routes, 'jumpscare_overlay_clients', {'test-overlay'}),
+                patch.object(routes, 'accept_paid_action', return_value=({'status': 'ok'}, 200)) as accept,
+                patch.object(routes, 'finish_obs_media_action', return_value={'status': 'ok'}),
+            ):
+                stale = self.client.post('/shop/obs/jumpscare', data={
+                    'preset_name': 'Saved photo', 'expected_price': '1000', 'request_id': request_id,
+                })
+                self.assertEqual(stale.status_code, 409)
+                response = self.client.post('/shop/obs/jumpscare', data={
+                    'preset_name': 'Saved photo', 'expected_price': '40', 'request_id': request_id,
+                })
+            self.assertEqual(response.status_code, 200)
+            document = accept.call_args.args[3]
+            self.assertEqual((document['hold_seconds'], document['fade_seconds']), (9, 6))
+            self.assertEqual(accept.call_args.kwargs['point_cost_override'], 40)
+
+    def test_admin_can_add_rename_and_remove_jumpscare_preset(self):
+        self.login()
+        presets = InMemoryJumpscarePresets()
+        state, (load_patch, save_patch) = self.pricing_state()
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            public_dir = Path(temporary_dir, 'public')
+            jumpscare_dir = public_dir / 'img' / 'jumpscare'
+            with (
+                load_patch,
+                save_patch,
                 patch.object(routes, 'colusers', self.users),
                 patch.object(routes, 'colobsjumpscarepresets', presets),
                 patch.object(routes, 'get_admin_user', return_value=self.account),

@@ -756,7 +756,7 @@ Acceptance criteria:
 - Store archive identity in a dedicated MongoDB collection with a stable ID and name record. Define the filename-to-record mapping consistently and prevent duplicate records for the same archived meme.
 - Preserve the rendered appearance, including text placement, font sizing, scaling, and clipping, as displayed by the website.
 - Save still-image outputs as `.jpg` or `.png`. Preserve animated GIF output when the rendering and capture pipeline can do so correctly; otherwise, a representative still frame is acceptable.
-- If a remote image fails to download but the meme otherwise loads successfully on the website, use `public/img/meme/imagememe/imagememe-template.avif` as the background/base for the rendered archive. Do not copy this fallback into the `base/` directory merely because it was used for an archive.
+- If a remote image fails to download but the meme otherwise loads successfully on the website, use `public/img/meme/imagememe/imagememe-template-placeholder.png` as the background/base for the rendered archive. Do not copy this fallback into the `base/` directory merely because it was used for an archive.
 - Handle local files and remote URLs safely. Avoid arbitrary filesystem writes and preserve unrelated files.
 - Verify actual rendered output in a browser against the 400 × 300 website result.
 
@@ -771,7 +771,7 @@ Acceptance criteria:
 - Archive each successfully sent facememe as a transparent PNG containing the rendered text and the transparent background, matching the 400 × 300 website output.
 - Store transparent archive images under `public/img/meme/facememe/archive/` as `.png`.
 - Create a separate background-composited copy named using the archive ID/name plus `_face`, with a `.jpg` or `.png` extension.
-- Use `public/img/meme/facememe/facememe-template.png` as the background for the `_face` copy.
+- Use `public/img/meme/facememe/facememe-template-placeholder.png` as the background for the `_face` copy.
 - Store both archive identities in the archive collection using stable IDs and names, with an unambiguous relationship between the transparent and `_face` copies.
 - Preserve the exact rendered text appearance, placement, scaling, and transparency. Do not replace the transparent archive with the composited copy.
 - Prevent duplicate records and avoid overwriting unrelated files.
@@ -789,7 +789,7 @@ Acceptance criteria:
 - Identify existing memes using their database records and stable IDs. Compare those IDs against the archive collection and existing archive filenames before generating output.
 - Process only missing archive outputs. Repeated execution must be safe and must not create duplicate records or overwrite valid existing archives.
 - For historical Image Memes, download remote source images when available, preserve the existing local-source handling, and create rendered archives using the same pipeline as I1.
-- If a historical Image Meme URL is no longer available, use `public/img/meme/imagememe/imagememe-template.avif` for the archive background/base. If the download succeeds, store the downloaded source under `public/img/meme/imagememe/base/` before generating the rendered archive.
+- If a historical Image Meme URL is no longer available, use `public/img/meme/imagememe/imagememe-template-placeholder.png` for the archive background/base. If the download succeeds, store the downloaded source under `public/img/meme/imagememe/base/` before generating the rendered archive.
 - For historical facememes, create both the transparent PNG archive and the `_face` copy using the pipeline and template specified in I2.
 - Keep processing failures isolated so one invalid or unavailable historical item does not corrupt other archives or prevent all remaining items from being processed.
 - Authorize the operation on the backend using the existing Admin capability model. Frontend visibility alone is not authorization.
@@ -894,7 +894,7 @@ Acceptance criteria:
 - Display the configured press price. Initialize the price to 1,000,000 points.
 - Store the default price and any applicable price configuration in MongoDB through Admin Panel → Pricing.
 - Make a press visibly depress and release the button.
-- Play `public/sounds/button/button.mp3` when the button is pressed.
+- Play `public/sounds/button/button-placeholder.mp3` when the button is pressed.
 - Generate a backend-authorized chat activity message in the format `[username] JUST PRESSED THE BUTTON!!!`. Display the message in rainbow colors, preferably with an animated rainbow effect.
 - Do not trust client-supplied usernames or client-generated activity messages.
 - Enforce eligibility, pricing, and point deductions on the backend. Prevent duplicate charges and duplicate button actions caused by repeated requests.
@@ -902,26 +902,26 @@ Acceptance criteria:
 - Preserve the existing point ledger and activity-message rules. Ensure that a failed press does not leave a charge without the corresponding successful action.
 - Verify actual button interaction, audio playback, chat activity, and point accounting in a browser.
 
-### K2. Greawerling rank
+### K2. Streamerling rank
 
 Status: [x]
 
 Acceptance criteria:
 
-- Add a configured rank named `Greawerling`.
-- Use the current User rank color for Greawerling and change the standard User rank color to `#2c46d5`.
-- Greawerling behaves like VIP for the existing applicable permissions and 50% usage-price discounts, except where explicitly excluded by another requirement.
-- Greawerling cannot be assigned by ordinary users or Moderators. Only an Admin with the appropriate stored capability can assign it.
+- Add a configured rank named `Streamerling`.
+- Use the current User rank color for Streamerling and change the standard User rank color to `#2c46d5`.
+- Streamerling behaves like VIP for the existing applicable permissions and 50% usage-price discounts, except where explicitly excluded by another requirement.
+- Streamerling cannot be assigned by ordinary users or Moderators. Only an Admin with the appropriate stored capability can assign it.
 - Update the configured rank defaults, stored permission/discount profiles, and relevant frontend presentation without relying on rank-label checks for runtime authorization.
 - Preserve account identity, ownership, and existing rank-assignment safeguards.
 
-### K3. Greawerling Moderator rank
+### K3. Streamerling Moderator rank
 
 Status: [x]
 
 Acceptance criteria:
 
-- Add a configured rank named `Greawerling Moderator` with color `#86cecb`.
+- Add a configured rank named `Streamerling Moderator` with color `#86cecb`.
 - Give it the same effective moderation permissions as Moderator, plus the applicable 50% usage-price discounts associated with VIP.
 - Only Admins may assign this rank.
 - Use the existing database-driven permission profile and staff metadata. Do not authorize moderation or discounts by checking the displayed rank name.
@@ -934,10 +934,10 @@ Status: [x]
 
 Acceptance criteria:
 
-- When a Moderator successfully presses the Button, assign `Greawerling Moderator`.
-- When a VIP or ordinary User successfully presses the Button, assign `Greawerling`.
+- When a Moderator successfully presses the Button, assign `Streamerling Moderator`.
+- When a VIP or ordinary User successfully presses the Button, assign `Streamerling`.
 - Determine the acting account's rank and eligibility from authoritative backend data, not a client-supplied rank.
-- Do not apply the VIP or Greawerling half-price discount to the Button press itself.
+- Do not apply the VIP or Streamerling half-price discount to the Button press itself.
 - Define and enforce the behavior for Admins, users already holding a special rank, and users whose rank changes concurrently with a press. Do not silently overwrite a higher-privilege rank or introduce privilege escalation.
 - Make rank assignment and the successful button action retry-safe. A repeated request must not charge twice or assign an unintended rank.
 - Record the resulting rank change and applicable button activity through the existing backend-authorized mechanisms.
@@ -1144,7 +1144,7 @@ Acceptance criteria:
 - Selected presets include pre-configured filters, let me add them like I can add the videos for M4 (but name stays 1:1 the same), for testing you can use "PS3 Filter"
 - Filter called Default is on by default, when applying other filters, remove this one, when resetting them, apply it back
 - Change lasts 60s
-- The preview uses the supplied `public/img/obsfilter/obsfilter-preview-template.png`.
+- The preview uses the supplied `public/img/obsfilter/obsfilter-preview-template-placeholder.png`.
 
 ## Cleanup — Final fixes, audits and project completion
 

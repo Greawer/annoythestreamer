@@ -12,6 +12,8 @@ from flask import Flask
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_env  # noqa: F401  (must come before the backend imports)
 import routes
 
 
@@ -220,7 +222,8 @@ class RunningMemePlaybackTests(unittest.TestCase):
             [5, 5, 5, 5],
         )
         self.assertTrue(result['random']['available'])
-        self.assertEqual(result['random']['effective_use_price'], 5)
+        self.assertEqual(result['random']['effective_use_price'], 4)
+        self.assertTrue(result['random_favorite']['available'])
         self.assertEqual(result['random']['icon'], '/img/run/random.png')
 
     def test_usable_list_sorts_numeric_names_naturally(self):
@@ -304,7 +307,8 @@ class RunningMemePlaybackTests(unittest.TestCase):
         self.pricing['catalog']['running_meme']['use_items'][
             str(self.positions['Alpha'])
         ] = 100
-        self.pricing['catalog']['running_meme']['random']['use'] = 30
+        self.pricing['catalog']['running_meme']['use_default'] = 30
+        self.pricing['catalog']['running_meme']['random']['discount_percent'] = 0
         routes.registersocketiohandlers(self.socket)
         accept = Mock(side_effect=[
             ({'status': 'ok', 'points': 985}, 200),
@@ -340,6 +344,40 @@ class RunningMemePlaybackTests(unittest.TestCase):
         )
         self.assertIn(str(first_position_id), selected_ids)
         self.assertEqual(self.socket.events, [])
+
+    def test_random_favorite_requires_two_and_selects_only_favorites(self):
+        self.own(self.user, 'Alpha', 'Beta', 'Charlie', 'Zulu')
+        self.login_as(self.user)
+        self.assertFalse(self.client.get('/running-memes/list').get_json()['random_favorite']['available'])
+        for name in ('Alpha', 'Beta'):
+            self.favorites.insert_one({
+                'user_id': self.user['_id'],
+                'asset_type': 'running_meme',
+                'asset_id': self.positions[name],
+                'created_at': datetime.now(timezone.utc),
+            })
+            if name == 'Alpha':
+                self.assertFalse(self.client.get('/running-memes/list').get_json()['random_favorite']['available'])
+        result = self.client.get('/running-memes/list').get_json()
+        self.assertTrue(result['random_favorite']['available'])
+        self.assertEqual(result['random_favorite']['effective_use_price'], 5)
+
+        routes.registersocketiohandlers(self.socket)
+        accept = Mock(return_value=({'status': 'ok', 'points': 995}, 200))
+        with (
+            patch.object(routes, 'accept_paid_action', accept),
+            patch.object(routes, 'socket_users', {'socket-1': {'user_id': str(self.user['_id'])}}),
+            patch.object(routes, 'request', SimpleNamespace(sid='socket-1')),
+        ):
+            response = self.socket.handlers['run_running_meme']({
+                'asset_id': 'random_favorite',
+                'request_id': 'b1bfed89-9d8e-4e31-bf3a-37d1b3d18e44',
+            })
+        self.assertEqual(response['status'], 'ok')
+        self.assertEqual(accept.call_args.kwargs['point_cost_override'], 5)
+        self.assertIn(accept.call_args.args[3]['position_id'], {
+            self.positions['Alpha'], self.positions['Beta'],
+        })
 
     def test_running_meme_use_debits_once_and_records_point_ledger_entry(self):
         self.own(self.user, 'Alpha')

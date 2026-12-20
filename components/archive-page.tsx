@@ -1,11 +1,12 @@
 "use client"
 
 import { useEffect, useRef, useState } from "react"
-import { ArrowLeft, Download, Home, Trash2, X } from "lucide-react"
+import { ArrowLeft, Download, Eraser, Home, Trash2 } from "lucide-react"
 import Link from "next/link"
 import { io } from "socket.io-client"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { AchievementToaster, ACHIEVEMENT_CHECK_EVENT } from "@/components/achievements"
 import { applySiteTheme, contrastingTextColor, type SiteTheme } from "@/lib/site-theme"
 import { createRequestId, formatPoints } from "@/lib/utils"
 
@@ -46,6 +47,41 @@ function validSections(value: unknown): value is Sections {
 
 function loginFor(path: string) {
   window.location.replace(`/?returnTo=${encodeURIComponent(path)}`)
+}
+
+function EasterEgg({ loggedIn }: { loggedIn: boolean }) {
+  const [revealed, setRevealed] = useState(false)
+  const reveal = () => {
+    if (revealed) return
+    setRevealed(true)
+    const audio = new Audio("/sounds/easter-egg/easter-egg-placeholder.mp3")
+    audio.volume = 0.6
+    void audio.play().catch(() => undefined)
+    if (!loggedIn) return
+    void fetch("/api/activity", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: "easter_egg", subject: "archive" }),
+      keepalive: true,
+    })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((body) => { if (body?.unlocked?.length) window.dispatchEvent(new Event(ACHIEVEMENT_CHECK_EVENT)) })
+      .catch(() => undefined)
+  }
+  return (
+    <img
+      src="/img/easter-egg/easter-egg-placeholder.png"
+      alt=""
+      aria-hidden="true"
+      draggable={false}
+      onClick={reveal}
+      className="fixed bottom-0 left-0 z-20 h-auto w-[160px] select-none transition-transform duration-700 ease-out sm:w-[200px]"
+      style={{
+        cursor: revealed ? "default" : "pointer",
+        transform: revealed ? "translate(0, 0)" : "translate(-78%, 92%)",
+      }}
+    />
+  )
 }
 
 export function ArchivePage({ kind }: { kind?: Kind }) {
@@ -255,6 +291,26 @@ export function ArchivePage({ kind }: { kind?: Kind }) {
     }
   }
 
+  const clearImage = async (name: string) => {
+    if (!kind || deleting || !window.confirm(`Clear ${name}? Its archive image${kind === "facememe" ? "s" : ""} and thumbnail will be removed, but the source picture and database records stay, so the meme can be archived again.`)) return
+    setDeleting(name)
+    setError("")
+    try {
+      const response = await fetch(`/api/archive/${kind}/files/${encodeURIComponent(name)}/clear`, { method: "POST" })
+      if (response.status === 401) {
+        loginFor(path)
+        return
+      }
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || "Could not clear the meme.")
+      setFiles((current) => current.filter((file) => file !== name))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not clear the meme.")
+    } finally {
+      setDeleting(null)
+    }
+  }
+
   const deleteImage = async (name: string) => {
     if (!kind || deleting || !window.confirm(`Permanently delete ${name}, its thumbnail, its associated ${kind === "facememe" ? "transparent image" : "unshared base images"} and its database records?`)) return
     setDeleting(name)
@@ -338,19 +394,21 @@ export function ArchivePage({ kind }: { kind?: Kind }) {
                   <button type="button" className="card-hover w-full overflow-hidden rounded-xl border bg-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label={`Open ${name}`} onClick={(event) => { lastTrigger.current = event.currentTarget; setSelected(name) }}>
                     <img src={`/api/archive/${kind}/thumbnail/${encodeURIComponent(name)}`} alt={name} loading="lazy" className="aspect-[4/3] w-full object-contain" />
                   </button>
-                  {canDelete && <button type="button" aria-label={`Delete ${name}`} title="Delete meme" disabled={deleting !== null} onClick={() => void deleteImage(name)} className="archive-delete absolute right-2 top-2 rounded-md bg-card p-2 text-destructive shadow hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"><Trash2 className="h-4 w-4" /></button>}
+                  {canDelete && <button type="button" aria-label={`Clear ${name}`} title="Clear generated image and thumbnail" disabled={deleting !== null} onClick={() => void clearImage(name)} className="archive-delete absolute right-12 top-2 rounded-md bg-card p-2 shadow transition-colors hover:bg-primary hover:text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"><Eraser className="h-4 w-4" /></button>}
+                  {canDelete && <button type="button" aria-label={`Delete ${name}`} title="Delete meme" disabled={deleting !== null} onClick={() => void deleteImage(name)} className="archive-delete absolute right-2 top-2 rounded-md bg-card p-2 text-destructive shadow transition-colors hover:bg-destructive hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"><Trash2 className="h-4 w-4" /></button>}
                 </div>
               ))}
             </div>
           </>
         )}
-        <dialog ref={dialogRef} aria-label="Full quality image" onClose={() => { setSelected(null); lastTrigger.current?.focus() }} className="m-auto max-h-[100dvh] max-w-full bg-transparent p-2 backdrop:bg-black/90">
-          <div className="flex flex-col items-center gap-2">
-            <button type="button" aria-label="Close image" onClick={() => dialogRef.current?.close()} className="self-end rounded-md bg-card p-2 text-card-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><X /></button>
-            {selected && <img src={imageUrl(selected)} alt={selected} className="max-h-[calc(100dvh-5rem)] max-w-full object-contain" />}
+        <dialog ref={dialogRef} aria-label="Full quality image" onClose={() => { setSelected(null); lastTrigger.current?.focus() }} onClick={(event) => { if (!(event.target instanceof HTMLImageElement)) dialogRef.current?.close() }} className="m-auto max-h-[100dvh] max-w-full cursor-pointer bg-transparent p-2 backdrop:bg-black/90">
+          <div className="flex flex-col items-center">
+            {selected && <img src={imageUrl(selected)} alt={selected} className="max-h-[calc(100dvh-1rem)] max-w-full cursor-default object-contain" />}
           </div>
         </dialog>
       </main>
+      {theme && !kind && <EasterEgg loggedIn={Boolean(account?.username)} />}
+      {account?.username && <AchievementToaster username={account.username} />}
     </div>
   )
 }

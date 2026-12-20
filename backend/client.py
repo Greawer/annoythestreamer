@@ -32,6 +32,11 @@ APPLICATION_COLLECTIONS = (
 CORE_COLLECTIONS = APPLICATION_COLLECTIONS + (
     'chat_events',
     'meme_archives',
+    'activity_events',
+    'stream_sessions',
+    'user_achievements',
+    'achievement_tiers',
+    'achievements',
 )
 OPTIONAL_OBS_COLLECTIONS = (
     'obs_reward_jobs',
@@ -98,6 +103,7 @@ def get_collections(database=None):
 
 def _ensure_collections_exist(database, collection_names):
     existing_names = set(database.list_collection_names())
+    created = set()
     for name in collection_names:
         if name in existing_names:
             continue
@@ -107,6 +113,19 @@ def _ensure_collections_exist(database, collection_names):
             if name not in database.list_collection_names():
                 raise
         existing_names.add(name)
+        created.add(name)
+    return created
+
+
+def _seed_achievements(database):
+    # Imports achievements_catalog.json (and default tier rewards). Only missing ids are
+    # inserted, so admin edits survive; achievements added to the JSON later are picked up.
+    import achievements as achievements_module
+
+    achievements_module.seed_tiers(database['achievement_tiers'])
+    added = achievements_module.seed_definitions(database['achievements'], database['settings'])
+    if added:
+        logging.info('Imported %s achievements from achievements_catalog.json', added)
 
 
 def _initialize_core_indexes(database):
@@ -221,6 +240,18 @@ def _initialize_core_indexes(database):
         unique=True,
         partialFilterExpression={'request_id': {'$type': 'string'}},
     )
+    database['activity_events'].create_index(
+        [('user_id', 1), ('request_id', 1)],
+        unique=True,
+    )
+    database['activity_events'].create_index([('user_id', 1), ('kind', 1)])
+    database['stream_sessions'].create_index('started_at', unique=True)
+    database['user_achievements'].create_index(
+        [('user_id', 1), ('achievement_id', 1)],
+        unique=True,
+    )
+    database['user_achievements'].create_index([('user_id', 1), ('notified_at', 1)])
+    database['achievements'].create_index('order')
     colchatevents.create_index('active_bet_key', unique=True, sparse=True)
     colchatevents.create_index([('status', 1), ('expires_at', 1)])
     colchat.create_index(
@@ -238,6 +269,7 @@ def initialize_database(database=None):
         migrate_legacy_imagememe_collection(database)
         _ensure_collections_exist(database, CORE_COLLECTIONS)
         _initialize_core_indexes(database)
+        _seed_achievements(database)
     except PyMongoError as error:
         raise RuntimeError(
             f'MongoDB bootstrap failed for database {database.name} '
@@ -301,6 +333,10 @@ _database = get_database()
 ) = get_collections(_database)
 colchatevents = _database['chat_events']
 colmemearchives = _database['meme_archives']
+colactivityevents = _database['activity_events']
+colstreamsessions = _database['stream_sessions']
+coluserachievements = _database['user_achievements']
+colachievementtiers = _database['achievement_tiers']
 colobsrewardjobs = _database['obs_reward_jobs']
 colobsvideos = _database['obs_videos']
 colobsfilterpresets = _database['obs_filter_presets']

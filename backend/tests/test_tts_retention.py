@@ -12,6 +12,8 @@ from bson import ObjectId
 from pymongo import ReturnDocument
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_env  # noqa: F401  (must come before the backend imports)
 import background
 
 
@@ -112,6 +114,15 @@ class TTSRetentionTests(unittest.TestCase):
         self.addCleanup(self.generator_patch.stop)
         self.message_ids = []
 
+    def test_piper_voice_uses_model_directory_for_offline_resources(self):
+        self.generator_patch.stop()
+        background._load_piper_voice.cache_clear()
+        self.addCleanup(background._load_piper_voice.cache_clear)
+        with patch("piper.PiperVoice.load") as load:
+            model_path = self.model_dir / "en_US-test-medium.onnx"
+            background._load_piper_voice(str(model_path))
+        load.assert_called_once_with(str(model_path), download_dir=self.model_dir)
+
     def enqueue_message(self, number):
         message_id = ObjectId()
         self.message_ids.append(message_id)
@@ -168,10 +179,7 @@ class TTSRetentionTests(unittest.TestCase):
         self.assertTrue(self.collection.documents[1]["done"])
         self.assertNotIn("filepath", self.collection.documents[1])
         self.assertEqual(len(self.collection.documents), 7)
-        self.assertEqual(
-            [event.args[1]["_id"] for event in self.socketio.emit.call_args_list],
-            [str(message_id) for message_id in self.message_ids],
-        )
+        self.socketio.emit.assert_not_called()
         for message_id in self.message_ids[2:]:
             with wave.open(str(self.tts_folder / f"{message_id}_tts.wav"), "rb") as wav_file:
                 self.assertGreater(wav_file.getnframes(), 0)

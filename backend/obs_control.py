@@ -26,6 +26,7 @@ SET_SCENE_ITEM_TRANSFORM_FIELDS = {
     'cropLeft',
     'cropRight',
     'cropTop',
+    'cropToBounds',
     'positionX',
     'positionY',
     'rotation',
@@ -36,6 +37,11 @@ CAMERA_POWER_FADE_FILTER_NAME = 'AnnoyTheStreamerCameraPowerFade'
 CAMERA_POWER_FADE_FILTER_KIND = 'color_filter_v2'
 CAMERA_POWER_FADE_DURATION_SECONDS = 1.0
 CAMERA_POWER_FADE_STEPS = 20
+CAMERA_FRAME_FILTERS = (
+    ('AnnoyTheStreamerFrameCrop', 'crop_filter'),
+    ('AnnoyTheStreamerFrameScale', 'scale_filter'),
+    ('AnnoyTheStreamerFramePad', 'crop_filter'),
+)
 OBS_CONFIG_PATH = Path(__file__).resolve().parents[1] / '.env.obs.example'
 
 
@@ -187,6 +193,46 @@ class OBSWebSocket:
             raise
         except Exception as error:
             raise OBSConnectionError('OBS request could not be confirmed') from error
+
+    def request_frame_batch(self, requests):
+        if self.connection is None:
+            raise OBSConnectionError('OBS WebSocket is not connected')
+        request_id = str(uuid.uuid4())
+        try:
+            self.connection.send(json.dumps({
+                'op': 8,
+                'd': {
+                    'requestId': request_id,
+                    'executionType': 1,
+                    'haltOnFailure': True,
+                    'requests': [
+                        {'requestType': name, 'requestData': data}
+                        for name, data in requests
+                    ],
+                },
+            }))
+            while True:
+                message = json.loads(self.connection.recv())
+                if message.get('op') != 9:
+                    continue
+                data = message.get('d', {})
+                if data.get('requestId') != request_id:
+                    continue
+                results = data.get('results')
+                if not isinstance(results, list) or len(results) != len(requests):
+                    raise OBSRequestError('OBS camera frame update was incomplete')
+                for result in results:
+                    status = result.get('requestStatus', {}) if isinstance(result, dict) else {}
+                    if status.get('result') is not True:
+                        raise OBSRequestError(
+                            f"OBS camera frame update failed ({status.get('code', 'unknown')}): "
+                            f"{status.get('comment', 'no details')}",
+                        )
+                return
+        except OBSRequestError:
+            raise
+        except Exception as error:
+            raise OBSConnectionError('OBS camera frame update could not be confirmed') from error
 
     def __enter__(self):
         return self.connect()
@@ -438,6 +484,100 @@ def _animate_camera_power_fade(obs, source_name, start_opacity, end_opacity):
         _set_camera_power_fade_opacity(obs, source_name, opacity)
 
 
+def _camera_frame_filter_settings(transform):
+    resize = transform.get('_ats_frame_resize')
+    if resize is None:
+        return None
+    if not isinstance(resize, dict):
+        raise OBSRequestError('Stored camera framing ratios are invalid')
+    settings = {'relative': True}
+    padding = {'relative': True}
+    dimensions = []
+    for source_key, start_key, end_key, ratio_key in (
+        ('sourceWidth', 'cropLeft', 'cropRight', 'x_ratio'),
+        ('sourceHeight', 'cropTop', 'cropBottom', 'y_ratio'),
+    ):
+        source = transform.get(source_key)
+        start = transform.get(start_key, 0)
+        end = transform.get(end_key, 0)
+        ratio = resize.get(ratio_key)
+        if any(
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            for value in (source, start, end, ratio)
+        ) or source <= 0 or start < 0 or end < 0 or ratio <= 0:
+            raise OBSRequestError('OBS camera framing dimensions are invalid')
+        source, start, end = round(source), round(start), round(end)
+        visible = source - start - end
+        if visible <= 0:
+            raise OBSRequestError('Camera crop leaves no visible image')
+        cropped = max(1, round(visible / max(1.0, ratio)))
+        extra = visible - cropped
+        start_crop = start + extra // 2
+        end_crop = end + extra - extra // 2
+        scaled = max(1, min(visible, round(visible * min(1.0, ratio))))
+        blank = visible - scaled
+        left_pad = start + blank // 2
+        right_pad = end + blank - blank // 2
+        names = ('left', 'right') if source_key == 'sourceWidth' else ('top', 'bottom')
+        settings[names[0]] = start_crop
+        settings[names[1]] = end_crop
+        padding[names[0]] = -left_pad
+        padding[names[1]] = -right_pad
+        dimensions.append(scaled)
+    return (
+        settings,
+        {'resolution': f'{dimensions[0]}x{dimensions[1]}', 'sampling': 'bicubic'},
+        padding,
+    )
+
+
+def _camera_frame_filter_requests(obs, source_name, transform):
+    wanted_settings = _camera_frame_filter_settings(transform)
+    filters = obs.request('GetSourceFilterList', {'sourceName': source_name}).get('filters')
+    if not isinstance(filters, list):
+        raise OBSRequestError('OBS did not return the camera filters')
+    named = {
+        item.get('filterName'): item
+        for item in filters
+        if isinstance(item, dict) and isinstance(item.get('filterName'), str)
+    }
+    for name, kind in CAMERA_FRAME_FILTERS:
+        if name in named and named[name].get('filterKind') != kind:
+            raise OBSRequestError(f'The camera framing filter {name} has the wrong type')
+    requests = []
+    if wanted_settings is None:
+        for name, _kind in CAMERA_FRAME_FILTERS:
+            if name in named and named[name].get('filterEnabled') is True:
+                requests.append(('SetSourceFilterEnabled', {
+                    'sourceName': source_name, 'filterName': name, 'filterEnabled': False,
+                }))
+        return requests
+    for name, kind in CAMERA_FRAME_FILTERS:
+        if name not in named:
+            requests.append(('CreateSourceFilter', {
+                'sourceName': source_name, 'filterName': name, 'filterKind': kind,
+            }))
+        requests.append(('SetSourceFilterEnabled', {
+            'sourceName': source_name, 'filterName': name, 'filterEnabled': False,
+        }))
+    filter_count = len(filters) + sum(name not in named for name, _ in CAMERA_FRAME_FILTERS)
+    for index, ((name, _kind), settings) in enumerate(zip(CAMERA_FRAME_FILTERS, wanted_settings)):
+        requests.append(('SetSourceFilterIndex', {
+            'sourceName': source_name, 'filterName': name,
+            'filterIndex': filter_count - len(CAMERA_FRAME_FILTERS) + index,
+        }))
+        requests.append(('SetSourceFilterSettings', {
+            'sourceName': source_name, 'filterName': name,
+            'filterSettings': settings, 'overlay': False,
+        }))
+    for name, _kind in CAMERA_FRAME_FILTERS:
+        requests.append(('SetSourceFilterEnabled', {
+            'sourceName': source_name, 'filterName': name, 'filterEnabled': True,
+        }))
+    return requests
+
+
 def set_scene_item_state(target, transform, enabled):
     writable_transform = {
         key: value
@@ -475,11 +615,13 @@ def set_scene_item_state(target, transform, enabled):
         }).get('sceneItemEnabled')
         if not isinstance(current_enabled, bool):
             raise OBSRequestError('OBS returned an invalid camera visibility state')
-        obs.request('SetSceneItemTransform', {
+        requests = _camera_frame_filter_requests(obs, target['source_name'], transform)
+        requests.append(('SetSceneItemTransform', {
             'sceneName': target['scene_name'],
             'sceneItemId': target['scene_item_id'],
             'sceneItemTransform': writable_transform,
-        })
+        }))
+        obs.request_frame_batch(requests)
         if current_enabled != enabled:
             _ensure_camera_power_fade_filter(obs, target['source_name'])
             initial_opacity = 0.0 if enabled else 1.0
@@ -526,23 +668,21 @@ def _camera_source_filters(obs, target):
         for item in filters
         if isinstance(item, dict) and isinstance(item.get('filterName'), str)
     }
-    if 'AnnoyTheStreamer' not in named_filters or 'Default' not in named_filters:
-        raise OBSRequestError(
-            'The selected OBS camera must have filters named AnnoyTheStreamer and Default',
-        )
+    camera_filter = named_filters.get('Default')
+    if not isinstance(camera_filter, dict) or camera_filter.get('filterKind') != 'color_filter_v2':
+        raise OBSRequestError('The selected OBS camera must have a Color Correction filter named Default')
     return named_filters
 
 
 def get_camera_filter_state(target):
     with OBSWebSocket() as obs:
         filters = _camera_source_filters(obs, target)
-    states = {}
-    for name in ('AnnoyTheStreamer', 'Default'):
-        enabled = filters[name].get('filterEnabled')
-        if not isinstance(enabled, bool):
-            raise OBSRequestError('OBS returned an invalid camera filter state')
-        states[name] = enabled
-    return states
+    camera_filter = filters['Default']
+    enabled = camera_filter.get('filterEnabled')
+    settings = camera_filter.get('filterSettings')
+    if not isinstance(enabled, bool) or not isinstance(settings, dict):
+        raise OBSRequestError('OBS returned an invalid camera filter state')
+    return {'enabled': enabled, 'settings': copy.deepcopy(settings)}
 
 
 def _obs_color_value(value):
@@ -563,47 +703,59 @@ def set_camera_filter(target, settings):
         _camera_source_filters(obs, target)
         obs.request('SetSourceFilterSettings', {
             'sourceName': target['source_name'],
-            'filterName': 'AnnoyTheStreamer',
+            'filterName': 'Default',
             'filterSettings': obs_settings,
             'overlay': True,
         })
         obs.request('SetSourceFilterEnabled', {
             'sourceName': target['source_name'],
             'filterName': 'Default',
-            'filterEnabled': False,
-        })
-        obs.request('SetSourceFilterEnabled', {
-            'sourceName': target['source_name'],
-            'filterName': 'AnnoyTheStreamer',
             'filterEnabled': True,
         })
         filters = _camera_source_filters(obs, target)
-        if (
-            filters['AnnoyTheStreamer'].get('filterEnabled') is not True
-            or filters['Default'].get('filterEnabled') is not False
-        ):
+        if filters['Default'].get('filterEnabled') is not True:
             raise OBSRequestError('OBS did not confirm the requested camera filter state')
 
 
-def reset_camera_filter(target):
+def reset_camera_filter(target, baseline=None):
     with OBSWebSocket() as obs:
-        _camera_source_filters(obs, target)
-        obs.request('SetSourceFilterEnabled', {
-            'sourceName': target['source_name'],
-            'filterName': 'AnnoyTheStreamer',
-            'filterEnabled': False,
-        })
+        filters = _camera_source_filters(obs, target)
+        if baseline is None:
+            if 'AnnoyTheStreamer' not in filters:
+                raise OBSRequestError('The previous camera filter baseline is unavailable')
+            obs.request('SetSourceFilterEnabled', {
+                'sourceName': target['source_name'],
+                'filterName': 'AnnoyTheStreamer',
+                'filterEnabled': False,
+            })
+            baseline = {'enabled': True, 'settings': None}
+        if (
+            not isinstance(baseline, dict)
+            or not isinstance(baseline.get('enabled'), bool)
+            or (baseline.get('settings') is not None and not isinstance(baseline['settings'], dict))
+        ):
+            raise OBSRequestError('The stored camera filter baseline is invalid')
+        if baseline.get('settings') is not None:
+            obs.request('SetSourceFilterSettings', {
+                'sourceName': target['source_name'],
+                'filterName': 'Default',
+                'filterSettings': baseline['settings'],
+                'overlay': False,
+            })
         obs.request('SetSourceFilterEnabled', {
             'sourceName': target['source_name'],
             'filterName': 'Default',
-            'filterEnabled': True,
+            'filterEnabled': baseline['enabled'],
         })
         filters = _camera_source_filters(obs, target)
-        if (
-            filters['AnnoyTheStreamer'].get('filterEnabled') is not False
-            or filters['Default'].get('filterEnabled') is not True
-        ):
+        if filters['Default'].get('filterEnabled') is not baseline['enabled']:
             raise OBSRequestError('OBS did not confirm the default camera filter state')
+        restored_settings = filters['Default'].get('filterSettings')
+        if baseline.get('settings') is not None and (
+            not isinstance(restored_settings, dict)
+            or any(restored_settings.get(key) != value for key, value in baseline['settings'].items())
+        ):
+            raise OBSRequestError('OBS did not confirm the restored camera filter settings')
 
 
 def _alignment_fraction(alignment, start_alignment, end_alignment):
@@ -619,6 +771,29 @@ def _scene_item_frame_center(transform):
     position_y = transform.get('positionY')
     width = transform.get('boundsWidth')
     height = transform.get('boundsHeight')
+    if transform.get('boundsType') == 'OBS_BOUNDS_NONE':
+        width = None
+        height = None
+        for source_key, start_key, end_key, scale_key, axis in (
+            ('sourceWidth', 'cropLeft', 'cropRight', 'scaleX', 'x'),
+            ('sourceHeight', 'cropTop', 'cropBottom', 'scaleY', 'y'),
+        ):
+            source = transform.get(source_key)
+            crop_start = transform.get(start_key, 0)
+            crop_end = transform.get(end_key, 0)
+            scale = transform.get(scale_key)
+            values = (source, crop_start, crop_end, scale)
+            if all(
+                not isinstance(value, bool)
+                and isinstance(value, (int, float))
+                and math.isfinite(value)
+                for value in values
+            ) and source - crop_start - crop_end > 0:
+                extent = (source - crop_start - crop_end) * abs(scale)
+                if axis == 'x':
+                    width = extent
+                else:
+                    height = extent
     if (
         isinstance(width, bool)
         or not isinstance(width, (int, float))
@@ -653,12 +828,12 @@ def _scene_item_frame_center(transform):
     align_y = _alignment_fraction(alignment, 4, 8)
     offset_x = (
         (0.5 - align_x)
-        * width
+        * abs(width)
         * (1 if scale_x >= 0 else -1)
     )
     offset_y = (
         (0.5 - align_y)
-        * height
+        * abs(height)
         * (1 if scale_y >= 0 else -1)
     )
     angle = math.radians(rotation)
@@ -667,54 +842,21 @@ def _scene_item_frame_center(transform):
     return center_x, center_y, abs(width), abs(height)
 
 
-def _keep_scene_item_frame(base_transform, transform, constrain_rotation):
+def _keep_scene_item_frame(base_transform, transform, rotation):
     center_x, center_y, frame_width, frame_height = (
         _scene_item_frame_center(base_transform)
     )
     transform['alignment'] = 0
     transform['positionX'] = center_x
     transform['positionY'] = center_y
-    if constrain_rotation:
+    if rotation:
         transform['boundsType'] = 'OBS_BOUNDS_SCALE_OUTER'
+        if rotation % 180 == 90:
+            frame_width, frame_height = frame_height, frame_width
         transform['boundsWidth'] = frame_width
         transform['boundsHeight'] = frame_height
         transform['boundsAlignment'] = 0
-
-
-def _apply_axis_resize(transform, axis, ratio):
-    if math.isclose(ratio, 1.0):
-        return
-    source_dimension = transform.get('sourceWidth' if axis == 'x' else 'sourceHeight')
-    crop_start = 'cropLeft' if axis == 'x' else 'cropTop'
-    crop_end = 'cropRight' if axis == 'x' else 'cropBottom'
-    scale_key = 'scaleX' if axis == 'x' else 'scaleY'
-
-    if ratio < 1:
-        transform[scale_key] = transform.get(scale_key, 1.0) * ratio
-        return
-    if (
-        isinstance(source_dimension, bool)
-        or not isinstance(source_dimension, (int, float))
-        or not math.isfinite(source_dimension)
-        or source_dimension <= 0
-    ):
-        raise OBSRequestError('OBS did not report camera source dimensions')
-
-    crop_start_value = transform.get(crop_start, 0)
-    crop_end_value = transform.get(crop_end, 0)
-    visible_dimension = source_dimension - crop_start_value - crop_end_value
-    if visible_dimension <= 1:
-        raise OBSRequestError(f'Camera crop leaves no image {axis.upper()}')
-    new_visible_dimension = max(1, round(visible_dimension / ratio))
-    additional_crop = visible_dimension - new_visible_dimension
-    start_addition = additional_crop // 2
-    transform[crop_start] = crop_start_value + start_addition
-    transform[crop_end] = crop_end_value + additional_crop - start_addition
-    transform[scale_key] = (
-        transform.get(scale_key, 1.0)
-        * visible_dimension
-        / new_visible_dimension
-    )
+        transform['cropToBounds'] = True
 
 
 def compute_scene_item_state(
@@ -766,8 +908,8 @@ def compute_scene_item_state(
 
     resize_x_ratio = min(max(resize_x_ratio, minimum_x_ratio), maximum_x_ratio, 5.0)
     resize_y_ratio = min(max(resize_y_ratio, minimum_y_ratio), maximum_y_ratio, 5.0)
-    _apply_axis_resize(transform, 'x', resize_x_ratio)
-    _apply_axis_resize(transform, 'y', resize_y_ratio)
+    if not (math.isclose(resize_x_ratio, 1.0) and math.isclose(resize_y_ratio, 1.0)):
+        transform['_ats_frame_resize'] = {'x_ratio': resize_x_ratio, 'y_ratio': resize_y_ratio}
 
     if horizontal_flip:
         transform['scaleX'] = -transform.get('scaleX', 1.0)
@@ -780,5 +922,5 @@ def compute_scene_item_state(
         or vertical_flip
         or rotation
     ):
-        _keep_scene_item_frame(base_transform, transform, bool(rotation))
+        _keep_scene_item_frame(base_transform, transform, rotation)
     return transform, camera_enabled

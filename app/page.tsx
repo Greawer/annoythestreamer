@@ -2,8 +2,6 @@
 
 import type React from "react"
 import { useState, useEffect, useRef, useCallback, useLayoutEffect } from "react"
-import { flushSync } from "react-dom"
-import { createRoot } from "react-dom/client"
 import { io, type Socket } from "socket.io-client"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -14,6 +12,9 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { Badge } from "@/components/ui/badge"
 import { FaceMemeArtwork } from "@/components/facememe-artwork"
 import { ImageMemeArtwork } from "@/components/imagememe-artwork"
+import { ClickerAdminPanel, ClickerDrawer, ClickerPricingPanel } from "@/components/clicker-game"
+import { AchievementsAdminPanel } from "@/components/achievements-admin"
+import { ACHIEVEMENT_CHECK_EVENT, AchievementToaster, AchievementsDetails } from "@/components/achievements"
 import { applySiteTheme, contrastingTextColor } from "@/lib/site-theme"
 import { createRequestId, formatPoints } from "@/lib/utils"
 import {
@@ -42,6 +43,7 @@ import {
   Footprints,
   Film,
   Archive,
+  Trophy,
 } from "lucide-react"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 
@@ -105,223 +107,6 @@ type ChatEvent = {
   my_vote: string[] | null
   my_stake: { choice_id: string; amount: number; state: string } | null
   settlement: { outcome: string; void: boolean; state: string } | null
-}
-
-async function encodeMemeArchiveCanvas(canvas: HTMLCanvasElement, errorMessage: string) {
-  const output = document.createElement("canvas")
-  output.width = 800
-  output.height = 600
-  const context = output.getContext("2d")
-  if (!context) throw new Error("Meme archive image could not be processed")
-  context.imageSmoothingEnabled = true
-  context.imageSmoothingQuality = "high"
-  context.drawImage(canvas, 0, 0, output.width, output.height)
-  return await new Promise<Blob>((resolve, reject) => {
-    output.toBlob((blob) => blob
-      ? resolve(blob)
-      : reject(new Error(errorMessage)), "image/png")
-  })
-}
-
-async function renderMemeArtworkCanvas(artwork: HTMLElement) {
-  const frame = artwork.getBoundingClientRect()
-  const sourceImage = artwork.querySelector("img")
-  let image: HTMLImageElement | null = null
-  let imageObjectUrl = ""
-  if (sourceImage) {
-    if (!sourceImage.complete) {
-      await new Promise<void>((resolve, reject) => {
-        sourceImage.addEventListener("load", () => resolve(), { once: true })
-        sourceImage.addEventListener("error", () => reject(new Error("Meme image could not be loaded for archiving")), { once: true })
-      })
-    }
-    if (sourceImage.naturalWidth === 0) throw new Error("Meme image could not be loaded for archiving")
-    if (typeof sourceImage.decode === "function") await sourceImage.decode()
-    const response = await fetch(sourceImage.currentSrc, { mode: "cors" })
-    if (!response.ok) throw new Error(`Meme image could not be fetched for archiving (HTTP ${response.status})`)
-    const imageBlob = await response.blob()
-    imageObjectUrl = URL.createObjectURL(imageBlob)
-    image = new Image()
-    image.src = imageObjectUrl
-    try {
-      await image.decode()
-    } catch (error) {
-      URL.revokeObjectURL(imageObjectUrl)
-      imageObjectUrl = ""
-      throw error
-    }
-  }
-
-  const canvas = document.createElement("canvas")
-  canvas.width = 1600
-  canvas.height = 1200
-  const context = canvas.getContext("2d")
-  if (!context) {
-    if (imageObjectUrl) URL.revokeObjectURL(imageObjectUrl)
-    throw new Error("Meme archive image could not be processed")
-  }
-  context.scale(2, 2)
-  if (image) {
-    context.drawImage(image, 0, 0, frame.width, frame.height)
-  } else {
-    context.fillStyle = getComputedStyle(artwork).backgroundColor
-    context.fillRect(0, 0, frame.width, frame.height)
-  }
-
-  const escapeXml = (value: string) => value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-  const textLines: string[] = []
-  const filters: string[] = []
-  Array.from(artwork.querySelectorAll("div"))
-    .filter((element) => element.children.length > 0
-      && Array.from(element.children).every((child) => child.tagName === "SPAN"))
-    .forEach((layer, layerIndex) => {
-      const style = getComputedStyle(layer)
-      const shadow = style.textShadow.match(/(rgba?\([^)]*\)|#[\da-f]+)\s+(-?[\d.]+)px\s+(-?[\d.]+)px\s+([\d.]+)px/i)
-      const filterId = `meme-text-shadow-${layerIndex}`
-      if (shadow) {
-        filters.push(
-          `<filter id="${filterId}" x="-30%" y="-30%" width="160%" height="160%">`
-          + `<feDropShadow dx="${shadow[2]}" dy="${shadow[3]}" stdDeviation="${Number(shadow[4]) / 2}" flood-color="${shadow[1]}"/>`
-          + "</filter>",
-        )
-      }
-
-      Array.from(layer.children).forEach((line) => {
-        const textNode = line.firstChild
-        if (!(textNode instanceof Text)) return
-        const visualLines = new Map<number, { text: string; left: number; right: number }>()
-        let offset = 0
-        Array.from(textNode.textContent ?? "").forEach((character) => {
-          const range = document.createRange()
-          range.setStart(textNode, offset)
-          offset += character.length
-          range.setEnd(textNode, offset)
-          const rect = range.getBoundingClientRect()
-          const lineTop = Math.round(rect.top * 100) / 100
-          const visualLine = visualLines.get(lineTop) ?? {
-            text: "",
-            left: rect.left,
-            right: rect.right,
-          }
-          visualLine.text += character
-          visualLine.left = Math.min(visualLine.left, rect.left)
-          visualLine.right = Math.max(visualLine.right, rect.right)
-          visualLines.set(lineTop, visualLine)
-        })
-
-        const metricsContext = document.createElement("canvas").getContext("2d")
-        if (!metricsContext) throw new Error("Meme archive text could not be measured")
-        metricsContext.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
-        const metrics = metricsContext.measureText("Mg")
-        const baselineOffset = metrics.fontBoundingBoxAscent || metrics.actualBoundingBoxAscent
-        Array.from(visualLines.entries())
-          .sort(([first], [second]) => first - second)
-          .forEach(([lineTop, visualLine]) => {
-            const x = (visualLine.left + visualLine.right) / 2 - frame.left
-            const y = lineTop - frame.top + baselineOffset
-            textLines.push(
-              `<text x="${x}" y="${y}" text-anchor="middle" font-family="${escapeXml(style.fontFamily)}"`
-              + ` font-size="${style.fontSize}" font-weight="${style.fontWeight}" font-style="${style.fontStyle}"`
-              + ` letter-spacing="${style.letterSpacing}" fill="${style.color}"`
-              + ` stroke="${style.webkitTextStrokeColor}" stroke-width="${Number.parseFloat(style.webkitTextStrokeWidth) || 0}"`
-              + ` stroke-linejoin="round"${shadow ? ` filter="url(#${filterId})"` : ""}>`
-              + `${escapeXml(visualLine.text)}</text>`,
-            )
-          })
-      })
-    })
-
-  const svg = [
-    '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200" viewBox="0 0 800 600">',
-    `<defs>${filters.join("")}</defs>`,
-    textLines.join(""),
-    "</svg>",
-  ].join("")
-  const textObjectUrl = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }))
-  const textImage = new Image()
-  textImage.src = textObjectUrl
-  try {
-    await textImage.decode()
-    context.setTransform(1, 0, 0, 1, 0, 0)
-    context.drawImage(textImage, 0, 0, canvas.width, canvas.height)
-    return canvas
-  } finally {
-    URL.revokeObjectURL(textObjectUrl)
-    if (imageObjectUrl) URL.revokeObjectURL(imageObjectUrl)
-  }
-}
-
-async function captureImageMemeArchive(image: string, toptext: string, bottomtext: string) {
-  const host = document.createElement("div")
-  Object.assign(host.style, {
-    position: "fixed",
-    left: "-10000px",
-    top: "0",
-    width: "800px",
-    height: "600px",
-    overflow: "hidden",
-    pointerEvents: "none",
-  })
-  document.body.appendChild(host)
-  const root = createRoot(host)
-
-  try {
-    flushSync(() => {
-    root.render(<ImageMemeArtwork image={image} toptext={toptext} bottomtext={bottomtext} />)
-    })
-    await document.fonts.ready
-
-    const artwork = host.firstElementChild
-    if (!(artwork instanceof HTMLElement)) throw new Error("Image Meme artwork did not render")
-    artwork.getBoundingClientRect()
-    const canvas = await renderMemeArtworkCanvas(artwork)
-    return await encodeMemeArchiveCanvas(canvas, "Image Meme archive image could not be encoded")
-  } finally {
-    flushSync(() => root.unmount())
-    host.remove()
-  }
-}
-
-async function captureFaceMemeArchive(toptext: string, bottomtext: string) {
-  const host = document.createElement("div")
-  Object.assign(host.style, {
-    position: "fixed",
-    left: "-10000px",
-    top: "0",
-    width: "800px",
-    height: "600px",
-    overflow: "hidden",
-    pointerEvents: "none",
-  })
-  document.body.appendChild(host)
-  const root = createRoot(host)
-
-  try {
-    flushSync(() => {
-      root.render(
-        <FaceMemeArtwork
-          preview
-          transparentBackground
-          toptext={toptext}
-          bottomtext={bottomtext}
-        />,
-      )
-    })
-    await document.fonts.ready
-    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
-
-    const artwork = host.firstElementChild
-    if (!(artwork instanceof HTMLElement)) throw new Error("Facememe artwork did not render")
-    const canvas = await renderMemeArtworkCanvas(artwork)
-    return await encodeMemeArchiveCanvas(canvas, "Facememe archive image could not be encoded")
-  } finally {
-    flushSync(() => root.unmount())
-    host.remove()
-  }
 }
 
 interface ManagedUser {
@@ -400,7 +185,7 @@ interface PointPricing {
       purchase_items: Record<string, number>
       use_default: number
       use_items: Record<string, number>
-      random: { purchase: -1; use: number }
+      random: { purchase: -1; use: number; discount_percent: number; favorite_discount_percent: number }
     }
   }
   proposal_rewards: Record<string, {
@@ -439,6 +224,7 @@ interface PointPricing {
     maximum_y_ratio: number
     jumpscare_hold_seconds: number
     jumpscare_fade_seconds: number
+    jumpscare_use_items: Record<string, number>
   }
 }
 
@@ -493,7 +279,7 @@ interface UsableRunningMeme {
 }
 
 interface RunningMemeRandom {
-  id: "random"
+  id: "random" | "random_favorite"
   available: boolean
   effective_use_price: number
 }
@@ -579,6 +365,11 @@ interface ShopCatalog {
 interface JumpscarePreset {
   name: string
   url: string
+  hold_seconds: number
+  fade_seconds: number
+  use_price: number
+  use_price_exception: boolean
+  price?: number
 }
 
 interface ObsReward {
@@ -880,8 +671,8 @@ function renderObsFilterPreview(
 
 const STANDARD_THEME: ThemeOption = {
   asset_id: STANDARD_THEME_ID,
-  name: "Greawerling",
-  title: "Greawerling",
+  name: "Streamerling",
+  title: "Streamerling",
   price: 0,
   owned: true,
   status: "owned",
@@ -968,7 +759,7 @@ export default function AnnoyTheStreamer() {
   const [actionError, setActionError] = useState("")
   const [pointsLoading, setPointsLoading] = useState(true)
   const [pointsError, setPointsError] = useState(false)
-  const [adminView, setAdminView] = useState<"users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares">("users")
+  const [adminView, setAdminView] = useState<"users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares" | "clicker" | "achievements">("users")
   const [lookupUsername, setLookupUsername] = useState("")
   const [managedUser, setManagedUser] = useState<ManagedUser | null>(null)
   const [adminBadges, setAdminBadges] = useState<BadgeAsset[]>([])
@@ -1245,6 +1036,14 @@ export default function AnnoyTheStreamer() {
   const [jumpscarePresetEditFile, setJumpscarePresetEditFile] = useState<File | null>(null)
   const jumpscarePresetEditFileRef = useRef<HTMLInputElement>(null)
   const [jumpscarePresetManageError, setJumpscarePresetManageError] = useState("")
+  const [jumpscarePresetHold, setJumpscarePresetHold] = useState("")
+  const [jumpscarePresetFade, setJumpscarePresetFade] = useState("")
+  const [jumpscarePresetUsePrice, setJumpscarePresetUsePrice] = useState("")
+  const [jumpscarePresetEditHold, setJumpscarePresetEditHold] = useState("")
+  const [jumpscarePresetEditFade, setJumpscarePresetEditFade] = useState("")
+  const [jumpscarePresetEditUsePrice, setJumpscarePresetEditUsePrice] = useState("")
+  const [newJumpscareUseItem, setNewJumpscareUseItem] = useState("")
+  const [newJumpscareUseItemPrice, setNewJumpscareUseItemPrice] = useState("")
   const [runningMemeSearch, setRunningMemeSearch] = useState("")
   const [shopAssets, setShopAssets] = useState<ShopCatalog>({
     emoji: [],
@@ -1266,6 +1065,11 @@ export default function AnnoyTheStreamer() {
   const [usableRunningMemes, setUsableRunningMemes] = useState<UsableRunningMeme[]>([])
   const [runningMemeRandom, setRunningMemeRandom] = useState<RunningMemeRandom>({
     id: "random",
+    available: false,
+    effective_use_price: -1,
+  })
+  const [runningMemeRandomFavorite, setRunningMemeRandomFavorite] = useState<RunningMemeRandom>({
+    id: "random_favorite",
     available: false,
     effective_use_price: -1,
   })
@@ -1434,6 +1238,17 @@ export default function AnnoyTheStreamer() {
   const nextTimeoutDeadline = timeoutDeadlines.length ? Math.min(...timeoutDeadlines) : null
 
   const socketRef = useRef<Socket | null>(null)
+  // admin-only troubleshooting toggle, kept in this browser only
+  const [adminShowPointShop, setAdminShowPointShop] = useState(false)
+  useEffect(() => {
+    setAdminShowPointShop(window.localStorage.getItem("ats-admin-show-point-shop") === "1")
+  }, [])
+  const toggleAdminPointShop = () => {
+    setAdminShowPointShop((current) => {
+      window.localStorage.setItem("ats-admin-show-point-shop", current ? "0" : "1")
+      return !current
+    })
+  }
   const localAudioContextRef = useRef<AudioContext | null>(null)
   const localAudioElementsRef = useRef(new Set<HTMLAudioElement>())
   const playedLocalJumpscareIdsRef = useRef(new Set<string>())
@@ -1618,7 +1433,10 @@ export default function AnnoyTheStreamer() {
       : current)
   }
 
-  const updateRunningMemeRandomUse = (value: number) => {
+  const updateRunningMemeRandomDiscount = (
+    field: "discount_percent" | "favorite_discount_percent",
+    value: number,
+  ) => {
     setPointPricing((current) => current
       ? {
           ...current,
@@ -1626,7 +1444,7 @@ export default function AnnoyTheStreamer() {
             ...current.catalog,
             running_meme: {
               ...current.catalog.running_meme,
-              random: { ...current.catalog.running_meme.random, use: value },
+              random: { ...current.catalog.running_meme.random, [field]: value },
             },
           },
         }
@@ -1675,6 +1493,41 @@ export default function AnnoyTheStreamer() {
           sound: { ...current.catalog.sound, play_items: playItems },
         },
       }
+    })
+  }
+
+  const updateJumpscareUseItemPrice = (key: string, value: number) => {
+    setPointPricing((current) => current
+      ? {
+          ...current,
+          obs_rewards: {
+            ...current.obs_rewards,
+            jumpscare_use_items: { ...current.obs_rewards.jumpscare_use_items, [key]: value },
+          },
+        }
+      : current)
+  }
+
+  const updateEditedJumpscareUseItemPrice = (key: string, rawValue: string) => {
+    setEditedCatalogPrices((current) => ({ ...current, [`jumpscare-use:${key}`]: rawValue }))
+    if (!/^\d+$/.test(rawValue)) return
+    const price = Number(rawValue)
+    if (!Number.isSafeInteger(price)) return
+    setPricingError("")
+    updateJumpscareUseItemPrice(key, price)
+  }
+
+  const removeJumpscareUseItemPrice = (key: string) => {
+    setEditedCatalogPrices((current) => {
+      const updated = { ...current }
+      delete updated[`jumpscare-use:${key}`]
+      return updated
+    })
+    setPointPricing((current) => {
+      if (!current) return current
+      const items = { ...current.obs_rewards.jumpscare_use_items }
+      delete items[key]
+      return { ...current, obs_rewards: { ...current.obs_rewards, jumpscare_use_items: items } }
     })
   }
 
@@ -2607,6 +2460,9 @@ export default function AnnoyTheStreamer() {
     try {
       const formData = new FormData()
       formData.set("name", name)
+      formData.set("hold_seconds", jumpscarePresetHold.trim())
+      formData.set("fade_seconds", jumpscarePresetFade.trim())
+      formData.set("use_price", jumpscarePresetUsePrice.trim())
       if (jumpscarePresetFile) formData.set("file", jumpscarePresetFile)
       else formData.set("source_url", jumpscarePresetUrl.trim())
       const response = await fetch("/api/admin/obs/jumpscare-presets", {
@@ -2620,6 +2476,9 @@ export default function AnnoyTheStreamer() {
       setJumpscarePresetName("")
       setJumpscarePresetUrl("")
       setJumpscarePresetFile(null)
+      setJumpscarePresetHold("")
+      setJumpscarePresetFade("")
+      setJumpscarePresetUsePrice("")
       setJumpscarePresetNotice(`${result.preset.name} added.`)
       await loadJumpscarePresets()
       setShopAssets(await fetchShopCatalog())
@@ -2644,6 +2503,9 @@ export default function AnnoyTheStreamer() {
     try {
       const formData = new FormData()
       formData.set("name", name)
+      formData.set("hold_seconds", jumpscarePresetEditHold.trim())
+      formData.set("fade_seconds", jumpscarePresetEditFade.trim())
+      formData.set("use_price", jumpscarePresetEditUsePrice.trim())
       if (jumpscarePresetEditFile) formData.set("file", jumpscarePresetEditFile)
       else if (jumpscarePresetEditUrl.trim()) formData.set("source_url", jumpscarePresetEditUrl.trim())
       const response = await fetch(
@@ -2657,6 +2519,9 @@ export default function AnnoyTheStreamer() {
       setSelectedJumpscarePresetName(result.preset.name)
       setJumpscarePresetLookup(result.preset.name)
       setJumpscarePresetEditName(result.preset.name)
+      setJumpscarePresetEditHold(String(result.preset.hold_seconds))
+      setJumpscarePresetEditFade(String(result.preset.fade_seconds))
+      setJumpscarePresetEditUsePrice(result.preset.use_price_exception ? String(result.preset.use_price) : "")
       setJumpscarePresetEditUrl("")
       setJumpscarePresetEditFile(null)
       setJumpscarePresetNotice(`${result.preset.name} updated.`)
@@ -3138,6 +3003,7 @@ export default function AnnoyTheStreamer() {
     }
   }
 
+  const clickerPricingSaveRef = useRef<(() => Promise<void>) | null>(null)
   const savePointPricing = async (announceActivity = false, successNotice = "Pricing saved.") => {
     if (!pointPricing) return
     if (Object.values(pointPricing.obs_rewards.camera_effect_durations).some((value) =>
@@ -3160,6 +3026,7 @@ export default function AnnoyTheStreamer() {
     setPricingError("")
     setPricingNotice("")
     try {
+      await clickerPricingSaveRef.current?.()
       const response = await fetch("/api/admin/pricing", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -3219,11 +3086,15 @@ export default function AnnoyTheStreamer() {
       || !result.random
       || typeof result.random.available !== "boolean"
       || typeof result.random.effective_use_price !== "number"
+      || !result.random_favorite
+      || typeof result.random_favorite.available !== "boolean"
+      || typeof result.random_favorite.effective_use_price !== "number"
     ) {
       throw new Error(result.message || "Could not load usable running memes")
     }
     setUsableRunningMemes(result.items as UsableRunningMeme[])
     setRunningMemeRandom(result.random as RunningMemeRandom)
+    setRunningMemeRandomFavorite(result.random_favorite as RunningMemeRandom)
     setRunningMemeLoadError("")
   }, [])
 
@@ -3651,12 +3522,12 @@ useEffect(() => {
 	if (isAdmin) {
 	  socket.on('button_press_audio', (event: { action_id?: unknown }) => {
 	    if (typeof event?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(event.action_id)) return
-	    playLocalAudio("/sounds/button/button.mp3")
+	    playLocalAudio("/sounds/button/button-placeholder.mp3")
 	  })
 
 	  socket.on('button_reward_audio', (event: { action_id?: unknown }) => {
 	    if (typeof event?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(event.action_id)) return
-	    playLocalAudio("/sounds/button/yay.mp3")
+	    playLocalAudio("/sounds/button/yay-placeholder.mp3")
 	  })
 
 	  socket.on('playsound', (event: { file?: unknown; loudness?: unknown }) => {
@@ -3680,7 +3551,7 @@ useEffect(() => {
 	      || playedLocalJumpscareIdsRef.current.has(event.job_id)
 	    ) return
 	    playedLocalJumpscareIdsRef.current.add(event.job_id)
-	    playLocalAudio('/sounds/jumpscare/jumpscare.mp3')
+	    playLocalAudio('/sounds/jumpscare/jumpscare-placeholder.mp3')
 	  })
 
 	  socket.on('tts_generated', (event: { _id?: unknown; filepath?: unknown }) => {
@@ -3699,6 +3570,9 @@ useEffect(() => {
 	  })
 	}
 
+	socket.on('achievements_pending', () => {
+		window.dispatchEvent(new Event(ACHIEVEMENT_CHECK_EVENT))
+	})
 	socket.on('points_changed', () => {
 	  void refreshCurrentPoints()
 	  void refreshVisibleUserInfo(username)
@@ -3989,6 +3863,11 @@ useEffect(() => {
     available: false,
     effective_use_price: -1,
   })
+  setRunningMemeRandomFavorite({
+    id: "random_favorite",
+    available: false,
+    effective_use_price: -1,
+  })
   setRunningMemeLoadError("")
   if (!username) return
 
@@ -4167,10 +4046,43 @@ useEffect(() => {
     const timeout = window.setTimeout(async () => {
       setJumpscarePhotoPreviewLoading(true)
       try {
+        let parsedUrl: URL
+        try {
+          parsedUrl = new URL(sourceUrl)
+        } catch {
+          throw new Error("Enter a valid image URL")
+        }
+        const isLocalArchive = parsedUrl.origin === window.location.origin && (
+          /^\/(?:static\/)?img\/meme\/(?:facememe|imagememe|normalmeme)\/archive\/[^/]+$/.test(parsedUrl.pathname)
+          || /^\/api\/archive\/(?:facememe|imagememe)\/thumbnail\/[^/]+$/.test(parsedUrl.pathname)
+        )
+        let body: BodyInit
+        let headers: HeadersInit | undefined
+        if (isLocalArchive) {
+          const archiveResponse = await fetch(parsedUrl.href, {
+            credentials: "same-origin",
+            redirect: "error",
+            signal: controller.signal,
+          })
+          if (!archiveResponse.ok) {
+            throw new Error(
+              archiveResponse.status === 403
+                ? "Archive access is required for this image."
+                : `Image URL could not be loaded (HTTP ${archiveResponse.status})`,
+            )
+          }
+          const archiveImage = await archiveResponse.blob()
+          const form = new FormData()
+          form.set("file", archiveImage, "archive-image")
+          body = form
+        } else {
+          headers = { "Content-Type": "application/json" }
+          body = JSON.stringify({ url: sourceUrl })
+        }
         const response = await fetch("/api/jumpscare/preview", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: sourceUrl }),
+          headers,
+          body,
           signal: controller.signal,
         })
         if (!response.ok) {
@@ -4221,7 +4133,9 @@ useEffect(() => {
     const statusOrder = { available: 0, owned: 1, unavailable: 2 }
     const filtered = shopAssets[category]
       .filter((asset) => `${asset.title ?? ""} ${asset.name}`.toLowerCase().includes(query))
-    if (category === "running_meme") return filtered
+    if (category === "running_meme") {
+      return filtered.sort((left, right) => statusOrder[left.status] - statusOrder[right.status])
+    }
     return filtered.sort((left, right) =>
         statusOrder[left.status] - statusOrder[right.status]
         || compareNaturalNames(left.name, right.name),
@@ -4231,10 +4145,10 @@ useEffect(() => {
   const isAdminRankManager = permission("admin_console")
   const moderatorRankNames = ["vip", "user"]
   const rankPowerOrder = [
-    "greawerling moderator",
+    "streamerling moderator",
     "vip moderator",
     "moderator",
-    "greawerling",
+    "streamerling",
     "vip",
     "user",
   ]
@@ -4528,8 +4442,24 @@ useEffect(() => {
     }
   }
 
+  const trackActivity = (kind: "chat_popout" | "link_visit" | "sound_preview" | "theme_preview", subject = "") => {
+    if (!username) return
+    void fetch("/api/activity", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind, subject }),
+      keepalive: true,
+    })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((body) => {
+        if (body?.unlocked?.length) window.dispatchEvent(new Event(ACHIEVEMENT_CHECK_EVENT))
+      })
+      .catch(() => undefined)
+  }
+
   const openChatWindow = () => {
     const chatUrl = `${window.location.origin}/chat`
+    trackActivity("chat_popout")
     if (window.matchMedia("(orientation: portrait)").matches) {
       window.location.assign(chatUrl)
       return
@@ -4927,6 +4857,7 @@ useEffect(() => {
         toptext?: string
         bottomtext?: string
         skipped?: boolean
+        rendered?: boolean
         error?: string
       } | null
       cursor: string
@@ -4951,6 +4882,7 @@ useEffect(() => {
           (key) => item[key] === undefined || typeof item[key] === "string",
         )
         && (item.skipped === undefined || typeof item.skipped === "boolean")
+        && (item.rendered === undefined || typeof item.rendered === "boolean")
     }
     const requestBackfillNext = async (url: string): Promise<BackfillNextResult> => {
       let lastError: Error | null = null
@@ -5083,15 +5015,18 @@ useEffect(() => {
           recordFailure(kind, item.error)
           continue
         }
+        if (item.rendered) {
+          // Image Memes are rendered and stored by the server while scanning.
+          counts[kind] += 1
+          updateBackfillStatus()
+          continue
+        }
 
         try {
-          const image = kind === "normalmeme"
-            ? await captureImageMemeArchive(item.image || "", item.toptext || "", item.bottomtext || "")
-            : await captureFaceMemeArchive(item.toptext || "", item.bottomtext || "")
+          if (kind === "normalmeme") throw new Error("Image Meme archives are rendered by the server")
           const form = new FormData()
           form.set("kind", kind)
           form.set("action_id", item.id)
-          form.set("image", image, `${item.id}.png`)
           const saveResponse = await fetch("/api/admin/meme-archives/backfill/save", {
             method: "POST",
             body: form,
@@ -5632,7 +5567,22 @@ useEffect(() => {
 
 	const deleteMessage = (id: string) => {
 	  if (!socketRef.current?.connected) {
-      setChatError("Chat is not connected. The message was not deleted.")
+      void fetch("/api/chat-message/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messageId: id }),
+      })
+        .then(async (response) => {
+          const result = await response.json().catch(() => ({}))
+          if (!response.ok || result?.status !== "ok") {
+            setChatError(result?.message || "The message could not be deleted.")
+            return
+          }
+          setChatMessages((current) => current.map((message) => message.id === id
+            ? { id: message.id, system: true, message: "message deleted", deleted: true }
+            : message))
+        })
+        .catch(() => setChatError("Chat could not reach the server. The message was not deleted."))
       return
     }
 		socketRef.current.emit(
@@ -5788,10 +5738,9 @@ useEffect(() => {
   }
 
   const saveFaceMemeArchive = async (archive: PendingFaceMemeArchive) => {
-    const renderedImage = await captureFaceMemeArchive(archive.toptext, archive.bottomtext)
+    // The server renders the transparent text image itself, with the same fonts as the live page.
     const archiveForm = new FormData()
     archiveForm.set("request_id", archive.request_id)
-    archiveForm.set("image", renderedImage, `${archive.request_id}.png`)
     const response = await fetch("/api/facememe/archive", {
       method: "POST",
       body: archiveForm,
@@ -5851,14 +5800,9 @@ useEffect(() => {
     if (result.normalmeme_archive) {
       try {
         const archive = result.normalmeme_archive
-        const renderedImage = await captureImageMemeArchive(
-          archive.image,
-          archive.toptext,
-          archive.bottomtext,
-        )
+        // The server renders the archive image itself (same fonts as the live page, GIFs stay animated).
         const archiveForm = new FormData()
         archiveForm.set("request_id", archive.request_id)
-        archiveForm.set("image", renderedImage, `${archive.request_id}.png`)
         const archiveResponse = await fetch("/api/imagememe/archive", {
           method: "POST",
           body: archiveForm,
@@ -5958,16 +5902,22 @@ useEffect(() => {
       return
     }
     setActionError("")
+    const requestKey = `running_meme:${assetId}`
+    const requestId = getPaidUseRequestId(requestKey)
     socket.emit(
       "run_running_meme",
-      { asset_id: assetId, request_id: crypto.randomUUID() },
+      { asset_id: assetId, request_id: requestId },
       (result?: { status?: string; code?: string; message?: string; points?: number }) => {
         if (result?.status !== "ok") {
           if (typeof result?.points === "number") acceptPointBalance(result.points)
+          if (result?.code === "insufficient_points" || result?.code === "request_id_conflict" || result?.code === "action_failed") {
+            clearPaidUseRequestId(requestKey)
+          }
           setActionError(result?.message || "Running-meme request could not be confirmed. Retry it.")
           return
         }
         acceptPointBalance(result.points)
+        clearPaidUseRequestId(requestKey)
       },
     )
   }
@@ -6008,6 +5958,7 @@ useEffect(() => {
   }
 
   const previewShopSound = (sound: ShopAsset) => {
+    trackActivity("sound_preview", sound.asset_id)
     previewAudioRef.current?.pause()
     const audio = new Audio(sound.url)
     audio.volume = Math.max(0, Math.min(1, sound.loudness ?? 1))
@@ -6177,7 +6128,7 @@ useEffect(() => {
     }
   }
 
-  const buttonAlreadyPressed = ["greawerling", "greawerling moderator"].includes(currentRank.toLowerCase())
+  const buttonAlreadyPressed = ["streamerling", "streamerling moderator"].includes(currentRank.toLowerCase())
 
   const purchaseObsReward = async (
     reward: ObsReward,
@@ -6290,7 +6241,8 @@ useEffect(() => {
       ? new File([jumpscarePhotoBlob], "jumpscare", { type: jumpscarePhotoBlob.type })
       : null)
     const expectedPrice = presetName
-      ? reward.preset_price ?? reward.price
+      ? shopAssets.jumpscare_presets.find((preset) => preset.name === presetName)?.price
+        ?? reward.preset_price ?? reward.price
       : reward.custom_price ?? reward.price
     if (presetName) {
       if (!shopAssets.jumpscare_presets.some((preset) => preset.name === presetName)) {
@@ -6306,7 +6258,12 @@ useEffect(() => {
       )
       return
     }
-    const requestId = createRequestId()
+    const requestKey = presetName
+      ? `jumpscare:preset:${presetName}`
+      : jumpscarePhotoFile
+        ? `jumpscare:file:${jumpscarePhotoFile.name}:${jumpscarePhotoFile.size}:${jumpscarePhotoFile.lastModified}`
+        : `jumpscare:url:${jumpscarePhotoUrl.trim()}`
+    const requestId = getPaidUseRequestId(requestKey)
     pendingJumpscarePurchases.current += 1
     setObsRewardError("")
     try {
@@ -6321,9 +6278,13 @@ useEffect(() => {
       })
       const result = await response.json()
       if (!response.ok || result.status !== "ok") {
+        if (["insufficient_points", "request_id_conflict", "action_failed", "action_unavailable"].includes(result.code)) {
+          clearPaidUseRequestId(requestKey)
+        }
         throw new Error(result.message || "Jumpscare reward could not be purchased")
       }
       acceptPointBalance(result.points)
+      clearPaidUseRequestId(requestKey)
     } catch (error) {
       setObsRewardError(error instanceof Error ? error.message : "Jumpscare reward could not be purchased")
     } finally {
@@ -6643,10 +6604,10 @@ useEffect(() => {
         })()}
         {category === "jumpscare" && shopAssets.obs_rewards.find((reward) => reward.id === "jumpscare") && (() => {
           const reward = shopAssets.obs_rewards.find((item) => item.id === "jumpscare")!
-          const selectedPrice = jumpscareMode === "select"
-            ? reward.preset_price ?? reward.price
-            : reward.custom_price ?? reward.price
           const selectedPreset = shopAssets.jumpscare_presets.find((preset) => preset.name === selectedJumpscarePreset)
+          const selectedPrice = jumpscareMode === "select"
+            ? selectedPreset?.price ?? reward.preset_price ?? reward.price
+            : reward.custom_price ?? reward.price
           const previewImage = jumpscareMode === "select" ? selectedPreset?.url : jumpscarePhotoPreviewUrl
           const hasPhoto = jumpscareMode === "select"
             ? Boolean(selectedPreset)
@@ -7283,6 +7244,8 @@ if (!username) {
       className="relative isolate min-h-screen gradient-bg p-2 sm:p-4"
       style={{ background: activeTheme.primary_color }}
     >
+      {!isChatOnly && <ClickerDrawer username={username} isStreaming={isStreaming} />}
+      {!isChatOnly && username && <AchievementToaster username={username} />}
       {isChatOnly && (
         <style>{`
           [data-chat-only="true"] { height: 100dvh; min-height: 100dvh; overflow: hidden; padding: 0.5rem; }
@@ -7314,6 +7277,7 @@ if (!username) {
           >
             <a
               href="https://discord.gg/npQhVDSE6G"
+              onClick={() => trackActivity("link_visit", "discord")}
               target="_blank"
               rel="noreferrer"
               aria-label="Discord"
@@ -7326,6 +7290,7 @@ if (!username) {
             </a>
             <a
               href="https://app.plex.tv/desktop"
+              onClick={() => trackActivity("link_visit", "plex")}
               target="_blank"
               rel="noreferrer"
               aria-label="Plex"
@@ -7338,6 +7303,7 @@ if (!username) {
             </a>
             <a
               href="https://github.com/Greawer"
+              onClick={() => trackActivity("link_visit", "github")}
               target="_blank"
               rel="noreferrer"
               aria-label="GitHub"
@@ -7473,7 +7439,7 @@ if (!username) {
         <div data-chat-layout className="relative flex flex-col md:grid md:grid-cols-1 landscape:grid landscape:grid-cols-[repeat(auto-fit,320px)] gap-3 sm:gap-4 landscape:items-start landscape:justify-center">
           {/* --- Left Column: Send Chaos --- */}
           <div className="relative z-10 order-1 md:order-1 landscape:order-3">
-            <Card className={`card-hover relative flex flex-col h-[780px] max-h-[120dvh] overflow-hidden md:h-[975px] landscape:h-[calc(100dvh_-_12rem)] landscape:max-h-none landscape:overflow-visible landscape:!transition-[transform,box-shadow] ${isChatRestricted ? "opacity-60 grayscale" : ""}`}>
+            <Card className={`card-hover relative flex flex-col h-[780px] max-h-[120dvh] overflow-hidden md:h-[975px] landscape:h-[calc(100dvh_-_12rem)] landscape:min-h-[500px] landscape:max-h-none landscape:overflow-visible landscape:!transition-[transform,box-shadow] ${isChatRestricted ? "opacity-60 grayscale" : ""}`}>
               <CardHeader className="pb-2 sm:pb-3 flex-shrink-0">
                 <CardTitle className="text-base sm:text-lg">Annoy the Streamer</CardTitle>
                 <CardDescription className="text-xs">Make it unwatchable</CardDescription>
@@ -7486,15 +7452,19 @@ if (!username) {
                   value={activeTab}
                   onValueChange={(value) => {
                     setActiveTab(value)
-                    if (value === "obs_videos") {
+                    if (value === "obs_videos" || value === "jumpscare") {
                       setShopError("")
+                      setObsRewardError("")
                       void fetchShopCatalog()
                         .then(setShopAssets)
                         .catch((error) => {
                           setShopError(
                             error instanceof Error ? error.message : "Could not load the Point Shop",
                           )
-                          console.error("Could not refresh OBS videos:", error)
+                          setObsRewardError(
+                            error instanceof Error ? error.message : "Could not refresh the list",
+                          )
+                          console.error("Could not refresh OBS catalog:", error)
                         })
                     }
                   }}
@@ -7538,9 +7508,9 @@ if (!username) {
                   </TabsList>
 
                   {/* --- Face Meme Tab --- */}
-                  <TabsContent value="facememe" className="space-y-2 sm:space-y-3 mt-0 flex flex-col landscape:flex-1 landscape:min-h-0">
-                    <form autoComplete="off" onSubmit={handleFaceMemeSubmit} className="flex flex-col landscape:h-full">
-                      <div className="flex-1 space-y-2 sm:space-y-3">
+                  <TabsContent value="facememe" className="mt-0 flex min-h-0 flex-1 flex-col">
+                    <form autoComplete="off" onSubmit={handleFaceMemeSubmit} className="flex min-h-0 flex-1 flex-col">
+                      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto scrollbar-outset sm:space-y-3">
                         <div>
                           <label className="text-xs font-medium mb-1 block">Top Text</label>
                           <Input
@@ -7586,16 +7556,16 @@ if (!username) {
                           </div>
                         )}
                       </div>
-                              <Button type="submit" aria-label="Send Face Meme" disabled={!canAffordAction("facemememe")} className="w-full h-7 sm:h-8 text-xs sm:text-sm mt-3 md:mt-3 landscape:mt-auto disabled:grayscale">
+                              <Button type="submit" aria-label="Send Face Meme" disabled={!canAffordAction("facemememe")} className="w-full h-7 sm:h-8 text-xs sm:text-sm mt-3 shrink-0 disabled:grayscale">
                                 {actionButtonText("facemememe")}
                       </Button>
                     </form>
                   </TabsContent>
 
                   {/* --- Image Meme Tab --- */}
-                  <TabsContent value="imagememe" className="space-y-2 sm:space-y-3 mt-0 flex flex-col landscape:flex-1 landscape:min-h-0">
-                    <form autoComplete="off" onSubmit={handleImageMemeSubmit} className="flex flex-col landscape:h-full">
-                      <div className="min-h-0 flex-1 space-y-2 sm:space-y-3">
+                  <TabsContent value="imagememe" className="mt-0 flex min-h-0 flex-1 flex-col">
+                    <form autoComplete="off" onSubmit={handleImageMemeSubmit} className="flex min-h-0 flex-1 flex-col">
+                      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto scrollbar-outset sm:space-y-3">
                         <div>
                           <label className="text-xs font-medium mb-1 block">Image</label>
                           <div className="flex gap-2">
@@ -7719,7 +7689,7 @@ if (!username) {
                           </div>
                         )}
                       </div>
-                      <Button type="submit" aria-label="Send Image Meme" disabled={!canAffordAction("normalmeme") || imageMemePreviewLoading || Boolean(imageMemeImage.trim() && !imageMemeUrlPreview)} className="w-full h-7 sm:h-8 text-xs sm:text-sm mt-3 md:mt-3 landscape:mt-auto disabled:grayscale">
+                      <Button type="submit" aria-label="Send Image Meme" disabled={!canAffordAction("normalmeme") || imageMemePreviewLoading || Boolean(imageMemeImage.trim() && !imageMemeUrlPreview)} className="w-full h-7 sm:h-8 text-xs sm:text-sm mt-3 shrink-0 disabled:grayscale">
                         {actionButtonText("normalmeme")}
                       </Button>
                     </form>
@@ -7768,7 +7738,7 @@ if (!username) {
                   </TabsContent>
                   {/* --- Sound Tab --- */}
 <TabsContent value="soundboard" className="mt-0 flex flex-col landscape:flex-1 landscape:min-h-0">
-  <ScrollArea className="landscape:flex-1 landscape:max-h-full landscape:overflow-y-auto">
+  <ScrollArea className="min-w-0 [&>[data-radix-scroll-area-viewport]>div]:!block landscape:flex-1 landscape:max-h-full landscape:overflow-y-auto">
     <div className="mb-2">
       <Input
         value={soundSearch}
@@ -7780,7 +7750,7 @@ if (!username) {
     {assetLoadError && <p role="alert" className="text-xs text-destructive">{assetLoadError}</p>}
     <div className="space-y-2 pr-1">
       {filteredSounds.map((sound) => (
-        <div key={sound.asset_id} className="flex min-w-0 items-center gap-2 rounded-md border p-2">
+        <div key={sound.asset_id} className="grid w-full min-w-0 grid-cols-[2rem_minmax(0,1fr)_2rem] items-center gap-2 overflow-hidden rounded-md border p-2">
           <Button
             type="button"
             variant="outline"
@@ -7825,14 +7795,14 @@ if (!username) {
                       aria-label="Search running memes"
                       className="mb-2 h-7 flex-shrink-0 text-xs sm:h-8 sm:text-sm"
                     />
-                    <ScrollArea className="min-h-0 flex-1">
+                    <ScrollArea className="min-h-0 min-w-0 flex-1 [&>[data-radix-scroll-area-viewport]>div]:!block">
                       {runningMemeLoadError && (
                         <p role="alert" className="py-2 text-xs text-destructive">
                           {runningMemeLoadError}
                         </p>
                       )}
                       {runningMemeRandom.available && (
-                        <div className="mb-2 flex items-center gap-2 rounded-md border p-2">
+                        <div className="mb-2 grid w-full min-w-0 grid-cols-[2rem_minmax(0,1fr)_auto] items-center gap-2 overflow-hidden rounded-md border p-2">
                           <RunningMemeRandomPreview items={usableRunningMemes} />
                           <div className="min-w-0 flex-1">
                             <p className="truncate text-xs font-medium">Random</p>
@@ -7858,8 +7828,35 @@ if (!username) {
                           </Button>
                         </div>
                       )}
+                      {runningMemeRandomFavorite.available && (
+                        <div className="mb-2 grid w-full min-w-0 grid-cols-[2rem_minmax(0,1fr)_auto] items-center gap-2 overflow-hidden rounded-md border p-2">
+                          <RunningMemeRandomPreview items={usableRunningMemes.filter((meme) => meme.favorite)} />
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-medium">Random Favorite</p>
+                            <p className="text-[10px] text-muted-foreground">
+                              {runningMemeRandomFavorite.effective_use_price < 0
+                                ? "Unavailable"
+                                : `${formatPoints(runningMemeRandomFavorite.effective_use_price)}❖`}
+                            </p>
+                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={
+                              runningMemeRandomFavorite.effective_use_price < 0
+                              || currentPoints === null
+                              || currentPoints < runningMemeRandomFavorite.effective_use_price
+                            }
+                            onClick={() => playRunningMeme("random_favorite")}
+                            aria-label="Run random favorite running meme"
+                            className="h-7 gap-1 px-2 text-[10px] sm:text-xs"
+                          >
+                            <Footprints className="h-3 w-3" />
+                          </Button>
+                        </div>
+                      )}
                       {filteredRunningMemes.map((meme) => (
-                        <div key={meme.id} className="mb-2 flex items-center gap-2 rounded-md border p-2">
+                        <div key={meme.id} className="mb-2 grid w-full min-w-0 grid-cols-[2rem_minmax(0,1fr)_auto_auto] items-center gap-2 overflow-hidden rounded-md border p-2">
                           <img
                             src={meme.url}
                             alt={meme.display_name}
@@ -7954,7 +7951,7 @@ if (!username) {
                     setAdminNotice("")
                     setAdminError("")
                   }
-                  setAdminView(value as "users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares")
+                  setAdminView(value as "users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares" | "clicker" | "achievements")
                 }} className="flex flex-col landscape:h-full">
                   <TabsList
                     data-columns={isAdmin ? "3" : "2"}
@@ -7976,6 +7973,11 @@ if (!username) {
                     {permission("admin_console") && (
                       <TabsTrigger value="pricing" className="gap-1 text-[10px] sm:text-xs px-1">
                         ❖ Pricing
+                      </TabsTrigger>
+                    )}
+                    {permission("admin_console") && (
+                      <TabsTrigger value="clicker" className="gap-1 text-[10px] sm:text-xs px-1">
+                        ! Clicker
                       </TabsTrigger>
                     )}
                     {permission("admin_console") && (
@@ -8023,6 +8025,11 @@ if (!username) {
                         <Palette className="h-3 w-3" /> Themes
                       </TabsTrigger>
                     )}
+                    {permission("admin_console") && (
+                      <TabsTrigger value="achievements" className="gap-1 text-[10px] sm:text-xs px-1">
+                        <Trophy className="h-3 w-3" /> Achievements
+                      </TabsTrigger>
+                    )}
                   </TabsList>
                   <TabsContent value="users" className="mt-0 space-y-3 landscape:flex-1 landscape:min-h-0 landscape:overflow-y-auto landscape:scrollbar-outset">
                     <div className="space-y-3">
@@ -8064,6 +8071,7 @@ if (!username) {
                                 : <span className="text-muted-foreground">None</span>}
                             </div>
                           </div>
+                          <AchievementsDetails username={managedUser.username} className="text-sm" />
                           {permission("admin_console") && (
                             <form
                               className="space-y-2"
@@ -8357,6 +8365,13 @@ if (!username) {
                           {initialAccountPointsSaving ? "Saving..." : "Save initial settings"}
                         </Button>
                       </div>
+                      {isAdmin && (
+                        <div className="space-y-2 border-t pt-4">
+                          <Button type="button" variant="outline" className="w-full" onClick={toggleAdminPointShop}>
+                            {adminShowPointShop ? "Hide Point Shop" : "Show Point Shop"}
+                          </Button>
+                        </div>
+                      )}
                       <div className="space-y-2 border-t pt-4">
                         <Button
                           type="button"
@@ -8479,6 +8494,12 @@ if (!username) {
                       </div>
                     </TabsContent>
                   )}
+                  {permission("admin_console") && <TabsContent value="achievements" className="mt-0 landscape:flex-1 landscape:min-h-0 landscape:overflow-y-auto landscape:scrollbar-outset">
+                    {adminView === "achievements" && <AchievementsAdminPanel />}
+                  </TabsContent>}
+                  {permission("admin_console") && <TabsContent value="clicker" className="mt-0 landscape:flex-1 landscape:min-h-0 landscape:overflow-y-auto landscape:scrollbar-outset">
+                    {adminView === "clicker" && <ClickerAdminPanel />}
+                  </TabsContent>}
                   {permission("admin_console") && <TabsContent value="pricing" className="mt-0 landscape:flex-1 landscape:min-h-0 landscape:overflow-y-auto landscape:scrollbar-outset">
                     {pricingLoading && <p className="text-sm text-muted-foreground">Loading...</p>}
                     {pointPricing && (
@@ -8991,15 +9012,29 @@ if (!username) {
                               </label>
                             </div>
                               <label className="block space-y-1 text-xs">
-                                <span>Random use price</span>
+                                <span>Random discount (%)</span>
                                 <Input
                                   className="w-full"
-                                  aria-label="Random running-meme use price"
+                                  aria-label="Random running-meme discount percentage"
                                   type="number"
                                   min={0}
+                                  max={100}
                                   step={1}
-                                  value={pointPricing.catalog.running_meme.random.use}
-                                  onChange={(event) => updateRunningMemeRandomUse(event.target.valueAsNumber)}
+                                  value={pointPricing.catalog.running_meme.random.discount_percent}
+                                  onChange={(event) => updateRunningMemeRandomDiscount("discount_percent", event.target.valueAsNumber)}
+                                />
+                              </label>
+                              <label className="block space-y-1 text-xs">
+                                <span>Random Favorite discount (%)</span>
+                                <Input
+                                  className="w-full"
+                                  aria-label="Random Favorite running-meme discount percentage"
+                                  type="number"
+                                  min={0}
+                                  max={100}
+                                  step={1}
+                                  value={pointPricing.catalog.running_meme.random.favorite_discount_percent}
+                                  onChange={(event) => updateRunningMemeRandomDiscount("favorite_discount_percent", event.target.valueAsNumber)}
                                 />
                               </label>
                           </section>
@@ -9082,6 +9117,78 @@ if (!username) {
                                 </label>
                               ))}
                             </div>
+                            <details className="rounded-md border px-3 py-2">
+                              <summary className="cursor-pointer text-xs font-medium">
+                                Use exceptions ({Object.keys(pointPricing.obs_rewards.jumpscare_use_items ?? {}).length})
+                              </summary>
+                              <div className="space-y-2 pt-2">
+                                <form
+                                  autoComplete="off"
+                                  className="flex flex-col gap-2"
+                                  onSubmit={(event) => {
+                                    event.preventDefault()
+                                    const item = newJumpscareUseItem.trim()
+                                    const rawPrice = newJumpscareUseItemPrice || String(pointPricing.obs_rewards.prices.jumpscare_preset)
+                                    const price = /^\d+$/.test(rawPrice) ? Number(rawPrice) : NaN
+                                    if (
+                                      !item ||
+                                      Object.prototype.hasOwnProperty.call(pointPricing.obs_rewards.jumpscare_use_items ?? {}, item) ||
+                                      !Number.isSafeInteger(price)
+                                    ) {
+                                      setPricingError("Enter a jumpscare filename and a non-negative whole-number use price.")
+                                      return
+                                    }
+                                    updateJumpscareUseItemPrice(item, price)
+                                    setNewJumpscareUseItem("")
+                                    setNewJumpscareUseItemPrice("")
+                                  }}
+                                >
+                                  <Input
+                                    value={newJumpscareUseItem}
+                                    onChange={(event) => setNewJumpscareUseItem(event.target.value)}
+                                    placeholder="Jumpscare filename"
+                                    aria-label="New jumpscare use filename"
+                                    className="w-full"
+                                  />
+                                  <div className="flex items-center gap-2">
+                                    <Input
+                                      type="number"
+                                      min={0}
+                                      step={1}
+                                      value={newJumpscareUseItemPrice}
+                                      placeholder={String(pointPricing.obs_rewards.prices.jumpscare_preset)}
+                                      onChange={(event) => setNewJumpscareUseItemPrice(event.target.value)}
+                                      aria-label="New jumpscare use price"
+                                      className="w-full [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                                    />
+                                    <Button type="submit" variant="outline">Add</Button>
+                                  </div>
+                                </form>
+                                {Object.entries(pointPricing.obs_rewards.jumpscare_use_items ?? {}).map(([item, price]) => (
+                                  <div key={item} className="flex items-center gap-2">
+                                    <span className="min-w-0 flex-1 truncate text-xs">{item}</span>
+                                    <Input
+                                      aria-label={`${item} jumpscare use price`}
+                                      type="number"
+                                      min={0}
+                                      step={1}
+                                      value={editedCatalogPrices[`jumpscare-use:${item}`] ?? String(price)}
+                                      onChange={(event) => updateEditedJumpscareUseItemPrice(item, event.target.value)}
+                                      className="w-24 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                                    />
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon"
+                                      aria-label={`Remove ${item} jumpscare use price`}
+                                      onClick={() => removeJumpscareUseItemPrice(item)}
+                                    >
+                                      <Trash2 className="h-3 w-3" />
+                                    </Button>
+                                  </div>
+                                ))}
+                              </div>
+                            </details>
                           </section>
                         </details>
 
@@ -9146,6 +9253,13 @@ if (!username) {
                                 </label>
                               ))}
                             </div>
+                          </section>
+                        </details>
+
+                        <details className="order-12 border-t pt-3">
+                          <summary className="cursor-pointer text-sm font-semibold">Clicker</summary>
+                          <section className="space-y-2 pt-3">
+                            <ClickerPricingPanel saveRef={clickerPricingSaveRef} />
                           </section>
                         </details>
 
@@ -9534,7 +9648,7 @@ if (!username) {
                   {permission("admin_console") && (
                     <TabsContent value="jumpscares" className="mt-0 flex min-w-0 flex-col gap-4 landscape:flex-1 landscape:min-h-0 landscape:overflow-y-auto landscape:scrollbar-outset">
                       <section className="order-last min-w-0 space-y-3 rounded-md border p-3">
-                        <h3 className="text-sm font-semibold">Jumpscare timing</h3>
+                        <h3 className="text-sm font-semibold">Default jumpscare timing</h3>
                         {pointPricing && (
                           <div className="grid grid-cols-2 gap-2">
                             <label className="space-y-1 text-xs">
@@ -9544,7 +9658,7 @@ if (!username) {
                                 type="number"
                                 min={0}
                                 max={60}
-                                step={1}
+                                step={0.1}
                                 value={pointPricing.obs_rewards.jumpscare_hold_seconds}
                                 onChange={(event) => setPointPricing((current) => current
                                   ? {
@@ -9562,9 +9676,9 @@ if (!username) {
                               <Input
                                 aria-label="Jumpscare fade duration"
                                 type="number"
-                                min={1}
+                                min={0}
                                 max={30}
-                                step={1}
+                                step={0.1}
                                 value={pointPricing.obs_rewards.jumpscare_fade_seconds}
                                 onChange={(event) => setPointPricing((current) => current
                                   ? {
@@ -9653,6 +9767,46 @@ if (!username) {
                               <Upload className="h-3 w-3" />
                             </Button>
                           </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <label className="min-w-0 space-y-1 text-xs">
+                              <span>Hold (s)</span>
+                              <Input
+                                type="number"
+                                min={0}
+                                max={60}
+                                step={0.1}
+                                value={jumpscarePresetHold}
+                                onChange={(event) => setJumpscarePresetHold(event.target.value)}
+                                placeholder={String(pointPricing?.obs_rewards.jumpscare_hold_seconds ?? "")}
+                                aria-label="Jumpscare hold seconds"
+                              />
+                            </label>
+                            <label className="min-w-0 space-y-1 text-xs">
+                              <span>Fade (s)</span>
+                              <Input
+                                type="number"
+                                min={0}
+                                max={30}
+                                step={0.1}
+                                value={jumpscarePresetFade}
+                                onChange={(event) => setJumpscarePresetFade(event.target.value)}
+                                placeholder={String(pointPricing?.obs_rewards.jumpscare_fade_seconds ?? "")}
+                                aria-label="Jumpscare fade seconds"
+                              />
+                            </label>
+                            <label className="col-span-2 min-w-0 space-y-1 text-xs">
+                              <span>Use price</span>
+                              <Input
+                                type="number"
+                                min={0}
+                                step={1}
+                                value={jumpscarePresetUsePrice}
+                                onChange={(event) => setJumpscarePresetUsePrice(event.target.value)}
+                                placeholder={String(pointPricing?.obs_rewards.prices.jumpscare_preset ?? "")}
+                                aria-label="Jumpscare use price"
+                              />
+                            </label>
+                          </div>
                           {jumpscarePresetFile && (
                             <div className="flex w-full min-w-0 max-w-full items-center gap-2 text-xs">
                               <p className="min-w-0 flex-1 truncate text-muted-foreground">{jumpscarePresetFile.name}</p>
@@ -9698,6 +9852,9 @@ if (!username) {
                               preset.name.trim().toLocaleLowerCase() === lookup)
                             setSelectedJumpscarePresetName(match?.name ?? null)
                             setJumpscarePresetEditName(match?.name ?? "")
+                            setJumpscarePresetEditHold(match ? String(match.hold_seconds) : "")
+                            setJumpscarePresetEditFade(match ? String(match.fade_seconds) : "")
+                            setJumpscarePresetEditUsePrice(match?.use_price_exception ? String(match.use_price) : "")
                             setJumpscarePresetEditUrl("")
                             setJumpscarePresetEditFile(null)
                             setJumpscarePresetManageError(match ? "" : "No jumpscare found with that name.")
@@ -9778,6 +9935,46 @@ if (!username) {
                                 >
                                   <Upload className="h-3 w-3" />
                                 </Button>
+                              </div>
+                              <div className="grid grid-cols-2 gap-2">
+                                <label className="min-w-0 space-y-1 text-xs">
+                                  <span>Hold (s)</span>
+                                  <Input
+                                    type="number"
+                                    min={0}
+                                    max={60}
+                                    step={0.1}
+                                    value={jumpscarePresetEditHold}
+                                    onChange={(event) => setJumpscarePresetEditHold(event.target.value)}
+                                    placeholder={String(pointPricing?.obs_rewards.jumpscare_hold_seconds ?? "")}
+                                    aria-label="Edit jumpscare hold seconds"
+                                  />
+                                </label>
+                                <label className="min-w-0 space-y-1 text-xs">
+                                  <span>Fade (s)</span>
+                                  <Input
+                                    type="number"
+                                    min={0}
+                                    max={30}
+                                    step={0.1}
+                                    value={jumpscarePresetEditFade}
+                                    onChange={(event) => setJumpscarePresetEditFade(event.target.value)}
+                                    placeholder={String(pointPricing?.obs_rewards.jumpscare_fade_seconds ?? "")}
+                                    aria-label="Edit jumpscare fade seconds"
+                                  />
+                                </label>
+                                <label className="col-span-2 min-w-0 space-y-1 text-xs">
+                                  <span>Use price</span>
+                                  <Input
+                                    type="number"
+                                    min={0}
+                                    step={1}
+                                    value={jumpscarePresetEditUsePrice}
+                                    onChange={(event) => setJumpscarePresetEditUsePrice(event.target.value)}
+                                    placeholder={String(pointPricing?.obs_rewards.prices.jumpscare_preset ?? "")}
+                                    aria-label="Edit jumpscare use price"
+                                  />
+                                </label>
                               </div>
                               {jumpscarePresetEditFile && (
                                 <div className="flex w-full min-w-0 max-w-full items-center gap-2 text-xs">
@@ -10840,9 +11037,9 @@ if (!username) {
           </div>
           )}
 
-          {username && !isAdmin && (
+          {username && (!isAdmin || adminShowPointShop) && (
             <div className="relative z-10 order-4 md:order-4 landscape:order-2">
-              <Card className="card-hover flex flex-col h-auto max-h-[120dvh] overflow-hidden landscape:h-[calc(100dvh_-_12rem)] landscape:max-h-none landscape:overflow-visible landscape:!transition-[transform,box-shadow]">
+              <Card className="card-hover flex h-[780px] max-h-[120dvh] flex-col overflow-hidden md:h-[975px] landscape:h-[calc(100dvh_-_12rem)] landscape:min-h-[500px] landscape:max-h-none landscape:overflow-visible landscape:!transition-[transform,box-shadow]">
                 <CardHeader className="pb-2 sm:pb-3 flex-shrink-0">
                   <CardTitle className="text-base sm:text-lg">Point Shop</CardTitle>
                   <CardDescription className="text-xs">Spend your points to unlock stuff</CardDescription>
@@ -10851,7 +11048,7 @@ if (!username) {
                   <Tabs
                     value={shopCategory}
                     onValueChange={(value) => setShopCategory(value as ShopCategory)}
-                    className="flex h-full flex-col"
+                    className="flex h-full min-h-0 flex-col"
                   >
                     <TabsList data-columns="3" className="joined-tabs grid w-full grid-cols-6 grid-rows-2 mb-3 h-auto flex-shrink-0">
                       <TabsTrigger value="emoji" className="col-span-2 gap-1 text-[10px] sm:text-xs px-1">
@@ -10910,7 +11107,7 @@ if (!username) {
                             </p>
                           </div>
                         ) : category === "add" ? (
-                          <ScrollArea className="h-full">
+                          <ScrollArea className="h-full min-h-0 min-w-0 !me-0 [&>[data-radix-scroll-area-viewport]>div]:!block">
                             <div className="space-y-4">
                               {(["emoji", "sound"] as const).map((assetType) => {
                                 const draft = proposalDrafts[assetType]
@@ -11054,7 +11251,7 @@ if (!username) {
                             </div>
                           </ScrollArea>
                         ) : (
-                          <div className="flex h-full flex-col gap-2">
+                          <div className="flex h-full min-h-0 min-w-0 flex-col gap-2">
                             <Input
                               value={
                                 category === "emoji"
@@ -11075,7 +11272,7 @@ if (!username) {
                               aria-label={`Search shop ${category === "theme" ? "themes" : category === "sound" ? "sounds" : category === "running_meme" ? "running memes" : "emojis"}`}
                               className="h-7 flex-shrink-0 text-xs sm:h-8 sm:text-sm"
                             />
-                            <ScrollArea className="min-h-0 min-w-0 flex-1">
+                            <ScrollArea className="min-h-0 min-w-0 flex-1 !me-0 [&>[data-radix-scroll-area-viewport]>div]:!block">
                               {shopLoading && (
                                 <p role="status" className="py-4 text-center text-xs text-muted-foreground">
                                   Loading shop items...
@@ -11125,6 +11322,7 @@ if (!username) {
                                           onClick={() => {
                                             clearAdminThemePreview()
                                             setShopThemePreview({ ...themeOption })
+                                            trackActivity("theme_preview", themeOption.asset_id)
                                           }}
                                           className="h-8 w-8 flex-shrink-0 p-0"
                                         >
@@ -11732,7 +11930,7 @@ if (!username) {
                   <div className="flex h-full min-h-0 flex-col overflow-hidden">
                   <CardContent
                     data-user-info-content
-                    className="min-h-0 space-y-3 overflow-y-auto scrollbar-outset p-3 pt-6 text-xs sm:p-4 sm:pt-6 landscape:flex-1"
+                    className="min-h-0 space-y-3 overflow-y-auto p-3 pt-6 text-xs sm:p-4 sm:pt-6 landscape:flex-1"
                   >
                     {userInfoLoading && <p role="status">Loading profile…</p>}
                     {userInfoError && <p role="alert" className="text-destructive">{userInfoError}</p>}
@@ -11888,6 +12086,7 @@ if (!username) {
                             </div>
                           </details>
                         )}
+                        <AchievementsDetails username={userInfo.username} className="pt-2" />
                       </>
                     )}
                   </CardContent>

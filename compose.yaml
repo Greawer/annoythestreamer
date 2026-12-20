@@ -54,7 +54,7 @@ services:
       - ./public:/app/public
       - ${ATS_PIPER_MODELS_HOST_DIR:-../annoy-the-streamer-piper-models}:/models/piper:ro
       - type: bind
-        source: /home/greawer/.secrets/annoy-the-streamer-shared-mongodb-uri
+        source: ${ATS_MONGODB_URI_HOST_FILE:?Set ATS_MONGODB_URI_HOST_FILE in .env.docker}
         target: /run/secrets/mongodb_connection_string
         read_only: true
         bind:

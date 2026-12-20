@@ -1,6 +1,6 @@
 "use client"
 
-import { getMemeOverlayStyle, MemeOverlayText } from "@/components/meme-overlay-text"
+import { MemeOverlayText } from "@/components/meme-overlay-text"
 
 interface FaceMemeArtworkProps {
   toptext: string
@@ -30,7 +30,6 @@ export function FaceMemeArtwork({
         isolation: "isolate" as const,
       }
     : { containerType: "inline-size" as const, isolation: "isolate" as const }
-  const textStyle = getMemeOverlayStyle()
 
   return (
     <div
@@ -69,20 +68,14 @@ export function FaceMemeArtwork({
       <MemeOverlayText
         text={toptext}
         position="top"
-        style={{
-          ...textStyle,
-          padding: "2cqw",
-          zIndex: 2,
-        }}
+        variant="outline-font"
+        style={{ zIndex: 2 }}
       />
       <MemeOverlayText
         text={bottomtext}
         position="bottom"
-        style={{
-          ...textStyle,
-          padding: "2cqw",
-          zIndex: 2,
-        }}
+        variant="outline-font"
+        style={{ zIndex: 2 }}
       />
     </div>
   )

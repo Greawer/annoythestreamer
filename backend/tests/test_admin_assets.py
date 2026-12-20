@@ -13,9 +13,12 @@ from PIL import Image
 from werkzeug.datastructures import FileStorage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import testing_env  # noqa: F401  (must come before the backend imports)
+from memory_db import isolate_routes_collections
 import routes
-from backend.tests.permission_fixtures import configure_role_permissions
+from permission_fixtures import configure_role_permissions
 
 
 class MemoryCursor(list):
@@ -143,6 +146,7 @@ class MemoryCollection:
 
 class AdminAssetTests(unittest.TestCase):
     def setUp(self):
+        isolate_routes_collections(self, routes)
         self.app = Flask(__name__)
         self.app.secret_key = 'test-only-secret'
         self.socketio = Mock()
@@ -1203,7 +1207,11 @@ class AdminAssetTests(unittest.TestCase):
 
     def test_animated_gif_emoji_upload_is_supported(self):
         self.login_as(self.admin, admin_session=True)
-        gif = b'GIF89a' + (32).to_bytes(2, 'little') + (48).to_bytes(2, 'little')
+        # uploads are decoded, so this must be a real (two-frame) GIF, not just a header
+        frames = [Image.new('RGB', (32, 48), color) for color in ((200, 30, 40), (30, 40, 200))]
+        gif_data = io.BytesIO()
+        frames[0].save(gif_data, format='GIF', save_all=True, append_images=frames[1:], duration=100, loop=0)
+        gif = gif_data.getvalue()
         response = self.client.post(
             '/admin/assets/emoji',
             data={

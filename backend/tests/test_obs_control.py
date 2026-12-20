@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_env  # noqa: F401  (must come before the backend imports)
 import obs_control
 
 
@@ -53,6 +55,32 @@ class FakeConnection:
 
 
 class OBSControlTests(unittest.TestCase):
+    def test_frame_batch_checks_results_and_uses_serial_frame(self):
+        connection = Mock()
+        client = obs_control.OBSWebSocket({'host': 'localhost', 'port': 1, 'password': 'test'})
+        client.connection = connection
+
+        def response():
+            request_id = json.loads(connection.send.call_args.args[0])['d']['requestId']
+            return json.dumps({'op': 9, 'd': {
+                'requestId': request_id,
+                'results': [{'requestStatus': {'result': True}}],
+            }})
+
+        connection.recv.side_effect = response
+        client.request_frame_batch([('SetSceneItemTransform', {'sceneName': 'Main'})])
+        payload = json.loads(connection.send.call_args.args[0])['d']
+        self.assertEqual(payload['executionType'], 1)
+        self.assertTrue(payload['haltOnFailure'])
+        self.assertEqual(payload['requests'][0]['requestType'], 'SetSceneItemTransform')
+
+        connection.recv.side_effect = lambda: json.dumps({'op': 9, 'd': {
+            'requestId': json.loads(connection.send.call_args.args[0])['d']['requestId'],
+            'results': [],
+        }})
+        with self.assertRaises(obs_control.OBSRequestError):
+            client.request_frame_batch([('SetSceneItemTransform', {})])
+
     def test_v5_connection_authenticates_and_sends_request(self):
         connection = FakeConnection()
         config = {'host': '192.0.2.10', 'port': 4455, 'password': 'private-test'}
@@ -168,10 +196,9 @@ class OBSControlTests(unittest.TestCase):
                 'inputKind': 'dshow_input',
             }]},
             {'filters': [
-                {'filterName': 'AnnoyTheStreamer', 'filterEnabled': False},
-                {'filterName': 'Default', 'filterEnabled': True},
+                {'filterName': 'Default', 'filterKind': 'color_filter_v2', 'filterEnabled': False},
+                {'filterName': 'PS3 Filter', 'filterKind': 'color_filter_v2', 'filterEnabled': False},
             ]},
-            {},
             {},
             {},
             {'sceneItems': [{
@@ -180,8 +207,8 @@ class OBSControlTests(unittest.TestCase):
                 'inputKind': 'dshow_input',
             }]},
             {'filters': [
-                {'filterName': 'AnnoyTheStreamer', 'filterEnabled': True},
-                {'filterName': 'Default', 'filterEnabled': False},
+                {'filterName': 'Default', 'filterKind': 'color_filter_v2', 'filterEnabled': True},
+                {'filterName': 'PS3 Filter', 'filterKind': 'color_filter_v2', 'filterEnabled': False},
             ]},
         ]
         client = Mock()
@@ -211,7 +238,6 @@ class OBSControlTests(unittest.TestCase):
             'GetSourceFilterList',
             'SetSourceFilterSettings',
             'SetSourceFilterEnabled',
-            'SetSourceFilterEnabled',
             'GetSceneItemList',
             'GetSourceFilterList',
         ])
@@ -221,26 +247,18 @@ class OBSControlTests(unittest.TestCase):
         self.assertEqual(filter_settings['color_add'], 0xFFFF0000)
         self.assertEqual(
             obs.request.call_args_list[2].args[1]['filterName'],
-            'AnnoyTheStreamer',
+            'Default',
         )
         self.assertEqual(
             obs.request.call_args_list[3].args[1],
             {
                 'sourceName': 'Camera',
                 'filterName': 'Default',
-                'filterEnabled': False,
-            },
-        )
-        self.assertEqual(
-            obs.request.call_args_list[4].args[1],
-            {
-                'sourceName': 'Camera',
-                'filterName': 'AnnoyTheStreamer',
                 'filterEnabled': True,
             },
         )
 
-    def test_camera_filter_reset_disables_custom_and_enables_default(self):
+    def test_camera_filter_reset_restores_original_settings_and_enabled_state(self):
         obs = Mock()
         obs.request.side_effect = [
             {'sceneItems': [{
@@ -249,8 +267,8 @@ class OBSControlTests(unittest.TestCase):
                 'inputKind': 'dshow_input',
             }]},
             {'filters': [
-                {'filterName': 'AnnoyTheStreamer', 'filterEnabled': True},
-                {'filterName': 'Default', 'filterEnabled': False},
+                {'filterName': 'Default', 'filterKind': 'color_filter_v2', 'filterEnabled': True},
+                {'filterName': 'PS3 Filter', 'filterKind': 'color_filter_v2', 'filterEnabled': False},
             ]},
             {},
             {},
@@ -260,8 +278,9 @@ class OBSControlTests(unittest.TestCase):
                 'inputKind': 'dshow_input',
             }]},
             {'filters': [
-                {'filterName': 'AnnoyTheStreamer', 'filterEnabled': False},
-                {'filterName': 'Default', 'filterEnabled': True},
+                {'filterName': 'Default', 'filterKind': 'color_filter_v2',
+                 'filterEnabled': False, 'filterSettings': {'gamma': 0.46}},
+                {'filterName': 'PS3 Filter', 'filterKind': 'color_filter_v2', 'filterEnabled': False},
             ]},
         ]
         client = Mock()
@@ -273,15 +292,16 @@ class OBSControlTests(unittest.TestCase):
                 'scene_name': 'Main',
                 'scene_item_id': 3,
                 'source_name': 'Camera',
-            })
+            }, {'enabled': False, 'settings': {'gamma': 0.46}})
 
         self.assertEqual(
-            obs.request.call_args_list[2].args[1]['filterEnabled'],
-            False,
+            obs.request.call_args_list[2].args[1],
+            {'sourceName': 'Camera', 'filterName': 'Default',
+             'filterSettings': {'gamma': 0.46}, 'overlay': False},
         )
         self.assertEqual(
             obs.request.call_args_list[3].args[1]['filterEnabled'],
-            True,
+            False,
         )
 
     def test_combined_effects_preserve_bounds_and_asymmetric_crop(self):
@@ -312,10 +332,11 @@ class OBSControlTests(unittest.TestCase):
             ],
             3.0,
         )
-        self.assertEqual(transformed['cropLeft'], 480)
-        self.assertEqual(transformed['cropRight'], 680)
+        self.assertEqual(transformed['cropLeft'], 100)
+        self.assertEqual(transformed['cropRight'], 300)
         self.assertEqual(transformed['cropLeft'] - transformed['cropRight'], -200)
-        self.assertEqual(transformed['scaleX'], -2.0)
+        self.assertEqual(transformed['scaleX'], -1.0)
+        self.assertEqual(transformed['_ats_frame_resize'], {'x_ratio': 2, 'y_ratio': 1})
         self.assertEqual(transformed['rotation'], 95.0)
         self.assertFalse(enabled)
         self.assertEqual(baseline['cropLeft'], 100)
@@ -347,14 +368,18 @@ class OBSControlTests(unittest.TestCase):
             5.0,
         )
 
-        self.assertEqual(transformed['cropLeft'], 480)
-        self.assertEqual(transformed['cropRight'], 680)
-        self.assertEqual(transformed['cropTop'], 380)
-        self.assertEqual(transformed['cropBottom'], 360)
-        self.assertEqual(transformed['scaleX'], 2.0)
-        self.assertEqual(transformed['scaleY'], 3.0)
+        self.assertEqual(transformed['cropLeft'], 100)
+        self.assertEqual(transformed['cropRight'], 300)
+        self.assertEqual(transformed['cropTop'], 40)
+        self.assertEqual(transformed['cropBottom'], 20)
+        self.assertEqual(transformed['scaleX'], 1.0)
+        self.assertEqual(transformed['scaleY'], 1.0)
         self.assertEqual(transformed['positionX'], 100.0)
         self.assertEqual(transformed['positionY'], 200.0)
+        crop, scale, pad = obs_control._camera_frame_filter_settings(transformed)
+        self.assertEqual(crop, {'relative': True, 'left': 480, 'right': 680, 'top': 380, 'bottom': 360})
+        self.assertEqual(scale['resolution'], '1520x1020')
+        self.assertEqual(pad, {'relative': True, 'left': -100, 'right': -300, 'top': -40, 'bottom': -20})
 
     def test_resize_respects_configured_minimum_and_maximum_y_ratios(self):
         baseline = {
@@ -394,11 +419,13 @@ class OBSControlTests(unittest.TestCase):
             1.5,
         )
 
-        self.assertAlmostEqual(maximum['scaleY'], 3.0, places=2)
-        self.assertAlmostEqual(minimum['scaleY'], 1.5, places=2)
+        self.assertEqual(maximum['_ats_frame_resize']['y_ratio'], 3.0)
+        self.assertEqual(minimum['_ats_frame_resize']['y_ratio'], 1.5)
 
     def test_flips_and_rotation_keep_scene_item_frame_center(self):
         baseline = {
+            'sourceWidth': 200.0,
+            'sourceHeight': 100.0,
             'width': 200.0,
             'height': 100.0,
             'positionX': 100.0,
@@ -432,8 +459,38 @@ class OBSControlTests(unittest.TestCase):
         self.assertEqual(transformed['scaleX'], -1.0)
         self.assertEqual(transformed['scaleY'], -1.0)
         self.assertEqual(transformed['boundsType'], 'OBS_BOUNDS_SCALE_OUTER')
-        self.assertEqual(transformed['boundsWidth'], frame_width)
-        self.assertEqual(transformed['boundsHeight'], frame_height)
+        self.assertEqual(transformed['boundsWidth'], frame_height)
+        self.assertEqual(transformed['boundsHeight'], frame_width)
+        self.assertTrue(transformed['cropToBounds'])
+
+    def test_flip_centers_on_cropped_frame_not_disabled_bounds(self):
+        baseline = {
+            'sourceWidth': 400.0, 'sourceHeight': 300.0,
+            'width': 200.0, 'height': 150.0,
+            'positionX': 50.0, 'positionY': 60.0, 'alignment': 5,
+            'scaleX': 0.5, 'scaleY': 0.5, 'rotation': 0.0,
+            'cropLeft': 40, 'cropRight': 60, 'cropTop': 30, 'cropBottom': 20,
+            'boundsType': 'OBS_BOUNDS_NONE', 'boundsWidth': 200.0, 'boundsHeight': 150.0,
+        }
+        transformed, _ = obs_control.compute_scene_item_state(
+            baseline, True, [{'reward': {'type': 'flip_horizontal'}}], 5.0,
+        )
+        self.assertEqual(transformed['positionX'], 125.0)
+        self.assertEqual(transformed['positionY'], 122.5)
+        self.assertEqual(transformed['alignment'], 0)
+        self.assertEqual(transformed['cropLeft'], 40)
+        self.assertEqual(transformed['cropRight'], 60)
+
+    def test_flipped_cropped_frame_center_accounts_for_negative_scale(self):
+        baseline = {
+            'sourceWidth': 400.0, 'sourceHeight': 300.0,
+            'width': -200.0, 'height': 150.0,
+            'positionX': 200.0, 'positionY': 60.0, 'alignment': 5,
+            'scaleX': -0.5, 'scaleY': 0.5, 'rotation': 0.0,
+            'cropLeft': 40, 'cropRight': 60, 'cropTop': 30, 'cropBottom': 20,
+            'boundsType': 'OBS_BOUNDS_NONE', 'boundsWidth': 200.0, 'boundsHeight': 150.0,
+        }
+        self.assertEqual(obs_control._scene_item_frame_center(baseline), (125.0, 122.5, 150.0, 125.0))
 
     def test_flip_keeps_scene_item_position_and_frame_with_asymmetric_crop(self):
         baseline = {
@@ -509,12 +566,15 @@ class OBSControlTests(unittest.TestCase):
         self.assertEqual(transformed['height'], baseline['height'])
         self.assertEqual(transformed['rotation'], 90.0)
         self.assertEqual(transformed['boundsType'], 'OBS_BOUNDS_SCALE_OUTER')
-        self.assertEqual(transformed['boundsWidth'], frame_width)
-        self.assertEqual(transformed['boundsHeight'], frame_height)
+        self.assertEqual(transformed['boundsWidth'], frame_height)
+        self.assertEqual(transformed['boundsHeight'], frame_width)
         self.assertEqual(transformed['boundsAlignment'], 0)
+        self.assertTrue(transformed['cropToBounds'])
 
     def test_subunit_ratios_keep_scene_item_position(self):
         baseline = {
+            'sourceWidth': 200.0,
+            'sourceHeight': 100.0,
             'width': 200.0,
             'height': 100.0,
             'positionX': 100.0,
@@ -533,10 +593,14 @@ class OBSControlTests(unittest.TestCase):
             5.0,
         )
 
-        self.assertEqual(transformed['scaleX'], 0.5)
-        self.assertEqual(transformed['scaleY'], 0.5)
+        self.assertEqual(transformed['scaleX'], 1.0)
+        self.assertEqual(transformed['scaleY'], 1.0)
         self.assertEqual(transformed['positionX'], baseline['positionX'])
         self.assertEqual(transformed['positionY'], baseline['positionY'])
+        crop, scale, pad = obs_control._camera_frame_filter_settings(transformed)
+        self.assertEqual(crop, {'relative': True, 'left': 0, 'right': 0, 'top': 0, 'bottom': 0})
+        self.assertEqual(scale['resolution'], '100x50')
+        self.assertEqual(pad, {'relative': True, 'left': -50, 'right': -50, 'top': -25, 'bottom': -25})
 
     def test_expired_effect_list_restores_baseline_state(self):
         baseline = {'scaleX': 1.25, 'scaleY': 0.75, 'rotation': 15}
@@ -570,12 +634,14 @@ class OBSControlTests(unittest.TestCase):
             'boundsType': 'OBS_BOUNDS_STRETCH',
             'boundsWidth': 640.0,
             'boundsHeight': 480.0,
+            'cropToBounds': True,
             'width': 640.0,
             'height': 480.0,
             'sourceWidth': 640.0,
             'sourceHeight': 480.0,
         }
         obs = FakeConnection()
+        obs.request_frame_batch = Mock()
         obs.request = Mock(side_effect=[
             {'sceneItems': [{
                 'sceneItemId': target['scene_item_id'],
@@ -583,7 +649,7 @@ class OBSControlTests(unittest.TestCase):
                 'inputKind': 'dshow_input',
             }]},
             {'sceneItemEnabled': True},
-            {},
+            {'filters': []},
         ])
         client = Mock()
         client.__enter__ = Mock(return_value=obs)
@@ -592,14 +658,13 @@ class OBSControlTests(unittest.TestCase):
         with patch.object(obs_control, 'OBSWebSocket', return_value=client):
             obs_control.set_scene_item_state(target, transform, True)
 
-        sent_transform = obs.request.call_args_list[2].args[0]
+        sent_transform, data = obs.request_frame_batch.call_args.args[0][-1]
         self.assertEqual(sent_transform, 'SetSceneItemTransform')
-        sent_values = obs.request.call_args_list[2].args[1]['sceneItemTransform']
+        sent_values = data['sceneItemTransform']
         self.assertEqual(set(sent_values), obs_control.SET_SCENE_ITEM_TRANSFORM_FIELDS)
         self.assertEqual(sent_values['scaleX'], 1.5)
         self.assertEqual(sent_values['rotation'], 90.0)
         self.assertFalse({
-            'cropToBounds',
             'width',
             'height',
             'sourceWidth',
@@ -613,6 +678,7 @@ class OBSControlTests(unittest.TestCase):
             'source_name': 'Camera',
         }
         obs = FakeConnection()
+        obs.request_frame_batch = Mock()
         obs.request = Mock(side_effect=[
             {'sceneItems': [{
                 'sceneItemId': target['scene_item_id'],
@@ -620,7 +686,7 @@ class OBSControlTests(unittest.TestCase):
                 'inputKind': 'dshow_input',
             }]},
             {'sceneItemEnabled': True},
-            {},
+            {'filters': []},
         ])
         client = Mock()
         client.__enter__ = Mock(return_value=obs)
@@ -639,7 +705,7 @@ class OBSControlTests(unittest.TestCase):
         with patch.object(obs_control, 'OBSWebSocket', return_value=client):
             obs_control.set_scene_item_state(target, transform, True)
 
-        sent_values = obs.request.call_args_list[2].args[1]['sceneItemTransform']
+        sent_values = obs.request_frame_batch.call_args.args[0][-1][1]['sceneItemTransform']
         self.assertEqual(sent_values, {
             'boundsType': 'OBS_BOUNDS_NONE',
             'positionX': 0.0,
@@ -648,6 +714,31 @@ class OBSControlTests(unittest.TestCase):
             'scaleX': 1.0,
             'scaleY': 1.0,
         })
+
+    def test_reset_batches_filter_disable_with_transform(self):
+        target = {'scene_name': 'Main', 'scene_item_id': 3, 'source_name': 'Camera'}
+        obs = Mock()
+        obs.request.side_effect = [
+            {'sceneItems': [{'sceneItemId': 3, 'sourceName': 'Camera', 'inputKind': 'dshow_input'}]},
+            {'sceneItemEnabled': True},
+            {'filters': [
+                {'filterName': name, 'filterKind': kind, 'filterEnabled': True}
+                for name, kind in obs_control.CAMERA_FRAME_FILTERS
+            ]},
+        ]
+        client = Mock()
+        client.__enter__ = Mock(return_value=obs)
+        client.__exit__ = Mock(return_value=False)
+        with patch.object(obs_control, 'OBSWebSocket', return_value=client):
+            obs_control.set_scene_item_state(
+                target, {'boundsType': 'OBS_BOUNDS_NONE', 'positionX': 12}, True,
+            )
+        batch = obs.request_frame_batch.call_args.args[0]
+        self.assertEqual([name for name, _ in batch], [
+            'SetSourceFilterEnabled', 'SetSourceFilterEnabled',
+            'SetSourceFilterEnabled', 'SetSceneItemTransform',
+        ])
+        self.assertTrue(all(not data['filterEnabled'] for _, data in batch[:-1]))
 
     def test_set_scene_item_state_fades_camera_visibility_in_both_directions(self):
         target = {
