@@ -1,6 +1,6 @@
 from flask import request, jsonify, send_file, send_from_directory, session, Response, redirect
 from functools import wraps
-from archive_gallery import archive_files, open_archive_file, open_archive_thumbnail, remove_archive_files, stream_archive_zip
+from archive_gallery import archive_files, archive_thumbnail_name, clear_archive_files, open_archive_file, open_archive_thumbnail, remove_archive_files, stream_archive_zip
 from threading import Lock
 from flask_socketio import SocketIO, join_room
 from bson.json_util import dumps
@@ -36,6 +36,10 @@ from client import (
     colobsvideos,
     colobsfilterpresets,
     colobsjumpscarepresets,
+    colactivityevents,
+    colstreamsessions,
+    coluserachievements,
+    colachievementtiers,
     lastfacememe,
     lastimagememe,
 )
@@ -66,6 +70,8 @@ from imagememe_files import (
     facememe_composite_archive_id,
     imagememe_archive_id,
     imagememe_image_digest,
+    render_imagememe_archive,
+    render_facememe_transparent,
     ImageMemeDownloadError,
     prepare_imagememe_image,
     read_historical_imagememe_source,
@@ -78,6 +84,11 @@ from imagememe_files import (
     normalize_imagememe_public_path,
 )
 from datetime import datetime, timedelta, timezone
+from clicker import record_stream_change, register_clicker_routes
+delete_chat_message_for = None
+import activity as activity_module
+from activity import record_activity, record_stream_session, register_activity_routes
+from achievements import AchievementEngine, register_achievement_routes
 import math
 import os
 import errno
@@ -156,8 +167,8 @@ STANDARD_THEME_ID = ObjectId('65f0a0000000000000000001')
 DEFAULT_THEMES = (
     {
         '_id': STANDARD_THEME_ID,
-        'name': 'Greawerling',
-        'name_key': 'greawerling',
+        'name': 'Streamerling',
+        'name_key': 'streamerling',
         'price': 0,
         'price_overridden': False,
         'primary_color': '#000000',
@@ -204,7 +215,12 @@ DEFAULT_POINT_PRICING = {
             'purchase_items': {},
             'use_default': 10,
             'use_items': {},
-            'random': {'purchase': -1, 'use': 10},
+            'random': {
+                'purchase': -1,
+                'use': 10,
+                'discount_percent': 20,
+                'favorite_discount_percent': 10,
+            },
         },
     },
     'proposal_rewards': {
@@ -247,6 +263,7 @@ DEFAULT_POINT_PRICING = {
         'maximum_y_ratio': 5.0,
         'jumpscare_hold_seconds': 3,
         'jumpscare_fade_seconds': 1,
+        'jumpscare_use_items': {},
     },
 }
 lastmessages = deque(maxlen=MAX_MESSAGES)
@@ -426,6 +443,17 @@ def get_moderation_user():
     return user if has_permission(user, 'panel_access') else None
 
 
+_achievement_check_hook = None  # set by registerroutes: callable(user_id)
+
+
+def queue_achievement_check(user_id):
+    if _achievement_check_hook and user_id is not None:
+        try:
+            _achievement_check_hook(user_id)
+        except Exception:
+            logger.exception('Could not queue achievement check')
+
+
 def emit_points_changed(socketio, user):
     if not socketio or not user:
         return
@@ -434,6 +462,7 @@ def emit_points_changed(socketio, user):
     for sid, identity in tuple(socket_users.items()):
         if identity.get('user_id') == user_id:
             socketio.emit('points_changed', {'updated': True}, to=sid)
+    queue_achievement_check(user['_id'])
 
 
 def normalize_request_id(value):
@@ -489,6 +518,33 @@ def _historical_meme_text(action, position, kind):
         ),
         '',
     )
+
+
+IMAGEMEME_TEMPLATE_IMAGE = '/img/meme/imagememe/imagememe-template-placeholder.png'
+
+
+def _render_imagememe_archive_from(sources, toptext, bottomtext):
+    """Render an Image Meme on the server from the first usable source.
+
+    Returns ``(bytes, 'png' | 'gif', used_fallback)``; animated sources give a GIF.
+    """
+    tried = []
+    for source in list(sources) + [IMAGEMEME_TEMPLATE_IMAGE]:
+        if not isinstance(source, str) or not source or source in tried:
+            continue
+        tried.append(source)
+        try:
+            content, _, _ = read_historical_imagememe_source(source, PUBLIC_DIR)
+            rendered, extension = render_imagememe_archive(content, toptext, bottomtext)
+        except (ImageMemeDownloadError, ValueError):
+            continue
+        return rendered, extension, len(tried) > 1
+    raise ValueError('The Image Meme could not be rendered')
+
+
+def _archive_extension_for_record(record):
+    filename = record.get('filename') if record else None
+    return 'gif' if isinstance(filename, str) and filename.endswith('.gif') else 'png'
 
 
 def _facememe_requires_visible_text(action):
@@ -566,14 +622,14 @@ def _imagememe_archive_filename(action):
     return f'{timestamp.isoformat(timespec="milliseconds").replace(":", "_")}.png'
 
 
-def _timestamped_meme_archive_filename(action, kind, archive_dir, record=None, suffix='', expected_content=None):
+def _timestamped_meme_archive_filename(action, kind, archive_dir, record=None, suffix='', expected_content=None, extension='png'):
     timestamp = _imagememe_archive_filename(action)[:-4]
     action_id = action['_id']
     if isinstance(action_id, ObjectId):
         source_id = f'o{action_id}'
     else:
         source_id = f'h{hashlib.sha256(BSON.encode({"value": action_id})).hexdigest()}'
-    base_filename = f'{timestamp}_{source_id}{suffix}.png'
+    base_filename = f'{timestamp}_{source_id}{suffix}.{extension}'
     owner = colmemearchives.find_one({
         'filename': base_filename,
         'kind': kind,
@@ -645,7 +701,7 @@ def _archive_failure_detail(error):
 
 def _archive_record_path(archive_dir, filename):
     if not isinstance(filename, str) or not re.fullmatch(
-        r'(?:[0-9a-f]{64}(?:_face)?|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}_[0-9]{2}_[0-9]{2}(?:\.[0-9]{1,6})?(?:[+-][0-9]{2}_[0-9]{2})?(?:_[A-Za-z0-9_-]+)?(?:_face)?)\.png',
+        r'(?:[0-9a-f]{64}(?:_face)?|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}_[0-9]{2}_[0-9]{2}(?:\.[0-9]{1,6})?(?:[+-][0-9]{2}_[0-9]{2})?(?:_[A-Za-z0-9_-]+)?(?:_face)?)\.(?:png|gif)',
         filename,
     ):
         raise ValueError('An existing meme archive has an invalid filename')
@@ -706,6 +762,8 @@ def _imagememe_archive_image_for_action(action, archive_id, record, filename):
         candidates.append(legacy_filename)
 
     for candidate in candidates:
+        if os.path.splitext(candidate)[1] != os.path.splitext(filename)[1]:
+            continue
         previous_image = _read_valid_archive(
             os.path.join(IMAGEMEME_ARCHIVE_DIR, candidate),
             encode_imagememe_archive,
@@ -1004,6 +1062,12 @@ def validate_play_price(value, label):
     return value
 
 
+def validate_percentage(value, label):
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 100:
+        raise ValueError(f'{label} must be a whole number from 0 to 100')
+    return value
+
+
 def validate_play_price_map(value, label, allow_filename=False):
     if not isinstance(value, dict):
         raise ValueError(f'{label} must be an object')
@@ -1024,6 +1088,24 @@ def validate_play_price_map(value, label, allow_filename=False):
             raise ValueError(f'{label} contains a duplicate name: {key}')
         normalized[key] = validate_play_price(price, f'{label} price for "{key}"')
     return normalized
+
+
+def normalize_jumpscare_seconds(value, maximum):
+    """Seconds from 0 to maximum with at most one decimal place; whole values stay integers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    tenths = round(value * 10)
+    if abs(value * 10 - tenths) > 1e-9 or not 0 <= tenths <= maximum * 10:
+        return None
+    return tenths // 10 if tenths % 10 == 0 else tenths / 10
+
+
+def normalize_jumpscare_hold(value):
+    return normalize_jumpscare_seconds(value, 60)
+
+
+def normalize_jumpscare_fade(value):
+    return normalize_jumpscare_seconds(value, 30)
 
 
 def validate_point_pricing(value):
@@ -1082,7 +1164,10 @@ def validate_point_pricing(value):
                 not isinstance(asset_prices, dict)
                 or set(asset_prices) != required_fields
                 or not isinstance(asset_prices['random'], dict)
-                or set(asset_prices['random']) != {'purchase', 'use'}
+                or not {'purchase', 'use'}.issubset(asset_prices['random'])
+                or set(asset_prices['random']) - {
+                    'purchase', 'use', 'discount_percent', 'favorite_discount_percent',
+                }
             ):
                 raise ValueError('Running-meme pricing settings are invalid')
             purchase_items = validate_price_map(
@@ -1117,6 +1202,14 @@ def validate_point_pricing(value):
                     'use': validate_play_price(
                         asset_prices['random']['use'],
                         'Random running-meme use price',
+                    ),
+                    'discount_percent': validate_percentage(
+                        asset_prices['random'].get('discount_percent', 20),
+                        'Random running-meme discount',
+                    ),
+                    'favorite_discount_percent': validate_percentage(
+                        asset_prices['random'].get('favorite_discount_percent', 10),
+                        'Random Favorite running-meme discount',
                     ),
                 },
             }
@@ -1220,6 +1313,7 @@ def validate_point_pricing(value):
                     DEFAULT_POINT_PRICING['obs_rewards']['prices'][field],
                 ),
             )
+        obs_rewards.setdefault('jumpscare_use_items', {})
         for axis in ('x', 'y'):
             obs_rewards.setdefault(
                 f'minimum_{axis}_ratio',
@@ -1258,6 +1352,7 @@ def validate_point_pricing(value):
             'maximum_y_ratio',
             'jumpscare_hold_seconds',
             'jumpscare_fade_seconds',
+            'jumpscare_use_items',
         }
         or not isinstance(obs_rewards.get('prices'), dict)
         or set(obs_rewards['prices']) != set(reward_types)
@@ -1305,14 +1400,19 @@ def validate_point_pricing(value):
     jumpscare_hold_seconds = obs_rewards['jumpscare_hold_seconds']
     jumpscare_fade_seconds = obs_rewards['jumpscare_fade_seconds']
     if (
-        isinstance(jumpscare_hold_seconds, bool)
-        or not isinstance(jumpscare_hold_seconds, int)
-        or not 0 <= jumpscare_hold_seconds <= 60
-        or isinstance(jumpscare_fade_seconds, bool)
-        or not isinstance(jumpscare_fade_seconds, int)
-        or not 1 <= jumpscare_fade_seconds <= 30
+        normalize_jumpscare_hold(jumpscare_hold_seconds) is None
+        or normalize_jumpscare_fade(jumpscare_fade_seconds) is None
     ):
-        raise ValueError('Jumpscare hold must be 0-60 seconds and fade must be 1-30 seconds')
+        raise ValueError(
+            'Jumpscare hold must be 0-60 seconds and fade must be 0-30 seconds, with at most one decimal',
+        )
+    jumpscare_hold_seconds = normalize_jumpscare_hold(jumpscare_hold_seconds)
+    jumpscare_fade_seconds = normalize_jumpscare_fade(jumpscare_fade_seconds)
+    jumpscare_use_items = validate_play_price_map(
+        obs_rewards['jumpscare_use_items'],
+        'Jumpscare use price',
+        allow_filename=True,
+    )
 
     return {
         'send_your_chaos': normalized_chaos,
@@ -1327,6 +1427,7 @@ def validate_point_pricing(value):
             **ratios,
             'jumpscare_hold_seconds': jumpscare_hold_seconds,
             'jumpscare_fade_seconds': jumpscare_fade_seconds,
+            'jumpscare_use_items': jumpscare_use_items,
         },
     }
 
@@ -1417,7 +1518,7 @@ def load_point_pricing():
             if reward_type not in current_obs_rewards['prices']
         }
         legacy_obs_setting_defaults = {
-            field: default_obs_rewards[field]
+            field: copy.deepcopy(default_obs_rewards[field])
             for field in (
                 'minimum_x_ratio',
                 'maximum_x_ratio',
@@ -1425,6 +1526,7 @@ def load_point_pricing():
                 'maximum_y_ratio',
                 'jumpscare_hold_seconds',
                 'jumpscare_fade_seconds',
+                'jumpscare_use_items',
             )
             if field not in current_obs_rewards
         }
@@ -1610,17 +1712,21 @@ def resolve_running_meme_prices(item, pricing=None, account=None):
     }
 
 
-def resolve_random_running_meme_prices(pricing=None, account=None):
+def resolve_random_running_meme_prices(pricing=None, account=None, favorite=False):
     settings = pricing if pricing is not None else load_point_pricing()
-    random_pricing = settings['catalog']['running_meme']['random']
+    running_pricing = settings['catalog']['running_meme']
+    random_pricing = running_pricing['random']
+    discount_field = 'favorite_discount_percent' if favorite else 'discount_percent'
+    discount = random_pricing[discount_field]
+    use_price = (running_pricing['use_default'] * (100 - discount) + 99) // 100
     profile = role_permissions(account) if isinstance(account, dict) else None
     capabilities = profile.get('capabilities', {}) if profile else {}
     return {
         'purchase_price': -1,
-        'use_price': random_pricing['use'],
+        'use_price': use_price,
         'effective_purchase_price': -1,
         'effective_use_price': apply_send_your_chaos_price(
-            random_pricing['use'],
+            use_price,
             capabilities,
         ),
     }
@@ -1923,6 +2029,7 @@ def read_jumpscare_photo(upload, source_url):
         content, _content_type, _extension = read_historical_imagememe_source(
             source_url.strip(),
             PUBLIC_DIR,
+            timeout=30,
         )
 
     return validate_jumpscare_photo_content(content)
@@ -1980,7 +2087,70 @@ def jumpscare_preset_image_path(filename):
     return image_path
 
 
-def serialize_jumpscare_preset(preset):
+def jumpscare_preset_exception_candidates(preset):
+    filename = preset.get('filename')
+    candidates = []
+    if isinstance(filename, str):
+        candidates.extend((filename, os.path.splitext(filename)[0]))
+    candidates.extend((preset.get('name_key'), preset.get('name')))
+    return [candidate for candidate in dict.fromkeys(candidates) if isinstance(candidate, str)]
+
+
+def jumpscare_preset_exception_key(preset, obs_pricing):
+    items = obs_pricing['jumpscare_use_items']
+    return next(
+        (candidate for candidate in jumpscare_preset_exception_candidates(preset) if candidate in items),
+        None,
+    )
+
+
+def resolve_jumpscare_preset_settings(preset, obs_pricing):
+    """Effective hold, fade and use price for one saved jumpscare."""
+    def stored_seconds(normalize, field, default):
+        value = normalize(preset.get(field))
+        return default if value is None else value
+
+    exception_key = jumpscare_preset_exception_key(preset, obs_pricing)
+    return {
+        'hold_seconds': stored_seconds(
+            normalize_jumpscare_hold, 'hold_seconds', obs_pricing['jumpscare_hold_seconds'],
+        ),
+        'fade_seconds': stored_seconds(
+            normalize_jumpscare_fade, 'fade_seconds', obs_pricing['jumpscare_fade_seconds'],
+        ),
+        'use_price': (
+            obs_pricing['jumpscare_use_items'][exception_key]
+            if exception_key is not None
+            else obs_pricing['prices']['jumpscare_preset']
+        ),
+        'use_price_exception': exception_key is not None,
+    }
+
+
+def parse_optional_jumpscare_seconds(value, label, maximum):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    message = f'{label} must be from 0 to {maximum} seconds with at most one decimal place'
+    if isinstance(value, str):
+        text = value.strip()
+        if not re.fullmatch(r'\d+(\.\d)?', text):
+            raise ValueError(message)
+        value = float(text)
+    seconds = normalize_jumpscare_seconds(value, maximum)
+    if seconds is None:
+        raise ValueError(message)
+    return seconds
+
+
+def parse_optional_jumpscare_hold(value):
+    return parse_optional_jumpscare_seconds(value, 'Hold', 60)
+
+
+def parse_optional_jumpscare_fade(value):
+    return parse_optional_jumpscare_seconds(value, 'Fade', 30)
+
+
+def serialize_jumpscare_preset(preset, obs_pricing=None):
     if not isinstance(preset, dict):
         return None
     name = preset.get('name')
@@ -1998,21 +2168,88 @@ def serialize_jumpscare_preset(preset):
         or not os.path.isfile(image_path)
     ):
         return None
+    if obs_pricing is None:
+        obs_pricing = load_point_pricing()['obs_rewards']
+    settings = resolve_jumpscare_preset_settings(preset, obs_pricing)
     return {
         'name': name,
         'url': f'/img/jumpscare/{filename}',
+        **settings,
     }
 
 
-def load_jumpscare_presets():
+def load_jumpscare_presets(obs_pricing=None):
+    if obs_pricing is None:
+        obs_pricing = load_point_pricing()['obs_rewards']
     presets = []
     for preset in colobsjumpscarepresets.find({}).sort('created_at', 1):
-        serialized = serialize_jumpscare_preset(preset)
+        serialized = serialize_jumpscare_preset(preset, obs_pricing)
         if serialized is None:
             logger.error('Skipping invalid OBS jumpscare preset')
             continue
         presets.append(serialized)
-    return presets
+    return sorted(presets, key=lambda preset: (
+        natural_sort_key(preset['name']), preset['name'],
+    ))
+
+
+def save_jumpscare_use_items(pricing):
+    normalized = validate_point_pricing(pricing)
+    colpricing.update_one(
+        {'_id': POINT_PRICING_ID},
+        {'$set': {
+            'schema_version': 1,
+            'pricing': normalized,
+            'updated_at': datetime.now(timezone.utc),
+        }},
+        upsert=True,
+    )
+    return normalized
+
+
+def prepare_jumpscare_use_price_change(pricing, old_preset, new_preset, use_price=ASSET_PRICE_UNCHANGED):
+    """Return pricing with a jumpscare use-price exception set, cleared or moved.
+
+    old_preset is None for a new jumpscare and new_preset is None for a removal.
+    use_price is None to clear the exception, an int to set it, or
+    ASSET_PRICE_UNCHANGED to keep it (moving it if the jumpscare was renamed).
+    """
+    items = pricing['obs_rewards']['jumpscare_use_items']
+    old_key = jumpscare_preset_exception_key(old_preset, pricing['obs_rewards']) if old_preset else None
+    if new_preset is None:
+        if old_key is not None:
+            items.pop(old_key, None)
+        return pricing
+    new_filename = new_preset['filename']
+    new_candidates = {
+        'filename': new_filename,
+        'stem': os.path.splitext(new_filename)[0],
+        'name_key': new_preset['name_key'],
+        'name': new_preset['name'],
+    }
+    if old_key is None:
+        new_key = new_candidates['filename']
+    else:
+        old_kinds = {
+            old_preset.get('filename'): 'filename',
+            os.path.splitext(old_preset.get('filename') or '')[0]: 'stem',
+            old_preset.get('name_key'): 'name_key',
+            old_preset.get('name'): 'name',
+        }
+        new_key = new_candidates[old_kinds.get(old_key, 'filename')]
+    if old_key is not None and new_key != old_key:
+        if new_key in items:
+            raise ValueError('An unrelated jumpscare use-price exception already uses the new name')
+        items[new_key] = items.pop(old_key)
+    if use_price is None:
+        for candidate in new_candidates.values():
+            items.pop(candidate, None)
+    elif use_price is not ASSET_PRICE_UNCHANGED:
+        for candidate in new_candidates.values():
+            if candidate != new_key:
+                items.pop(candidate, None)
+        items[new_key] = validate_play_price(use_price, 'Jumpscare use price')
+    return pricing
 
 
 def store_jumpscare_preset_image(filename, content, replace=False):
@@ -2803,7 +3040,13 @@ def list_shop_assets(account):
     ]
     assets['obs_videos'] = obs_videos
     assets['obs_filter_presets'] = obs_filter_presets
-    assets['jumpscare_presets'] = load_jumpscare_presets()
+    assets['jumpscare_presets'] = [
+        {
+            **preset,
+            'price': apply_send_your_chaos_price(preset['use_price'], obs_capabilities),
+        }
+        for preset in load_jumpscare_presets(obs_pricing)
+    ]
     return assets
 
 
@@ -2870,6 +3113,14 @@ def list_usable_running_meme_items(account, pricing=None):
         'available': len(items) >= 2,
         'icon': '/img/run/random.png',
         **random_prices,
+    }
+
+
+def random_favorite_running_meme(items, pricing, account):
+    return {
+        'id': 'random_favorite',
+        'available': sum(item['favorite'] for item in items) >= 2,
+        **resolve_random_running_meme_prices(pricing, account, favorite=True),
     }
 
 
@@ -3545,7 +3796,7 @@ def press_point_shop_button(account, request_id, socketio=None):
     }
     special_role_ids = {
         roles_by_name[name]['_id']
-        for name in ('greawerling', 'greawerling moderator')
+        for name in ('streamerling', 'streamerling moderator')
         if name in roles_by_name
     }
     if role['_id'] in special_role_ids:
@@ -3564,12 +3815,12 @@ def press_point_shop_button(account, request_id, socketio=None):
         if name in roles_by_name
     }
     if role['_id'] in moderator_role_ids:
-        destination_name = 'greawerling moderator'
+        destination_name = 'streamerling moderator'
     elif (
         user_role and role['_id'] == user_role['_id']
         or vip_role and role['_id'] == vip_role['_id']
     ):
-        destination_name = 'greawerling'
+        destination_name = 'streamerling'
     else:
         return _button_press_failure(
             403,
@@ -3592,7 +3843,7 @@ def press_point_shop_button(account, request_id, socketio=None):
         not destination_role
         or destination_capabilities is None
         or destination_capabilities['rank_immutable']
-        or destination_role.get('staff') is not (destination_name == 'greawerling moderator')
+        or destination_role.get('staff') is not (destination_name == 'streamerling moderator')
     ):
         return _button_press_failure(503, 'rank_unavailable', 'The Button reward rank is not configured.')
 
@@ -3674,15 +3925,15 @@ def seed_role_permissions():
         else '#2c46d5'
     )
     configured_ranks = (
-        ('Greawerling', user_color, False),
-        ('Greawerling Moderator', '#86cecb', True),
+        ('Streamerling', user_color, False),
+        ('Streamerling Moderator', '#86cecb', True),
         ('VIP Moderator', '#ababab', True),
     )
     for rank_name, color, staff in configured_ranks:
         role = find_role(rank_name)
         if role:
             updates = {'rank': rank_name, 'staff': staff}
-            if rank_name in {'Greawerling Moderator', 'VIP Moderator'}:
+            if rank_name in {'Streamerling Moderator', 'VIP Moderator'}:
                 updates['color'] = color
             elif not isinstance(role.get('color'), str):
                 updates['color'] = color
@@ -3722,7 +3973,7 @@ def seed_role_permissions():
             continue
         role_name = role['rank'].casefold()
         is_admin_role = role_name == 'admin'
-        is_moderator_role = role_name in {'mod', 'moderator', 'vip moderator', 'greawerling moderator'}
+        is_moderator_role = role_name in {'mod', 'moderator', 'vip moderator', 'streamerling moderator'}
         staff = is_admin_role or is_moderator_role
         colranks.update_one(
             {'_id': role['_id'], 'staff': {'$exists': False}},
@@ -3738,7 +3989,7 @@ def seed_role_permissions():
         ]
         for kind, names in {
             'admin': {'admin'},
-            'moderator': {'mod', 'moderator', 'vip moderator', 'greawerling moderator'},
+            'moderator': {'mod', 'moderator', 'vip moderator', 'streamerling moderator'},
             'vip': {'vip'},
             'user': {'user'},
         }.items()
@@ -3755,12 +4006,12 @@ def seed_role_permissions():
             continue
         role_name = role['rank'].casefold()
         is_admin_role = role_name == 'admin'
-        is_moderator_role = role_name in {'mod', 'moderator', 'vip moderator', 'greawerling moderator'}
+        is_moderator_role = role_name in {'mod', 'moderator', 'vip moderator', 'streamerling moderator'}
         is_special_discount_role = role_name in {
             'vip',
             'vip moderator',
-            'greawerling',
-            'greawerling moderator',
+            'streamerling',
+            'streamerling moderator',
         }
 
         capabilities = {
@@ -4575,6 +4826,7 @@ def _save_chat_message(account, data, socketio):
         if badge:
             msgobj['badge'] = badge
         insert_result = colchat.insert_one(msgobj)
+        queue_achievement_check(account.get('_id'))
     except Exception:
         logger.exception('Chat save failed for account %s', user)
         return {'status': 'error', 'message': 'Your message could not be saved. Please try again.'}, None
@@ -4746,7 +4998,7 @@ def registersocketiohandlers(socketio: SocketIO):
         requested_position_id = data.get('asset_id')
         if not request_id:
             return {'status': 'error', 'message': 'A valid request ID is required'}
-        if requested_position_id != 'random' and (
+        if requested_position_id not in ('random', 'random_favorite') and (
             not isinstance(requested_position_id, str)
             or not ObjectId.is_valid(requested_position_id)
         ):
@@ -4778,12 +5030,18 @@ def registersocketiohandlers(socketio: SocketIO):
             pricing = load_point_pricing()
             speed_modifier = load_running_meme_speed_modifier()
             items, random_item = list_usable_running_meme_items(account, pricing)
-            if requested_position_id == 'random':
-                if not random_item['available']:
+            if requested_position_id in ('random', 'random_favorite'):
+                favorite = requested_position_id == 'random_favorite'
+                choice = random_favorite_running_meme(items, pricing, account) if favorite else random_item
+                candidates = [item for item in items if item['favorite']] if favorite else items
+                if not choice['available']:
                     return {
                         'status': 'error',
                         'code': 'random_unavailable',
-                        'message': 'Own at least two running memes to use Random.',
+                        'message': (
+                            'Favorite at least two usable running memes to use Random Favorite.'
+                            if favorite else 'Own at least two running memes to use Random.'
+                        ),
                         'points': account.get('points', 0),
                     }
                 selected_position_id = (
@@ -4803,8 +5061,8 @@ def registersocketiohandlers(socketio: SocketIO):
                     selection_key = hashlib.sha256(
                         f"{account['_id']}:{request_id}".encode('utf-8'),
                     ).digest()
-                    selected = items[
-                        int.from_bytes(selection_key[:8], 'big') % len(items)
+                    selected = candidates[
+                        int.from_bytes(selection_key[:8], 'big') % len(candidates)
                     ]
             else:
                 selected = next(
@@ -4831,8 +5089,8 @@ def registersocketiohandlers(socketio: SocketIO):
                     'message': 'This running meme is no longer available.',
                     'points': account.get('points', 0),
                 }
-            if requested_position_id == 'random':
-                point_cost = random_item['effective_use_price']
+            if requested_position_id in ('random', 'random_favorite'):
+                point_cost = choice['effective_use_price']
             else:
                 point_cost = selected['effective_use_price']
 
@@ -4929,7 +5187,10 @@ def registersocketiohandlers(socketio: SocketIO):
             account = None
         if not account:
             return {'status': 'error', 'message': 'Login required'}
+        return _delete_chat_message(account, message_id)
 
+    global delete_chat_message_for
+    def _delete_chat_message(account, message_id):
         message_object_id = ObjectId(message_id)
         message_id = str(message_object_id)
         chat_message = colchat.find_one({
@@ -5011,6 +5272,7 @@ def registersocketiohandlers(socketio: SocketIO):
                 'message': 'Message was deleted, but chat clients may need to reload.',
             }
         return {'status': 'ok'}
+    delete_chat_message_for = _delete_chat_message
 
     @socketio.on('connect')
     def handleconnect():
@@ -5376,7 +5638,15 @@ DEFAULT_OBS_FILTER_PRESET = {
 }
 LEGACY_DEFAULT_OBS_FILTER_PRESET = {
     'name': 'PS3 Filter',
-    'settings': DEFAULT_OBS_FILTER_SETTINGS,
+    'settings': {
+        **DEFAULT_OBS_FILTER_SETTINGS,
+        'gamma': 0.46,
+        'contrast': -2.79,
+        'brightness': -0.0158,
+        'saturation': 0.3,
+        'hue_shift': -31.23,
+        'color': '#FFFFFF',
+    },
 }
 
 
@@ -5605,7 +5875,8 @@ def process_obs_reward_job(job_id, socketio=None):
         if not active_effects:
             baseline_transform, baseline_enabled = get_scene_item_state(target)
         elif (
-            settings.get('target') != target
+            not isinstance(settings.get('target'), dict)
+            or any(settings['target'].get(key) != value for key, value in target.items())
             or not isinstance(baseline_transform, dict)
             or not isinstance(baseline_enabled, bool)
         ):
@@ -5981,13 +6252,15 @@ def process_obs_camera_filter_job(job_id, socketio=None):
         if active_filter is not None and not isinstance(active_filter, dict):
             raise OBSRequestError('Stored camera filter state is invalid')
         now = datetime.now(timezone.utc)
+        filter_baseline = active_filter.get('baseline_filter') if active_filter else None
         if isinstance(active_filter, dict) and active_filter.get('job_id') != job['_id']:
             still_active = obs_effect_is_active(active_filter, now)
-            if not still_active:
+            if not still_active or filter_baseline is None:
                 active_target = active_filter.get('target')
                 if not isinstance(active_target, dict):
                     raise OBSRequestError('Stored camera filter target is invalid')
-                reset_camera_filter(active_target)
+                reset_camera_filter(active_target, filter_baseline)
+                filter_baseline = None
             # A new purchase overrides an active filter; its settings replace the old ones directly.
             colobsrewardjobs.update_one(
                 {
@@ -6001,6 +6274,8 @@ def process_obs_camera_filter_job(job_id, socketio=None):
                 }},
             )
 
+        if filter_baseline is None:
+            filter_baseline = get_camera_filter_state(target)
         expires_at = job.get('expires_at')
         if duration_seconds == -1:
             expires_at = None
@@ -6019,6 +6294,7 @@ def process_obs_camera_filter_job(job_id, socketio=None):
                     'expires_at': expires_at,
                     'no_time_limit': duration_seconds == -1,
                     'filter_settings': filter_settings,
+                    'baseline_filter': filter_baseline,
                 },
             }},
             upsert=True,
@@ -6043,7 +6319,7 @@ def process_obs_camera_filter_job(job_id, socketio=None):
                     and active_filter.get('job_id') == job.get('_id')
                     and isinstance(active_filter.get('target'), dict)
                 ):
-                    reset_camera_filter(active_filter['target'])
+                    reset_camera_filter(active_filter['target'], active_filter.get('baseline_filter'))
                     colsettings.update_one(
                         {'_id': 'obs_rewards'},
                         {'$unset': {'active_camera_filter': ''}},
@@ -6111,7 +6387,7 @@ def restore_expired_obs_camera_filter(force=False):
         else:
             return True
 
-        reset_camera_filter(target)
+        reset_camera_filter(target, active_filter.get('baseline_filter') if active_filter else None)
         colsettings.update_one(
             {'_id': 'obs_rewards'},
             {'$unset': {'active_camera_filter': ''}},
@@ -6182,7 +6458,7 @@ def process_obs_jumpscare_job(job_id, socketio=None):
         event = {
             'job_id': str(job['_id']),
             'image_url': f'/img/jumpscare/{filename}',
-            'audio_url': '/sounds/jumpscare/jumpscare.mp3',
+            'audio_url': '/sounds/jumpscare/jumpscare-placeholder.mp3',
             'hold_seconds': job['hold_seconds'],
             'fade_seconds': job['fade_seconds'],
         }
@@ -6226,9 +6502,9 @@ def process_obs_jumpscare_job(job_id, socketio=None):
             hold_seconds = job.get('hold_seconds')
             fade_seconds = job.get('fade_seconds')
             if (
-                isinstance(hold_seconds, int)
+                isinstance(hold_seconds, (int, float))
                 and not isinstance(hold_seconds, bool)
-                and isinstance(fade_seconds, int)
+                and isinstance(fade_seconds, (int, float))
                 and not isinstance(fade_seconds, bool)
             ):
                 cleanup_at += timedelta(seconds=hold_seconds + fade_seconds + 5)
@@ -6270,6 +6546,50 @@ def cleanup_expired_jumpscare_photos(now=None):
         )
 
 
+def _reset_obs_camera_effects_locked(target):
+    state = colsettings.find_one({'_id': 'obs_rewards'}) or {}
+    effects = state.get('active_effects', [])
+    active_filter = state.get('active_camera_filter')
+    if not isinstance(effects, list) or (active_filter is not None and not isinstance(active_filter, dict)):
+        raise OBSRequestError('Stored camera effect state is invalid')
+    if active_filter and active_filter.get('target') != target:
+        raise OBSRequestError('Stored camera filter target is invalid')
+    if active_filter:
+        get_camera_filter_state(target)
+    if effects:
+        baseline_transform = state.get('baseline_transform')
+        baseline_enabled = state.get('baseline_enabled')
+        if (
+            not isinstance(state.get('target'), dict)
+            or any(state['target'].get(key) != value for key, value in target.items())
+            or not isinstance(baseline_transform, dict)
+            or not isinstance(baseline_enabled, bool)
+        ):
+            raise OBSRequestError('Stored OBS camera baseline is invalid')
+        set_scene_item_state(target, baseline_transform, baseline_enabled)
+    if active_filter:
+        reset_camera_filter(target, active_filter.get('baseline_filter'))
+    colsettings.update_one(
+        {'_id': 'obs_rewards'},
+        {'$unset': {
+            'active_effects': '', 'baseline_transform': '', 'baseline_enabled': '',
+            'minimum_x_ratio': '', 'maximum_x_ratio': '',
+            'minimum_y_ratio': '', 'maximum_y_ratio': '', 'active_camera_filter': '',
+        }},
+    )
+    for effect in effects + ([active_filter] if active_filter else []):
+        colobsrewardjobs.update_one(
+            {
+                '_id': effect.get('job_id'),
+                '$or': [
+                    {'execution_state': 'applied'},
+                    {'execution_state': 'uncertain', 'refund_status': {'$in': ['refunded', 'not_required']}},
+                ],
+            },
+            {'$set': {'execution_state': 'expired', 'restored_at': datetime.now(timezone.utc)}},
+        )
+
+
 def reset_obs_camera_effects():
     owner = acquire_obs_effect_lock()
     if not owner:
@@ -6280,40 +6600,10 @@ def reset_obs_camera_effects():
             'execution_state': {'$in': ['pending', 'processing']},
         }):
             return 'busy'
-        state = colsettings.find_one({'_id': 'obs_rewards'}) or {}
         target = obs_target_document()
         if not isinstance(target, dict):
             raise OBSRequestError('No OBS camera is configured')
-        effects = state.get('active_effects', [])
-        active_filter = state.get('active_camera_filter')
-        if not isinstance(effects, list) or (active_filter is not None and not isinstance(active_filter, dict)):
-            raise OBSRequestError('Stored camera effect state is invalid')
-        if effects:
-            baseline_transform = state.get('baseline_transform')
-            baseline_enabled = state.get('baseline_enabled')
-            if (
-                state.get('target') != target
-                or not isinstance(baseline_transform, dict)
-                or not isinstance(baseline_enabled, bool)
-            ):
-                raise OBSRequestError('Stored OBS camera baseline is invalid')
-            set_scene_item_state(target, baseline_transform, baseline_enabled)
-        if active_filter and active_filter.get('target') != target:
-            raise OBSRequestError('Stored camera filter target is invalid')
-        reset_camera_filter(target)
-        colsettings.update_one(
-            {'_id': 'obs_rewards'},
-            {'$unset': {
-                'active_effects': '', 'baseline_transform': '', 'baseline_enabled': '',
-                'minimum_x_ratio': '', 'maximum_x_ratio': '',
-                'minimum_y_ratio': '', 'maximum_y_ratio': '', 'active_camera_filter': '',
-            }},
-        )
-        for effect in effects + ([active_filter] if active_filter else []):
-            colobsrewardjobs.update_one(
-                {'_id': effect.get('job_id'), 'execution_state': {'$in': ['applied', 'uncertain']}},
-                {'$set': {'execution_state': 'expired', 'restored_at': datetime.now(timezone.utc)}},
-            )
+        _reset_obs_camera_effects_locked(target)
         return 'ok'
     except Exception:
         logger.exception('Could not reset OBS camera effects')
@@ -6512,6 +6802,7 @@ def change_streaming_state(streaming):
         )
         if state:
             mark_online_stream_award_baselines(started_at)
+            record_stream_change(colsettings, True, started_at)
             return state, True
     else:
         state = colsettings.find_one_and_update(
@@ -6527,6 +6818,7 @@ def change_streaming_state(streaming):
             return_document=ReturnDocument.AFTER,
         )
         if state:
+            record_stream_change(colsettings, False)
             return state, True
     return colsettings.find_one({'_id': 'stream_points'}) or ensure_stream_points_state(), False
 
@@ -6595,6 +6887,11 @@ def toggle_streaming_state(request_id):
 def publish_streaming_state(socketio, state, changed):
     if not changed:
         return
+    record_stream_session(
+        colstreamsessions,
+        state.get('streaming') is True,
+        state.get('stream_started_at'),
+    )
     if socketio:
         socketio.emit('streaming_status', {'streaming': state['streaming']})
     emit_chat_activity(
@@ -7176,6 +7473,89 @@ def latest_chat_bet_settlement():
 
 
 def registerroutes(app, socketio: SocketIO):
+    def notify_achievements(user, unlocked_ids):
+        if not socketio:
+            return
+        user_id = str(user['_id'])
+        for sid, identity in tuple(socket_users.items()):
+            if identity.get('user_id') == user_id:
+                socketio.emit('achievements_pending', {'ids': unlocked_ids}, to=sid)
+                socketio.emit('points_changed', {'updated': True}, to=sid)
+
+    # Tiers and definitions are imported by client.initialize_database at startup.
+    achievement_engine = AchievementEngine({
+        'colusers': colusers,
+        'coluserachievements': coluserachievements,
+        'colachievementtiers': colachievementtiers,
+        'colactivityevents': colactivityevents,
+        'colsettings': colsettings,
+        'record_point_transaction': record_point_transaction,
+        'on_unlock': notify_achievements,
+        'is_admin': lambda user: has_permission(user, 'admin_console'),
+        'rank_name': get_user_rank,
+    })
+    global _achievement_check_hook
+    scheduled_checks = set()
+    scheduled_lock = Lock()
+
+    def schedule_achievement_check(user_id):
+        # coalesce bursts (stream awards, rapid actions) into one check per user
+        key = str(user_id)
+        with scheduled_lock:
+            if key in scheduled_checks:
+                return
+            scheduled_checks.add(key)
+
+        if socketio is None:  # no background workers (scripts, tests): check right away
+            with scheduled_lock:
+                scheduled_checks.discard(key)
+            try:
+                achievement_engine.check(user_id if isinstance(user_id, ObjectId) else ObjectId(key))
+            except Exception:
+                logger.exception('Achievement check failed')
+            return
+
+        def run():
+            try:
+                socketio.sleep(2)
+                with scheduled_lock:
+                    scheduled_checks.discard(key)
+                achievement_engine.check(user_id if isinstance(user_id, ObjectId) else ObjectId(key))
+            except Exception:
+                logger.exception('Background achievement check failed')
+
+        socketio.start_background_task(run)
+
+    _achievement_check_hook = schedule_achievement_check
+    activity_module.after_record = schedule_achievement_check
+    register_activity_routes(app, {
+        'colactivityevents': colactivityevents,
+        'colusers': colusers,
+        'require_login': require_login,
+        'get_session_user': get_session_user,
+        'has_permission': has_permission,
+        'on_recorded': lambda user, kind, subject: achievement_engine.check(user['_id']),
+    })
+    register_achievement_routes(app, {
+        'engine': achievement_engine,
+        'chat_log': lambda message: emit_chat_activity(socketio, message),
+        'colusers': colusers,
+        'colsettings': colsettings,
+        'coluserachievements': coluserachievements,
+        'require_login': require_login,
+        'get_session_user': get_session_user,
+        'has_permission': has_permission,
+    })
+    register_clicker_routes(app, socketio, {
+        'colusers': colusers,
+        'colsettings': colsettings,
+        'colpointtransactions': colpointtransactions,
+        'get_session_user': get_session_user,
+        'get_admin_user': get_admin_user,
+        'require_login': require_login,
+        'emit_points_changed': emit_points_changed,
+        'is_streaming': lambda: ensure_stream_points_state().get('streaming') is True,
+    })
     archive_dirs = {
         'imagememe': IMAGEMEME_ARCHIVE_DIR,
         'facememe': FACEMEME_ARCHIVE_DIR,
@@ -7276,6 +7656,9 @@ def registerroutes(app, socketio: SocketIO):
         except OSError:
             logger.exception('Could not list %s archive', kind)
             return jsonify({'message': 'Could not load archive'}), 500
+        visitor = get_session_user()
+        if visitor:
+            record_activity(colactivityevents, visitor['_id'], 'archive_visit', kind)
         response = jsonify({'files': names})
         response.headers['Cache-Control'] = 'private, no-store'
         return response
@@ -7290,7 +7673,7 @@ def registerroutes(app, socketio: SocketIO):
         directory = archive_dirs.get(kind)
         if (
             directory is None or not name or os.path.basename(name) != name
-            or not name.endswith('.png')
+            or not name.endswith(('.png', '.gif'))
             or (kind == 'facememe' and not name.endswith('_face.png'))
         ):
             return jsonify({'message': 'Archive image not found'}), 404
@@ -7405,6 +7788,70 @@ def registerroutes(app, socketio: SocketIO):
             return jsonify({'message': 'Could not completely delete the meme; retry the deletion.'}), 503
         return jsonify({'status': 'ok'})
 
+    @app.route('/archive/<kind>/files/<name>/clear', methods=['POST'])
+    @require_login
+    @_serialize_meme_archive
+    def clear_archive_file(kind, name):
+        # Clear removes only the generated archive image(s) and thumbnail(s).
+        # The source action, base image, archive records and accounting stay,
+        # so the admin archive backfill can recreate the output.
+        user = get_session_user()
+        if not user or not has_permission(user, 'admin_console'):
+            return jsonify({'message': 'Admin permission required'}), 403
+        directory = archive_dirs.get(kind)
+        if (
+            directory is None or not name or os.path.basename(name) != name
+            or not name.endswith(('.png', '.gif'))
+            or (kind == 'facememe' and not name.endswith('_face.png'))
+        ):
+            return jsonify({'message': 'Archive image not found'}), 404
+        archive_kind = 'normalmeme' if kind == 'imagememe' else 'facememe_face'
+        collection = colimagememe if kind == 'imagememe' else colfacememe
+        try:
+            matches = list(colmemearchives.find({'kind': archive_kind, 'filename': name}).limit(2))
+            if len(matches) > 1:
+                raise ValueError('Multiple archive records refer to this image')
+            if not matches:
+                raise ValueError('This image has no archive record, so it could not be recreated; use Delete instead')
+            record = matches[0]
+            source_id = record.get('source_action_id')
+            if source_id is None or not collection.find_one({'_id': source_id}):
+                raise ValueError('The archive source action is missing, so the image could not be recreated; use Delete instead')
+            names = [name]
+            if kind == 'facememe':
+                transparent_name = name[:-len('_face.png')] + '.png'
+                related_matches = list(colmemearchives.find({
+                    'kind': 'facememe_transparent',
+                    'source_action_id': source_id,
+                }).limit(2))
+                if len(related_matches) > 1:
+                    raise ValueError('Multiple Face Meme records refer to this action')
+                if related_matches:
+                    related = related_matches[0]
+                    if (
+                        record.get('related_archive_id') not in (None, related['_id'])
+                        or related.get('related_archive_id') not in (None, record['_id'])
+                    ):
+                        raise ValueError('The Face Meme archive records do not match')
+                    transparent_name = related.get('filename')
+                    if (
+                        not isinstance(transparent_name, str)
+                        or not transparent_name.endswith('.png')
+                        or transparent_name == name
+                    ):
+                        raise ValueError('The Face Meme archive record has an invalid filename')
+                names.append(transparent_name)
+            removed = clear_archive_files(directory, names, name)
+            if not removed:
+                return jsonify({'message': 'Archive image not found'}), 404
+        except ValueError as error:
+            logger.warning('Cannot clear %s archive image: %s', kind, error)
+            return jsonify({'message': str(error)}), 409
+        except (OSError, PyMongoError):
+            logger.exception('Could not clear %s archive image', kind)
+            return jsonify({'message': 'Could not completely clear the meme; retry the clear.'}), 503
+        return jsonify({'status': 'ok'})
+
     @app.route('/archive/<kind>/thumbnail/<name>')
     @require_login
     def serve_archive_thumbnail(kind, name):
@@ -7422,7 +7869,7 @@ def registerroutes(app, socketio: SocketIO):
                 return jsonify({'message': 'Thumbnail not found'}), 404
             logger.exception('Could not read archive thumbnail')
             return jsonify({'message': 'Could not load thumbnail'}), 500
-        response = send_file(image, mimetype='image/webp', download_name=name + '.webp')
+        response = send_file(image, mimetype='image/webp', download_name=archive_thumbnail_name(name))
         response.headers['Cache-Control'] = 'private, no-store'
         response.headers['Vary'] = 'Cookie'
         return response
@@ -7452,6 +7899,10 @@ def registerroutes(app, socketio: SocketIO):
             except (OSError, ValueError):
                 logger.exception('Archive download failed while streaming: %s', kind)
                 raise
+            record_activity(
+                colactivityevents, account['_id'], 'archive_download', kind,
+                meta={'files': len(names)},
+            )
 
         return Response(generate(), mimetype='application/zip', headers={
             'Content-Disposition': f'attachment; filename="{kind}-archive.zip"',
@@ -7612,6 +8063,7 @@ def registerroutes(app, socketio: SocketIO):
         if not voted:
             return jsonify({'message': 'You have already voted or voting is closed'}), 409
         emit_chat_events_changed(socketio)
+        queue_achievement_check(user.get('_id'))
         return jsonify({'event': serialize_chat_event(voted, user)})
 
     @app.route('/chat-events/<event_id>/stake', methods=['POST'])
@@ -8409,27 +8861,52 @@ def registerroutes(app, socketio: SocketIO):
         ), None)
         if not target:
             return jsonify({'message': 'The selected OBS camera is no longer available'}), 404
+        target = {
+            'scene_name': scene_name,
+            'scene_item_id': scene_item_id,
+            'source_name': source_name,
+        }
 
-        settings = colsettings.find_one({'_id': 'obs_rewards'}) or {}
-        if settings.get('active_effects') or settings.get('active_camera_filter'):
+        owner = acquire_obs_effect_lock()
+        if not owner:
+            return jsonify({'message': 'A camera reward is being processed. Try again.'}), 409
+        try:
+            old_target = obs_target_document()
+            if old_target == target:
+                return jsonify({'target': target})
+            if colobsrewardjobs.find_one({
+                'action_type': {'$in': ['obs_reward', 'obs_camera_filter']},
+                'execution_state': 'processing',
+            }):
+                return jsonify({'message': 'A camera reward is being processed. Try again.'}), 409
+            if old_target is not None:
+                _reset_obs_camera_effects_locked(old_target)
+            now = datetime.now(timezone.utc)
+            colobsrewardjobs.update_many(
+                {
+                    'action_type': {'$in': ['obs_reward', 'obs_camera_filter']},
+                    'execution_state': 'pending',
+                },
+                {'$set': {
+                    'execution_state': 'uncertain',
+                    'refund_status': 'pending',
+                    'outcome': 'The camera changed before this reward ran; it will not be replayed.',
+                    'updated_at': now,
+                    'done': True,
+                }},
+            )
+            colsettings.update_one(
+                {'_id': 'obs_rewards'},
+                {'$set': {'target': target, 'updated_at': now}},
+                upsert=True,
+            )
+        except Exception:
+            logger.exception('Could not reset the old OBS camera and select the new camera')
             return jsonify({
-                'message': 'Wait for active camera rewards to finish before changing the camera',
-            }), 409
-        active_job = colobsrewardjobs.find_one({
-            'execution_state': {'$in': ['pending', 'processing', 'uncertain']},
-        })
-        if active_job:
-            return jsonify({
-                'message': 'Wait for outstanding OBS rewards to finish before changing the camera',
-            }), 409
-        colsettings.update_one(
-            {'_id': 'obs_rewards'},
-            {'$set': {
-                'target': target,
-                'updated_at': datetime.now(timezone.utc),
-            }},
-            upsert=True,
-        )
+                'message': 'The OBS camera change could not be confirmed. Check the selected camera and try again.',
+            }), 503
+        finally:
+            release_obs_effect_lock(owner)
         return jsonify({'target': target})
 
     @app.route('/admin/obs/filter-presets', methods=['GET', 'POST'])
@@ -8563,7 +9040,14 @@ def registerroutes(app, socketio: SocketIO):
             return jsonify({'message': 'Admin login required'}), 403
         if request.method == 'GET':
             try:
-                return jsonify({'presets': load_jumpscare_presets()})
+                return jsonify({
+                    'presets': load_jumpscare_presets(),
+                    'defaults': {
+                        key: value
+                        for key, value in load_point_pricing()['obs_rewards'].items()
+                        if key in {'jumpscare_hold_seconds', 'jumpscare_fade_seconds'}
+                    } | {'use_price': load_point_pricing()['obs_rewards']['prices']['jumpscare_preset']},
+                })
             except Exception:
                 logger.exception('Could not load OBS jumpscare presets')
                 return jsonify({'message': 'Jumpscare presets could not be loaded'}), 503
@@ -8582,6 +9066,17 @@ def registerroutes(app, socketio: SocketIO):
         source_url = request.form.get('source_url', '').strip()
         if bool(upload) == bool(source_url):
             return jsonify({'message': 'Choose an image file or enter an image URL'}), 400
+        try:
+            obs_defaults = load_point_pricing()['obs_rewards']
+            hold_seconds = parse_optional_jumpscare_hold(request.form.get('hold_seconds'))
+            fade_seconds = parse_optional_jumpscare_fade(request.form.get('fade_seconds'))
+            use_price = parse_play_price(request.form.get('use_price'))
+        except ValueError as error:
+            return jsonify({'message': str(error)}), 400
+        if hold_seconds is None:
+            hold_seconds = obs_defaults['jumpscare_hold_seconds']
+        if fade_seconds is None:
+            fade_seconds = obs_defaults['jumpscare_fade_seconds']
         if find_jumpscare_preset_by_name_key(name_key):
             return jsonify({'message': 'A jumpscare with this name already exists'}), 409
         try:
@@ -8602,9 +9097,15 @@ def registerroutes(app, socketio: SocketIO):
                 'name_key': name_key,
                 'filename': filename,
                 'image_sha256': image_sha256,
+                'hold_seconds': hold_seconds,
+                'fade_seconds': fade_seconds,
                 'created_at': now,
                 'updated_at': now,
             }
+            if use_price is not None:
+                pricing_with_exception = prepare_jumpscare_use_price_change(
+                    load_point_pricing(), None, preset, use_price,
+                )
             colobsjumpscarepresets.insert_one(preset)
         except FileExistsError:
             return jsonify({'message': 'A jumpscare image with this name already exists'}), 409
@@ -8623,6 +9124,12 @@ def registerroutes(app, socketio: SocketIO):
                     logger.exception('Could not remove an unsaved OBS jumpscare preset image')
             logger.exception('Could not save OBS jumpscare preset')
             return jsonify({'message': 'Jumpscare preset could not be saved'}), 503
+        if use_price is not None:
+            try:
+                save_jumpscare_use_items(pricing_with_exception)
+            except Exception:
+                logger.exception('Could not save the OBS jumpscare use price')
+                return jsonify({'message': 'Jumpscare added, but its use price could not be saved'}), 503
         emit_chat_activity(socketio, f'Added jumpscare preset: {name}.')
         return jsonify({'preset': serialize_jumpscare_preset(preset)}), 201
 
@@ -8637,6 +9144,11 @@ def registerroutes(app, socketio: SocketIO):
 
         if request.method == 'DELETE':
             try:
+                current_pricing = load_point_pricing()
+                if jumpscare_preset_exception_key(preset, current_pricing['obs_rewards']) is not None:
+                    save_jumpscare_use_items(
+                        prepare_jumpscare_use_price_change(current_pricing, preset, None),
+                    )
                 colobsjumpscarepresets.delete_one({'_id': preset['_id']})
                 remove_jumpscare_preset_image(preset.get('filename'))
             except Exception:
@@ -8657,6 +9169,18 @@ def registerroutes(app, socketio: SocketIO):
             return jsonify({'message': str(error)}), 400
         if find_jumpscare_preset_by_name_key(name_key, preset.get('_id')):
             return jsonify({'message': 'A jumpscare with this name already exists'}), 409
+        try:
+            obs_defaults = load_point_pricing()['obs_rewards']
+            hold_seconds = parse_optional_jumpscare_hold(request.form.get('hold_seconds'))
+            fade_seconds = parse_optional_jumpscare_fade(request.form.get('fade_seconds'))
+            use_price_submitted = 'use_price' in request.form
+            use_price = parse_play_price(request.form.get('use_price')) if use_price_submitted else ASSET_PRICE_UNCHANGED
+        except ValueError as error:
+            return jsonify({'message': str(error)}), 400
+        if hold_seconds is None:
+            hold_seconds = obs_defaults['jumpscare_hold_seconds']
+        if fade_seconds is None:
+            fade_seconds = obs_defaults['jumpscare_fade_seconds']
         upload = request.files.get('file')
         source_url = request.form.get('source_url', '').strip()
         if upload and source_url:
@@ -8703,8 +9227,26 @@ def registerroutes(app, socketio: SocketIO):
             'name_key': name_key,
             'filename': filename,
             'image_sha256': image_sha256,
+            'hold_seconds': hold_seconds,
+            'fade_seconds': fade_seconds,
             'updated_at': datetime.now(timezone.utc),
         }
+        try:
+            pricing_with_exception = prepare_jumpscare_use_price_change(
+                load_point_pricing(), preset, updated, use_price,
+            )
+        except ValueError as error:
+            if replacing_same_path:
+                try:
+                    store_jumpscare_preset_image(old_filename, old_content, replace=True)
+                except Exception:
+                    logger.exception('Could not restore the OBS jumpscare preset image')
+            elif creating_new_path:
+                try:
+                    remove_jumpscare_preset_image(filename)
+                except Exception:
+                    logger.exception('Could not remove an unsaved OBS jumpscare preset image')
+            return jsonify({'message': str(error)}), 409
         try:
             colobsjumpscarepresets.update_one(
                 {'_id': preset['_id']},
@@ -8733,6 +9275,11 @@ def registerroutes(app, socketio: SocketIO):
             logger.exception('Could not update OBS jumpscare preset')
             return jsonify({'message': 'Jumpscare preset could not be updated'}), 503
 
+        try:
+            save_jumpscare_use_items(pricing_with_exception)
+        except Exception:
+            logger.exception('Could not save the OBS jumpscare use price')
+            return jsonify({'message': 'Jumpscare updated, but its use price could not be saved'}), 503
         if creating_new_path:
             try:
                 remove_jumpscare_preset_image(old_filename)
@@ -9345,11 +9892,13 @@ def registerroutes(app, socketio: SocketIO):
         if not account:
             return jsonify({'message': 'Login required'}), 401
         try:
-            items, random_item = list_usable_running_meme_items(
-                account,
-                load_point_pricing(),
-            )
-            return jsonify({'items': items, 'random': random_item})
+            pricing = load_point_pricing()
+            items, random_item = list_usable_running_meme_items(account, pricing)
+            return jsonify({
+                'items': items,
+                'random': random_item,
+                'random_favorite': random_favorite_running_meme(items, pricing, account),
+            })
         except Exception:
             logger.exception(
                 'Could not load usable running memes for account %s',
@@ -9513,7 +10062,7 @@ def registerroutes(app, socketio: SocketIO):
 
         if request.method == 'DELETE':
             if existing.get('is_standard') is True:
-                return jsonify({'message': 'The Greawerling theme cannot be removed'}), 400
+                return jsonify({'message': 'The Streamerling theme cannot be removed'}), 400
             try:
                 pricing = load_point_pricing()
                 original_pricing = copy.deepcopy(pricing)
@@ -10411,6 +10960,8 @@ def registerroutes(app, socketio: SocketIO):
                 {'_id': user['_id']},
                 {'$set': {'visible_badge_id': str(badge_oid)}},
             )
+            if changed.matched_count == 1:
+                record_activity(colactivityevents, user['_id'], 'badge_equip', str(badge_oid))
         if changed.matched_count != 1:
             return jsonify({'message': 'Account could not be updated'}), 409
         updated_user = colusers.find_one({'_id': user['_id']})
@@ -10476,7 +11027,19 @@ def registerroutes(app, socketio: SocketIO):
                 return jsonify({'message': 'Moderator or admin login required'}), 403
         user = colusers.find_one({'username': username})
         if not user:
+            matches = list(colusers.find({
+                'username': re.compile(f'^{re.escape(username)}$', re.IGNORECASE),
+            }).limit(2))
+            if len(matches) > 1:
+                return jsonify({'message': 'Multiple users match; enter the exact capitalization'}), 409
+            user = matches[0] if matches else None
+        if not user:
             return jsonify({'message': 'User not found'}), 404
+        is_self = bool(session_user and session_user.get('_id') == user.get('_id'))
+        if not can_inspect_users and not is_self:
+            rank = get_user_rank(session_user).casefold() if session_user else ''
+            if rank not in {'user', 'vip'}:
+                return jsonify({'message': 'Moderator or admin login required'}), 403
         if not can_inspect_users and not is_self:
             public_user = serialize_user(user)
             return jsonify({
@@ -10704,6 +11267,11 @@ def registerroutes(app, socketio: SocketIO):
             else f"{moderation_activity_prefix(actor)}banned {username} for {duration_seconds}s."
         )
         emit_chat_activity(socketio, timeout_message)
+        if data.get('clear') is not True:
+            record_activity(
+                colactivityevents, user['_id'], 'timeout_received', '',
+                meta={'duration_seconds': duration_seconds, 'actor_id': str(actor['_id'])},
+            )
         return jsonify({'user': serialize_user(user)})
 
     @app.route('/admin/users/<username>/rank', methods=['POST'])
@@ -10748,8 +11316,8 @@ def registerroutes(app, socketio: SocketIO):
         ):
             allowed = False
         is_special_rank = destination_role['rank'].casefold() in {
-            'greawerling',
-            'greawerling moderator',
+            'streamerling',
+            'streamerling moderator',
         }
         if is_special_rank:
             can_assign_destination = (
@@ -10788,6 +11356,14 @@ def registerroutes(app, socketio: SocketIO):
             return jsonify({'message': 'User rank changed; reload and try again'}), 409
         current_rank = get_user_rank(user)
         color = get_rank_color(current_rank)
+        record_activity(
+            colactivityevents, user['_id'], 'rank_changed', str(current_rank).casefold(),
+            meta={
+                'from_rank_id': str(target.get('rank_id')),
+                'to_rank_id': str(destination_role['_id']),
+                'actor_id': str(actor['_id']),
+            },
+        )
         socketio.emit('rank_changed', {
             'username': user['username'],
             'rank': current_rank,
@@ -10885,25 +11461,34 @@ def registerroutes(app, socketio: SocketIO):
             )
         except ValueError as error:
             return jsonify({'message': str(error)}), 400
-        response = Response(prepared.jpeg_bytes, mimetype='image/jpeg')
+        response = Response(prepared.content, mimetype=prepared.mimetype)
         response.headers['Cache-Control'] = 'no-store'
         return response
 
     @app.route('/jumpscare/preview', methods=['POST'])
     @require_login
     def jumpscare_preview():
-        payload = request.get_json(silent=True)
-        image_url = payload.get('url') if isinstance(payload, dict) else None
-        if not isinstance(image_url, str) or len(image_url) > 4096:
-            return jsonify({'message': 'Enter a valid image URL'}), 400
+        if request.mimetype == 'multipart/form-data':
+            if request.content_length and request.content_length > MAX_JUMPSCARE_IMAGE_BYTES + 1024 * 1024:
+                return jsonify({'message': 'Jumpscare photos must be no larger than 16 MB'}), 413
+            upload = request.files.get('file')
+            if upload is None:
+                return jsonify({'message': 'Choose a photo file'}), 400
+            image_url = None
+        else:
+            upload = None
+            payload = request.get_json(silent=True)
+            image_url = payload.get('url') if isinstance(payload, dict) else None
+            if not isinstance(image_url, str) or len(image_url) > 4096:
+                return jsonify({'message': 'Enter a valid image URL'}), 400
+            try:
+                parsed_url = urllib.parse.urlsplit(image_url)
+            except ValueError:
+                return jsonify({'message': 'Enter a valid image URL'}), 400
+            if parsed_url.scheme.lower() not in {'http', 'https'} or not parsed_url.hostname:
+                return jsonify({'message': 'Enter a valid image URL'}), 400
         try:
-            parsed_url = urllib.parse.urlsplit(image_url)
-        except ValueError:
-            return jsonify({'message': 'Enter a valid image URL'}), 400
-        if parsed_url.scheme.lower() not in {'http', 'https'} or not parsed_url.hostname:
-            return jsonify({'message': 'Enter a valid image URL'}), 400
-        try:
-            content, extension, _image_sha256 = read_jumpscare_photo(None, image_url)
+            content, extension, _image_sha256 = read_jumpscare_photo(upload, image_url)
         except ValueError as error:
             return jsonify({'message': str(error)}), 400
         content_type = {
@@ -11191,24 +11776,25 @@ def registerroutes(app, socketio: SocketIO):
 
         archive_id = imagememe_archive_id(user['_id'], request_id)
         archive_name = f'normalmeme_{archive_id}'
-        try:
-            filename = _timestamped_meme_archive_filename(
-                action,
-                'normalmeme',
-                IMAGEMEME_ARCHIVE_DIR,
-                colmemearchives.find_one({'_id': archive_id}),
-            )
-        except ValueError as error:
-            return jsonify({'message': str(error)}), 400
         existing = colmemearchives.find_one({'_id': archive_id})
         if existing and existing.get('source_action_id') not in (None, action['_id']):
             return jsonify({'message': 'Image Meme archive identity conflicts'}), 409
 
-        image = request.files.get('image')
-        if not image:
-            return jsonify({'message': 'Rendered Image Meme image is required'}), 400
+        # The image is rendered here, not uploaded by the browser, so the archive
+        # always matches the live meme (same fonts, same layout, GIFs stay animated).
         try:
-            image_bytes = encode_imagememe_archive(image.read(8 * 1024 * 1024 + 1))
+            image_bytes, archive_extension, _ = _render_imagememe_archive_from(
+                (action.get('image'), action.get('normalmeme_archive_image')),
+                _historical_meme_text(action, 'top', 'normalmeme'),
+                _historical_meme_text(action, 'bottom', 'normalmeme'),
+            )
+            filename = _timestamped_meme_archive_filename(
+                action,
+                'normalmeme',
+                IMAGEMEME_ARCHIVE_DIR,
+                existing,
+                extension=archive_extension,
+            )
         except ValueError as error:
             return jsonify({'message': str(error)}), 400
 
@@ -11285,12 +11871,13 @@ def registerroutes(app, socketio: SocketIO):
             return jsonify({'message': 'Accepted Facememe not found'}), 404
         if not _facememe_requires_visible_text(action):
             return jsonify({'status': 'ok', 'skipped': True})
-        image = request.files.get('image')
-        if not image:
-            return jsonify({'message': 'Rendered Facememe image is required'}), 400
         try:
+            # Rendered here, not uploaded by the browser (same fonts and layout as the live page).
             submitted_transparent_bytes = encode_facememe_archive(
-                image.read(8 * 1024 * 1024 + 1)
+                render_facememe_transparent(
+                    _historical_meme_text(action, 'top', 'facemememe'),
+                    _historical_meme_text(action, 'bottom', 'facemememe'),
+                )
             )
             composite_bytes = compose_facememe_archive(
                 submitted_transparent_bytes,
@@ -11525,6 +12112,7 @@ def registerroutes(app, socketio: SocketIO):
                             'normalmeme',
                             IMAGEMEME_ARCHIVE_DIR,
                             record,
+                            extension=_archive_extension_for_record(record),
                         )
                         existing_image = _imagememe_archive_image_for_action(
                             action,
@@ -11634,14 +12222,48 @@ def registerroutes(app, socketio: SocketIO):
                                 image_url = f'/img/meme/imagememe/base/{filename}'
                                 used_fallback = False
                                 break
+                        rendered_bytes, rendered_extension, render_fallback = _render_imagememe_archive_from(
+                            (image_url,),
+                            _historical_meme_text(action, 'top', kind),
+                            _historical_meme_text(action, 'bottom', kind),
+                        )
+                        filename = _timestamped_meme_archive_filename(
+                            action,
+                            'normalmeme',
+                            IMAGEMEME_ARCHIVE_DIR,
+                            record,
+                            extension=rendered_extension,
+                        )
+                        store_imagememe_archive_image(
+                            rendered_bytes,
+                            archive_id,
+                            IMAGEMEME_ARCHIVE_DIR,
+                            filename=filename,
+                        )
+                        if record:
+                            _set_imagememe_archive_filename(record, filename)
+                        archive_record = {
+                            '_id': archive_id,
+                            'archive_id': archive_id,
+                            'name': f'normalmeme_{archive_id}',
+                            'kind': 'normalmeme',
+                            'user_id': action.get('user_id'),
+                            'source_action_id': action['_id'],
+                            'filename': filename,
+                            'created_at': datetime.now(timezone.utc),
+                        }
+                        request_id = normalize_request_id(action.get('request_id'))
+                        if request_id:
+                            archive_record['source_request_id'] = request_id
+                        _ensure_backfill_archive_records([archive_record])
+                        store_archive_thumbnail(rendered_bytes, IMAGEMEME_ARCHIVE_DIR, filename)
                         return jsonify({
                             'item': {
                                 'id': action_token,
                                 'kind': kind,
-                                'image': image_url,
-                                'toptext': _historical_meme_text(action, 'top', kind),
-                                'bottomtext': _historical_meme_text(action, 'bottom', kind),
-                                'fallback': used_fallback,
+                                'rendered': True,
+                                'format': rendered_extension,
+                                'fallback': used_fallback or render_fallback,
                             },
                             'cursor': action_token,
                             'skipped': skipped,
@@ -11999,10 +12621,11 @@ def registerroutes(app, socketio: SocketIO):
                 ),
             )
             if existing_transparent is None:
-                if not image:
-                    return jsonify({'message': 'Rendered Facememe image is required'}), 400
                 transparent_bytes = encode_facememe_archive(
-                    image.read(8 * 1024 * 1024 + 1),
+                    render_facememe_transparent(
+                        _historical_meme_text(action, 'top', 'facemememe'),
+                        _historical_meme_text(action, 'bottom', 'facemememe'),
+                    ),
                     require_visible_text=_facememe_requires_visible_text(action),
                 )
             else:
@@ -12111,6 +12734,19 @@ def registerroutes(app, socketio: SocketIO):
             return jsonify(result), 400
         return jsonify({**result, 'chat_message': chat_message})
 
+    @app.route('/chat-message/delete', methods=['POST'])
+    def delete_chat_message_http():
+        # used when the chat socket is not connected
+        account = get_session_user()
+        if not account:
+            return jsonify({'status': 'error', 'message': 'Login required. Refresh and log in again.'}), 401
+        data = request.get_json(silent=True)
+        message_id = data.get('messageId') if isinstance(data, dict) else None
+        if not isinstance(message_id, str) or not ObjectId.is_valid(message_id):
+            return jsonify({'status': 'error', 'message': 'Select a valid message'}), 400
+        result = delete_chat_message_for(account, message_id)
+        return jsonify(result), 200 if result['status'] == 'ok' else 400
+
     @app.route('/tts/done/<ttsmemeid>', methods=['PUT'])
     def ttsdonettsmemeid(ttsmemeid):
         try:
@@ -12136,7 +12772,11 @@ def registerroutes(app, socketio: SocketIO):
                         return jsonify({'message': 'Image not found'}), 404
                     logger.exception('Could not read archive image')
                     return jsonify({'message': 'Could not load image'}), 500
-                return send_file(image, mimetype='image/png', download_name=os.path.basename(public_path))
+                return send_file(
+                    image,
+                    mimetype='image/gif' if public_path.lower().endswith('.gif') else 'image/png',
+                    download_name=os.path.basename(public_path),
+                )
         return send_from_directory(PUBLIC_DIR, public_path)
 
     @app.route('/sounds/<path:filename>')
@@ -12282,6 +12922,11 @@ def registerroutes(app, socketio: SocketIO):
                 {'_id': account['_id']},
                 {'$set': {'theme_id': str(theme_object_id)}},
             )
+            if str(account.get('theme_id') or '') != str(theme_object_id):
+                record_activity(
+                    colactivityevents, account['_id'], 'theme_equip', str(theme_object_id),
+                    meta={'standard': theme.get('is_standard') is True},
+                )
             return jsonify({'selected_theme_id': str(theme_object_id)})
         except ValueError as error:
             return jsonify({'message': str(error)}), 503
@@ -12786,7 +13431,14 @@ def registerroutes(app, socketio: SocketIO):
                 get_camera_filter_state(target)
             else:
                 get_scene_item_state(target)
-        except (OBSConfigurationError, OBSConnectionError, OBSRequestError):
+        except OBSRequestError:
+            logger.exception('Could not verify the configured OBS camera for a reward')
+            return jsonify({
+                'status': 'error',
+                'code': 'obs_configuration',
+                'message': 'The configured OBS camera or filter is unavailable. No points were charged.',
+            }), 503
+        except (OBSConfigurationError, OBSConnectionError):
             logger.exception('Could not verify the configured OBS camera for a reward')
             return jsonify({
                 'status': 'error',
@@ -12808,7 +13460,18 @@ def registerroutes(app, socketio: SocketIO):
         }
         if reward_type == 'camera_filter':
             document['filter_settings'] = filter_settings
+        owner = acquire_obs_effect_lock()
+        if not owner:
+            return jsonify({
+                'status': 'error',
+                'message': 'A camera reward is being processed. No points were charged.',
+            }), 409
         try:
+            if obs_target_document() != target:
+                return jsonify({
+                    'status': 'error',
+                    'message': 'The OBS camera changed. Please retry. No points were charged.',
+                }), 409
             result, status = accept_paid_action(
                 colobsrewardjobs,
                 account,
@@ -12823,6 +13486,8 @@ def registerroutes(app, socketio: SocketIO):
                 'status': 'error',
                 'message': 'OBS reward purchase could not be confirmed. Retry the same request.',
             }), 503
+        finally:
+            release_obs_effect_lock(owner)
         if status != 200:
             return jsonify(result), status
 
@@ -12873,11 +13538,26 @@ def registerroutes(app, socketio: SocketIO):
 
         profile = role_permissions(account)
         capabilities = profile.get('capabilities', {}) if profile else {}
-        price_key = obs_reward_price_key('jumpscare', preset=bool(preset_name))
-        price = apply_send_your_chaos_price(
-            pricing['prices'][price_key],
-            capabilities,
-        )
+        preset = None
+        hold_seconds = pricing['jumpscare_hold_seconds']
+        fade_seconds = pricing['jumpscare_fade_seconds']
+        raw_price = pricing['prices'][obs_reward_price_key('jumpscare', preset=False)]
+        if preset_name:
+            try:
+                preset = colobsjumpscarepresets.find_one({'name': preset_name})
+            except Exception:
+                logger.exception('Could not load OBS jumpscare preset for account %s', account.get('_id'))
+                return jsonify({'status': 'error', 'message': 'Jumpscare photo could not be prepared'}), 503
+            if not preset:
+                return jsonify({
+                    'status': 'error',
+                    'message': 'The selected jumpscare is no longer available.',
+                }), 404
+            preset_settings = resolve_jumpscare_preset_settings(preset, pricing)
+            raw_price = preset_settings['use_price']
+            hold_seconds = preset_settings['hold_seconds']
+            fade_seconds = preset_settings['fade_seconds']
+        price = apply_send_your_chaos_price(raw_price, capabilities)
         if price == -1:
             return jsonify({
                 'status': 'error',
@@ -12897,13 +13577,7 @@ def registerroutes(app, socketio: SocketIO):
                 'message': 'The Jumpscare overlay page is not connected. No points were charged.',
             }), 503
         try:
-            if preset_name:
-                preset = colobsjumpscarepresets.find_one({'name': preset_name})
-                if not preset:
-                    return jsonify({
-                        'status': 'error',
-                        'message': 'The selected jumpscare is no longer available.',
-                    }), 404
+            if preset is not None:
                 with open(jumpscare_preset_image_path(preset.get('filename')), 'rb') as image_file:
                     content = image_file.read(MAX_JUMPSCARE_IMAGE_BYTES + 1)
                 content, extension, image_sha256 = validate_jumpscare_photo_content(content)
@@ -12981,12 +13655,10 @@ def registerroutes(app, socketio: SocketIO):
                 'action_type': 'obs_jumpscare',
                 'reward': reward,
                 'image_filename': image_filename,
-                'hold_seconds': pricing['jumpscare_hold_seconds'],
-                'fade_seconds': pricing['jumpscare_fade_seconds'],
+                'hold_seconds': hold_seconds,
+                'fade_seconds': fade_seconds,
                 'cleanup_at': now + timedelta(
-                    seconds=pricing['jumpscare_hold_seconds']
-                    + pricing['jumpscare_fade_seconds']
-                    + 5,
+                    seconds=hold_seconds + fade_seconds + 5,
                 ),
                 'execution_state': 'pending',
                 'timestamp': now,
@@ -13022,6 +13694,12 @@ def registerroutes(app, socketio: SocketIO):
                 'status': 'error',
                 'message': 'Jumpscare purchase was accepted but its status could not be loaded.',
             }), 503
+        record_activity(
+            colactivityevents, account['_id'], 'jumpscare_sent',
+            'preset' if preset is not None else 'custom',
+            meta={'job_id': str(job['_id'])},
+            request_id=f'jumpscare_sent:{request_id}',
+        )
         return jsonify(finish_obs_media_action(
             job,
             result,

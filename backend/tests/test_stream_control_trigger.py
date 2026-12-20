@@ -13,10 +13,14 @@ SCRIPT_PATH = (
     / "reference"
     / "WebsiteStreamStart.py"
 )
-SPEC = importlib.util.spec_from_file_location("website_stream_start", SCRIPT_PATH)
-website_stream_start = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = website_stream_start
-SPEC.loader.exec_module(website_stream_start)
+# The trigger script is a local helper kept outside the repository (public/reference/
+# is not committed). Its tests run only where the script is present.
+website_stream_start = None
+if SCRIPT_PATH.is_file():
+    SPEC = importlib.util.spec_from_file_location("website_stream_start", SCRIPT_PATH)
+    website_stream_start = importlib.util.module_from_spec(SPEC)
+    sys.modules[SPEC.name] = website_stream_start
+    SPEC.loader.exec_module(website_stream_start)
 
 
 class TriggerResponse:
@@ -33,6 +37,7 @@ class TriggerResponse:
         return self.body
 
 
+@unittest.skipUnless(website_stream_start, f"{SCRIPT_PATH.name} is not present (local-only script)")
 class WebsiteStreamStartTests(unittest.TestCase):
     def run_trigger(self, opener):
         with (

@@ -7,11 +7,15 @@ from unittest.mock import patch
 from flask import Flask
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_env  # noqa: F401  (must come before the backend imports)
+from memory_db import isolate_routes_collections
 import routes
 
 
 class PublicAssetRouteTests(unittest.TestCase):
     def setUp(self):
+        isolate_routes_collections(self, routes)
         self.app = Flask(__name__, static_folder=None)
         routes.registerroutes(self.app, None)
         self.client = self.app.test_client()
@@ -38,16 +42,15 @@ class PublicAssetRouteTests(unittest.TestCase):
 
         public_assets = self.client.get('/public-emojis')
         self.assertEqual(public_assets.status_code, 200)
-        self.assertEqual(
-            public_assets.get_json(),
-            [{'name': 'sample', 'url': '/img/emoji/sample.jpg'}],
-        )
+        listed = public_assets.get_json()
+        self.assertEqual([item['name'] for item in listed], ['sample'])
+        self.assertRegex(listed[0]['url'], r'^/img/emoji/sample\.jpg\?v=\d+$')
 
         response = self.client.get('/emoji/sample')
-        self.assertEqual(response.get_json(), {'url': '/static/img/emoji/sample.jpg'})
+        self.assertRegex(response.get_json()['url'], r'^/img/emoji/sample\.jpg\?v=\d+$')
 
     def test_emoji_static_route_serves_shared_public_directory(self):
-        with self.client.get('/static/img/emoji/sample.png') as response:
+        with self.client.get('/img/emoji/sample.png') as response:
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.data, b'png emoji')
 
@@ -58,7 +61,7 @@ class PublicAssetRouteTests(unittest.TestCase):
             with self.subTest(extension=extension):
                 filename = f'generated_tts.{extension}'
                 (tts_folder / filename).write_bytes(audio)
-                with self.client.get(f'/static/sounds/tts/{filename}') as response:
+                with self.client.get(f'/sounds/tts/{filename}') as response:
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(response.data, audio)
 
@@ -69,7 +72,7 @@ class PublicAssetRouteTests(unittest.TestCase):
             with self.client.get('/soundboardlist') as listing:
                 self.assertEqual(listing.status_code, 401)
 
-        with self.client.get('/static/sounds/soundboard/sample.mp3') as response:
+        with self.client.get('/sounds/soundboard/sample.mp3') as response:
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.data, b'test audio')
 

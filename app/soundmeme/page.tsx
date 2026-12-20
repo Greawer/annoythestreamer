@@ -38,12 +38,12 @@ export default function SoundMeme() {
 
     socketRef.current.on("button_press_audio", (data: { action_id?: unknown }) => {
       if (typeof data?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(data.action_id)) return
-      playFromPool("/sounds/button/button.mp3", 1)
+      playFromPool("/sounds/button/button-placeholder.mp3", 1)
     });
 
     socketRef.current.on("button_reward_audio", (data: { action_id?: unknown }) => {
       if (typeof data?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(data.action_id)) return
-      playFromPool("/sounds/button/yay.mp3", 1)
+      playFromPool("/sounds/button/yay-placeholder.mp3", 1)
     });
 
     const pooledAudio = audioPool.current;

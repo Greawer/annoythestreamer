@@ -10,8 +10,11 @@ from bson import ObjectId
 from flask import Flask
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_env  # noqa: F401  (must come before the backend imports)
+from memory_db import MemoryCursor, isolate_routes_collections
 import routes
-from backend.tests.permission_fixtures import configure_role_permissions
+from permission_fixtures import configure_role_permissions
 
 
 class SocketEventRegistry:
@@ -29,6 +32,7 @@ class SocketEventRegistry:
 
 class ChatMessageDeletionTests(unittest.TestCase):
     def setUp(self):
+        isolate_routes_collections(self, routes)
         self.app = Flask(__name__)
         self.app.secret_key = "test-only-secret"
         self.socketio = Mock()
@@ -39,6 +43,7 @@ class ChatMessageDeletionTests(unittest.TestCase):
         self.permissions = Mock()
         self.chat = Mock()
         self.chat.count_documents.return_value = 0
+        self.chat.find.return_value = MemoryCursor()  # history refill after a delete
         self.lastmessages = deque(maxlen=routes.MAX_MESSAGES)
         self.patches = [
             patch.object(routes, "colusers", self.users),
@@ -135,7 +140,7 @@ class ChatMessageDeletionTests(unittest.TestCase):
         self.chat.delete_one.assert_not_called()
         events.emit.assert_called_once_with(
             "chat_message_deleted",
-            {"messageId": str(message["_id"])},
+            {"messageId": str(message["_id"]), "system": False},
         )
 
     def test_user_cannot_delete_another_users_message(self):
@@ -200,7 +205,7 @@ class ChatMessageDeletionTests(unittest.TestCase):
         self.assertEqual(result, {"status": "ok"})
         events.emit.assert_called_once_with(
             "chat_message_deleted",
-            {"messageId": str(message["_id"])},
+            {"messageId": str(message["_id"]), "system": True},
         )
 
     def test_regular_user_inspection_does_not_return_email(self):

@@ -11,16 +11,20 @@ from pymongo import MongoClient
 from pymongo.errors import ServerSelectionTimeoutError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_env  # noqa: F401  (must come before the backend imports)
 import client
 import routes
 
 
+# Needs a disposable MongoDB server; every test uses its own throwaway database.
+TEST_MONGODB_URI = os.getenv('ATS_TEST_MONGODB_URI')
+
+
+@unittest.skipUnless(TEST_MONGODB_URI, 'ATS_TEST_MONGODB_URI not set')
 class DatabaseInitializationTests(unittest.TestCase):
     def setUp(self):
-        self.mongo = MongoClient(
-            'mongodb://127.0.0.1:27017/',
-            serverSelectionTimeoutMS=5000,
-        )
+        self.mongo = MongoClient(TEST_MONGODB_URI, serverSelectionTimeoutMS=5000)
         self.mongo.admin.command('ping')
         self.database_name = f'ats_l1_test_{uuid.uuid4().hex}'
         self.database = self.mongo[self.database_name]
@@ -261,7 +265,7 @@ class DatabaseInitializationTests(unittest.TestCase):
         self.assertEqual(theme['panel_color'], '#234567')
         self.assertEqual(theme['accent_color'], '#345678')
 
-    def test_default_theme_registration_seeds_only_greawerling(self):
+    def test_default_theme_registration_seeds_only_streamerling(self):
         themes = self.database['themes']
         with (
             patch.object(routes, 'colthemes', themes),
@@ -272,7 +276,7 @@ class DatabaseInitializationTests(unittest.TestCase):
 
         seeded_themes = list(themes.find({}))
         self.assertEqual(len(seeded_themes), 1)
-        self.assertEqual(seeded_themes[0]['name'], 'Greawerling')
+        self.assertEqual(seeded_themes[0]['name'], 'Streamerling')
         self.assertTrue(seeded_themes[0]['is_standard'])
 
     def test_startup_stream_state_is_off_and_preserves_configuration(self):

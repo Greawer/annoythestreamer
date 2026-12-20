@@ -11,8 +11,10 @@ from flask import Flask
 from pymongo.errors import DuplicateKeyError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_env  # noqa: F401  (must come before the backend imports)
 import routes
-from backend.tests.permission_fixtures import configure_role_permissions
+from permission_fixtures import configure_role_permissions
 
 
 class ButtonUsers:
@@ -211,9 +213,9 @@ class ButtonRewardTests(unittest.TestCase):
         )
 
         self.assertEqual(status, 200)
-        self.assertEqual(result["rank"], "Greawerling")
+        self.assertEqual(result["rank"], "Streamerling")
 
-    def test_user_press_debits_once_assigns_greawerling_and_records_rainbow_activity(self):
+    def test_user_press_debits_once_assigns_streamerling_and_records_rainbow_activity(self):
         request_id = "4c835efb-b0c4-4d58-9418-61795d919a7b"
         first, first_status = routes.press_point_shop_button(self.user, request_id, self.socketio)
         second, second_status = routes.press_point_shop_button(self.user, request_id, self.socketio)
@@ -221,12 +223,12 @@ class ButtonRewardTests(unittest.TestCase):
         activities = {item["message"]: item for item in self.chat.documents}
 
         self.assertEqual((first_status, second_status), (200, 200))
-        self.assertEqual(first["rank"], "Greawerling")
+        self.assertEqual(first["rank"], "Streamerling")
         self.assertEqual(first["usage_costs"]["normalmeme"], 3)
         self.assertFalse(first["duplicate"])
         self.assertTrue(second["duplicate"])
         self.assertEqual(updated_user["points"], 0)
-        self.assertEqual(updated_user["rank_id"], self.role("Greawerling")["_id"])
+        self.assertEqual(updated_user["rank_id"], self.role("Streamerling")["_id"])
         self.assertNotIn("pending_point_operation", updated_user)
         self.assertEqual(len(self.transactions.documents), 1)
         transaction = next(iter(self.transactions.documents.values()))
@@ -333,7 +335,7 @@ class ButtonRewardTests(unittest.TestCase):
         profile = routes.role_permissions(updated_user)
 
         self.assertEqual(status, 200)
-        self.assertEqual(result["rank"], "Greawerling Moderator")
+        self.assertEqual(result["rank"], "Streamerling Moderator")
         self.assertTrue(profile["staff"])
         self.assertTrue(profile["capabilities"]["manage_timeouts"])
         self.assertEqual(profile["capabilities"]["discount_percent"], 50)
@@ -354,7 +356,7 @@ class ButtonRewardTests(unittest.TestCase):
             self.socketio,
         )
         self.assertEqual(status, 200)
-        self.assertEqual(result["rank"], "Greawerling Moderator")
+        self.assertEqual(result["rank"], "Streamerling Moderator")
 
     def test_admin_and_existing_special_rank_are_rejected_without_charge(self):
         admin_result, admin_status = routes.press_point_shop_button(
@@ -365,7 +367,7 @@ class ButtonRewardTests(unittest.TestCase):
         special_user = {
             "_id": ObjectId(),
             "username": "special-user",
-            "rank_id": self.role("Greawerling")["_id"],
+            "rank_id": self.role("Streamerling")["_id"],
             "points": 1_000_000,
         }
         self.users.documents.append(special_user)
@@ -431,7 +433,7 @@ class ButtonRewardTests(unittest.TestCase):
             session["user_id"] = str(self.moderator["_id"])
         denied = self.client.post(
             "/admin/users/rank-target/rank",
-            json={"rank": "Greawerling"},
+            json={"rank": "Streamerling"},
         )
         self.assertEqual(denied.status_code, 403)
         self.assertEqual(self.user_document(target)["rank"], "User")
@@ -443,17 +445,17 @@ class ButtonRewardTests(unittest.TestCase):
             session["user_id"] = str(self.admin["_id"])
         denied_without_capability = self.client.post(
             "/admin/users/rank-target/rank",
-            json={"rank": "Greawerling"},
+            json={"rank": "Streamerling"},
         )
         self.assertEqual(denied_without_capability.status_code, 403)
 
         admin_permissions["capabilities"]["assign_special_rank"] = True
         allowed = self.client.post(
             "/admin/users/rank-target/rank",
-            json={"rank": "Greawerling"},
+            json={"rank": "Streamerling"},
         )
         self.assertEqual(allowed.status_code, 200)
-        self.assertEqual(allowed.get_json()["user"]["rank"], "Greawerling")
+        self.assertEqual(allowed.get_json()["user"]["rank"], "Streamerling")
 
     def test_existing_admin_profile_receives_all_non_admin_staff_rank_ids(self):
         admin_role = self.role("Admin")
@@ -463,10 +465,10 @@ class ButtonRewardTests(unittest.TestCase):
             if role.get("staff") is True
             and role["rank"] != "Admin"
         ]
-        greawerling_moderator_id = self.role("Greawerling Moderator")["_id"]
+        streamerling_moderator_id = self.role("Streamerling Moderator")["_id"]
         admin_capabilities = self.permissions_by_id[admin_role["_id"]]["capabilities"]
         admin_capabilities["edit_staff_role_ids"] = [
-            role_id for role_id in moderator_roles if role_id != greawerling_moderator_id
+            role_id for role_id in moderator_roles if role_id != streamerling_moderator_id
         ]
 
         routes.seed_role_permissions()
@@ -477,7 +479,7 @@ class ButtonRewardTests(unittest.TestCase):
 
     def test_admin_can_change_users_from_each_non_admin_special_rank(self):
         targets = []
-        for rank_name in ("Greawerling", "Greawerling Moderator"):
+        for rank_name in ("Streamerling", "Streamerling Moderator"):
             target = {
                 "_id": ObjectId(),
                 "username": f"rank-target-{rank_name.casefold().replace(' ', '-')}",
@@ -568,23 +570,23 @@ class ButtonRewardTests(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.get_json()["rank"], "Greawerling")
+        self.assertEqual(response.get_json()["rank"], "Streamerling")
         self.assertEqual(response.get_json()["points"], 0)
-        self.assertEqual(self.user_document(self.user)["rank_id"], self.role("Greawerling")["_id"])
+        self.assertEqual(self.user_document(self.user)["rank_id"], self.role("Streamerling")["_id"])
 
     def test_rank_colors_and_special_permission_defaults_are_seeded(self):
         self.assertEqual(self.role("User")["color"], "#2c46d5")
-        self.assertEqual(self.role("Greawerling")["color"], "#ffffff")
-        self.assertEqual(self.role("Greawerling Moderator")["color"], "#86cecb")
-        self.assertFalse(self.role("Greawerling")["staff"])
-        self.assertTrue(self.role("Greawerling Moderator")["staff"])
+        self.assertEqual(self.role("Streamerling")["color"], "#ffffff")
+        self.assertEqual(self.role("Streamerling Moderator")["color"], "#86cecb")
+        self.assertFalse(self.role("Streamerling")["staff"])
+        self.assertTrue(self.role("Streamerling Moderator")["staff"])
         self.assertEqual(
-            self.permissions_by_id[self.role("Greawerling")["_id"]]
+            self.permissions_by_id[self.role("Streamerling")["_id"]]
             ["capabilities"]["discount_percent"],
             50,
         )
         self.assertEqual(
-            self.permissions_by_id[self.role("Greawerling Moderator")["_id"]]
+            self.permissions_by_id[self.role("Streamerling Moderator")["_id"]]
             ["capabilities"]["discount_percent"],
             50,
         )

@@ -8,6 +8,8 @@ from unittest.mock import patch
 from bson import ObjectId
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_env  # noqa: F401  (must come before the backend imports)
 import client
 
 

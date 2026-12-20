@@ -11,9 +11,12 @@ from bson import ObjectId
 from flask import Flask
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import testing_env  # noqa: F401  (must come before the backend imports)
+from memory_db import isolate_routes_collections
 import routes
-from backend.tests.permission_fixtures import configure_role_permissions
+from permission_fixtures import configure_role_permissions
 
 
 class MemoryCursor(list):
@@ -75,6 +78,7 @@ class EventRegistry:
 
 class AssetOwnershipTests(unittest.TestCase):
     def setUp(self):
+        isolate_routes_collections(self, routes)
         self.user_id = ObjectId()
         self.admin_id = ObjectId()
         self.sound_id = ObjectId()

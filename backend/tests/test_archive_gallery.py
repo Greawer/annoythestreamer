@@ -1,5 +1,6 @@
 import io
 import os
+import socket
 import sys
 import tempfile
 import unittest
@@ -8,15 +9,60 @@ import zipfile
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 from flask import Flask
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_env  # noqa: F401  (must come before the backend imports)
 import archive_gallery
 import imagememe_files
 import routes
+
+
+class ImageUrlConnectionTests(unittest.TestCase):
+    def test_prefers_ipv4_and_falls_back_to_ipv6(self):
+        addresses = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 0, '', ('2001:4860:4860::8888', 80, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, '', ('8.8.8.8', 80)),
+        ]
+        for ipv4_fails in (False, True):
+            with self.subTest(ipv4_fails=ipv4_fails):
+                ipv4_socket, ipv6_socket = Mock(), Mock()
+                if ipv4_fails:
+                    ipv4_socket.connect.side_effect = OSError('unreachable')
+                response = MagicMock(status=200)
+                response.__enter__.return_value = response
+                response.getheader.return_value = 'image/png'
+                response.read.return_value = b'image'
+                with (
+                    patch.object(imagememe_files.socket, 'getaddrinfo', return_value=addresses),
+                    patch.object(imagememe_files.socket, 'socket', side_effect=[ipv4_socket, ipv6_socket]) as sockets,
+                    patch.object(imagememe_files.http.client.HTTPConnection, 'request',
+                                 new=lambda connection, *args, **kwargs: connection.connect()),
+                    patch.object(imagememe_files.http.client.HTTPConnection, 'getresponse', return_value=response),
+                ):
+                    result = imagememe_files._download_public_image('http://example.test/image.png')
+                self.assertEqual(result, b'image')
+                self.assertEqual(sockets.call_args_list[0].args[0], socket.AF_INET)
+                self.assertEqual(sockets.call_count, 2 if ipv4_fails else 1)
+                if ipv4_fails:
+                    ipv6_socket.connect.assert_called_once_with(addresses[0][4])
+
+    def test_rejects_mixed_public_and_private_addresses(self):
+        addresses = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, '', ('8.8.8.8', 80)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, '', ('127.0.0.1', 80)),
+        ]
+        with (
+            patch.object(imagememe_files.socket, 'getaddrinfo', return_value=addresses),
+            patch.object(imagememe_files.socket, 'socket') as create_socket,
+        ):
+            with self.assertRaisesRegex(ValueError, 'only to public addresses'):
+                imagememe_files._download_public_image('http://example.test/image.png')
+        create_socket.assert_not_called()
 
 
 class MemoryCursor(list):
@@ -103,6 +149,29 @@ class ArchiveGalleryTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response.location, '/?returnTo=%2Farchive')
 
+    def test_jumpscare_preview_validates_authenticated_uploaded_image(self):
+        image = io.BytesIO()
+        Image.new('RGB', (32, 24), 'blue').save(image, format='PNG')
+        content = image.getvalue()
+        self.assertEqual(self.client.post(
+            '/jumpscare/preview', data={'file': (io.BytesIO(content), 'archive.png')},
+        ).status_code, 401)
+
+        user = {'_id': routes.ObjectId()}
+        with self.client.session_transaction() as session:
+            session['user_id'] = str(user['_id'])
+        with patch.object(routes, 'colusers', SimpleNamespace(find_one=lambda query: user)):
+            response = self.client.post(
+                '/jumpscare/preview', data={'file': (io.BytesIO(content), 'archive.png')},
+            )
+            invalid = self.client.post(
+                '/jumpscare/preview', data={'file': (io.BytesIO(b'not an image'), 'archive.png')},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, 'image/png')
+        self.assertEqual(response.data, content)
+        self.assertEqual(invalid.status_code, 400)
+
     def test_authenticated_listing_image_and_download(self):
         user = {'_id': routes.ObjectId()}
         with self.client.session_transaction() as session:
@@ -129,10 +198,7 @@ class ArchiveGalleryTests(unittest.TestCase):
         Image.new('RGBA', (800, 600), (50, 100, 150, 128)).save(source, format='PNG')
         name = 'a_face.png'
         (self.face / 'thumbnail').mkdir()
-        legacy = self.face / 'thumbnail' / 'a_face.png.webp'
-        legacy.write_bytes(b'old thumbnail')
         self.assertTrue(imagememe_files.store_archive_thumbnail(source.getvalue(), self.face, name))
-        self.assertEqual(legacy.read_bytes(), b'old thumbnail')
         path = self.face / 'thumbnail' / 'a_face.webp'
         before = path.read_bytes()
         self.assertFalse(imagememe_files.store_archive_thumbnail(source.getvalue(), self.face, name))
@@ -154,7 +220,6 @@ class ArchiveGalleryTests(unittest.TestCase):
                 self.assertEqual(response.headers['Cache-Control'], 'private, no-store')
             self.assertEqual(self.client.get('/archive/facememe/thumbnail/ignored.png').status_code, 404)
             self.assertEqual(self.client.get('/archive/imagememe/thumbnail/missing.png').status_code, 404)
-            self.assertEqual(self.client.get('/img/meme/facememe/archive/thumbnail/a_face.png.webp').status_code, 404)
             self.assertEqual(self.client.get('/img/meme/facememe/archive/thumbnail/a_face.webp').status_code, 404)
         with self.client.session_transaction() as session:
             session.clear()
@@ -230,6 +295,114 @@ class ArchiveGalleryTests(unittest.TestCase):
         with self.client.session_transaction() as session:
             session['user_id'] = str(user['_id'])
 
+    def test_clear_requires_admin_and_login(self):
+        url = '/archive/imagememe/files/ignored.png/clear'
+        self.assertEqual(self.client.post(url).status_code, 401)
+        self._delete_test_context(MemoryCollection(), MemoryCollection(), admin=False)
+        self.assertEqual(self.client.post(url).status_code, 403)
+        self.assertTrue((self.image / 'ignored.png').is_file())
+
+    def test_clear_removes_only_image_and_thumbnail_and_keeps_records_and_base(self):
+        archive = {'_id': 'archive', 'kind': 'normalmeme', 'filename': 'ignored.png', 'source_action_id': 'action'}
+        archives = MemoryCollection([archive])
+        actions = MemoryCollection([{'_id': 'action', 'image': '/img/meme/imagememe/base/keep.jpg'}])
+        self._delete_test_context(archives, actions)
+        (self.base / 'keep.jpg').write_bytes(b'base')
+        thumbs = self.image / 'thumbnail'
+        thumbs.mkdir()
+        for name in ('ignored.webp', 'other.webp'):
+            (thumbs / name).write_bytes(b'thumbnail')
+        response = self.client.post('/archive/imagememe/files/ignored.png/clear')
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse((self.image / 'ignored.png').exists())
+        self.assertFalse((thumbs / 'ignored.webp').exists())
+        self.assertTrue((thumbs / 'other.webp').exists())
+        self.assertTrue((self.image / 'a_face.png').exists())
+        self.assertTrue((self.base / 'keep.jpg').is_file())
+        self.assertEqual(archives.documents, {'archive': archive})
+        self.assertIn('action', actions.documents)
+        # clearing again reports the image as gone and changes nothing
+        self.assertEqual(self.client.post('/archive/imagememe/files/ignored.png/clear').status_code, 404)
+        self.assertEqual(archives.documents, {'archive': archive})
+
+    def test_clear_requires_record_and_source_action_and_removes_nothing_otherwise(self):
+        self._delete_test_context(MemoryCollection(), MemoryCollection())
+        self.assertEqual(self.client.post('/archive/imagememe/files/ignored.png/clear').status_code, 409)
+        self.assertTrue((self.image / 'ignored.png').is_file())
+        archive = {'_id': 'archive', 'kind': 'normalmeme', 'filename': 'ignored.png', 'source_action_id': 'missing'}
+        self._delete_test_context(MemoryCollection([archive]), MemoryCollection())
+        self.assertEqual(self.client.post('/archive/imagememe/files/ignored.png/clear').status_code, 409)
+        self.assertTrue((self.image / 'ignored.png').is_file())
+
+    def test_clear_rejects_bad_names(self):
+        self._delete_test_context(MemoryCollection(), MemoryCollection())
+        for url in (
+            '/archive/other/files/a.png/clear',
+            '/archive/imagememe/files/a.txt/clear',
+            '/archive/facememe/files/ignored.png/clear',
+            '/archive/imagememe/files/..%2Foutside.png/clear',
+        ):
+            self.assertEqual(self.client.post(url).status_code, 404, url)
+        self.assertTrue((self.root / 'outside.png').is_file())
+
+    def test_clear_face_pair_removes_both_variants_and_thumbnails_and_keeps_records(self):
+        archives = MemoryCollection([
+            {'_id': 'face', 'kind': 'facememe_face', 'filename': 'a_face.png',
+             'source_action_id': 'action', 'related_archive_id': 'transparent'},
+            {'_id': 'transparent', 'kind': 'facememe_transparent', 'filename': 'a.png',
+             'source_action_id': 'action', 'related_archive_id': 'face'},
+        ])
+        before = {key: dict(value) for key, value in archives.documents.items()}
+        actions = MemoryCollection([{'_id': 'action'}])
+        self._delete_test_context(archives, actions)
+        (self.face / 'a.png').write_bytes(b'transparent')
+        thumbs = self.face / 'thumbnail'
+        thumbs.mkdir()
+        for name in ('a_face.webp', 'a.webp', 'b_face.webp'):
+            (thumbs / name).write_bytes(b'thumbnail')
+        response = self.client.post('/archive/facememe/files/a_face.png/clear')
+        self.assertEqual(response.status_code, 200)
+        for path in (self.face / 'a_face.png', self.face / 'a.png', thumbs / 'a_face.webp', thumbs / 'a.webp'):
+            self.assertFalse(path.exists(), path)
+        self.assertTrue((thumbs / 'b_face.webp').exists())
+        self.assertTrue((self.face / 'b_face.png').is_file())
+        self.assertEqual(archives.documents, before)
+        self.assertIn('action', actions.documents)
+
+    def test_clear_is_retryable_and_keeps_primary_image_until_last(self):
+        archives = MemoryCollection([
+            {'_id': 'archive', 'kind': 'normalmeme', 'filename': 'ignored.png', 'source_action_id': 'action'},
+        ])
+        self._delete_test_context(archives, MemoryCollection([{'_id': 'action'}]))
+        thumbs = self.image / 'thumbnail'
+        thumbs.mkdir()
+        (thumbs / 'ignored.webp').write_bytes(b'thumbnail')
+        unlink = os.unlink
+
+        def fail_thumbnail(name, *args, **kwargs):
+            if name == 'ignored.webp':
+                raise OSError('simulated failure')
+            return unlink(name, *args, **kwargs)
+
+        with patch.object(archive_gallery.os, 'unlink', side_effect=fail_thumbnail):
+            self.assertEqual(self.client.post('/archive/imagememe/files/ignored.png/clear').status_code, 503)
+        self.assertTrue((self.image / 'ignored.png').is_file())
+        self.assertEqual(self.client.post('/archive/imagememe/files/ignored.png/clear').status_code, 200)
+        self.assertFalse((self.image / 'ignored.png').exists())
+        self.assertFalse((thumbs / 'ignored.webp').exists())
+
+    def test_clear_rejects_symlinked_thumbnail_before_removing_anything(self):
+        archives = MemoryCollection([
+            {'_id': 'archive', 'kind': 'normalmeme', 'filename': 'ignored.png', 'source_action_id': 'action'},
+        ])
+        self._delete_test_context(archives, MemoryCollection([{'_id': 'action'}]))
+        thumbs = self.image / 'thumbnail'
+        thumbs.mkdir()
+        os.symlink(self.root / 'outside.png', thumbs / 'ignored.webp')
+        self.assertEqual(self.client.post('/archive/imagememe/files/ignored.png/clear').status_code, 409)
+        self.assertTrue((self.image / 'ignored.png').is_file())
+        self.assertEqual((self.root / 'outside.png').read_bytes(), b'outside')
+
     def test_delete_requires_admin(self):
         url = '/archive/imagememe/files/ignored.png'
         self.assertEqual(self.client.delete(url).status_code, 401)
@@ -244,13 +417,12 @@ class ArchiveGalleryTests(unittest.TestCase):
         self._delete_test_context(archives, actions)
         thumbs = self.image / 'thumbnail'
         thumbs.mkdir()
-        for name in ('ignored.webp', 'ignored.png.webp', 'other.webp'):
+        for name in ('ignored.webp', 'other.webp'):
             (thumbs / name).write_bytes(b'thumbnail')
         response = self.client.delete('/archive/imagememe/files/ignored.png')
         self.assertEqual(response.status_code, 200)
         self.assertFalse((self.image / 'ignored.png').exists())
         self.assertFalse((thumbs / 'ignored.webp').exists())
-        self.assertFalse((thumbs / 'ignored.png.webp').exists())
         self.assertTrue((thumbs / 'other.webp').exists())
         self.assertEqual(archives.documents, {})
         self.assertEqual(actions.documents, {})

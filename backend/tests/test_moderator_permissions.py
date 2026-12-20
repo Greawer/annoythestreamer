@@ -8,12 +8,16 @@ from bson import ObjectId
 from flask import Flask
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_env  # noqa: F401  (must come before the backend imports)
+from memory_db import isolate_routes_collections
 import routes
-from backend.tests.permission_fixtures import configure_role_permissions
+from permission_fixtures import configure_role_permissions
 
 
 class ModeratorPermissionTests(unittest.TestCase):
     def setUp(self):
+        isolate_routes_collections(self, routes)
         self.app = Flask(__name__)
         self.app.secret_key = "test-only-secret"
         self.socketio = Mock()
@@ -101,8 +105,8 @@ class ModeratorPermissionTests(unittest.TestCase):
                 "VIP": False,
                 "User": False,
                 "Subscriber": False,
-                "Greawerling": False,
-                "Greawerling Moderator": True,
+                "Streamerling": False,
+                "Streamerling Moderator": True,
                 "VIP Moderator": True,
             },
         )
@@ -116,6 +120,48 @@ class ModeratorPermissionTests(unittest.TestCase):
         self.assertEqual(inspected.get_json()["user"]["email"], "target@example.com")
         self.assertEqual(timed_out.status_code, 200)
         self.assertIsNotNone(timed_out.get_json()["user"]["chat_timeout_until"])
+
+    def test_user_lookup_ignores_case_and_escapes_regex_characters(self):
+        self.target["username"] = "Target.User"
+        self.users.find.return_value.limit.return_value = [self.target]
+
+        with patch.object(routes, "serialize_user_profile", return_value={"username": "Target.User"}):
+            response = self.client.get("/admin/users/target.user")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["user"]["username"], "Target.User")
+        query = self.users.find.call_args.args[0]["username"]
+        self.assertTrue(query.fullmatch("Target.User"))
+        self.assertFalse(query.fullmatch("TargetXUser"))
+
+    def test_user_lookup_requires_exact_case_when_matches_are_ambiguous(self):
+        self.users.find.return_value.limit.return_value = [self.target, dict(self.target, username="TARGET-USER")]
+
+        with patch.object(routes, "serialize_user_profile", return_value={"username": "target-user"}):
+            ambiguous = self.client.get("/admin/users/Target-User")
+            exact = self.client.get("/admin/users/target-user")
+
+        self.assertEqual(ambiguous.status_code, 409)
+        self.assertEqual(exact.status_code, 200)
+        self.assertEqual(exact.get_json()["user"]["username"], "target-user")
+
+    def test_case_variant_of_own_username_does_not_expose_another_profile(self):
+        self.actor["rank"] = "User"
+        self.target["username"] = "STAFF-USER"
+
+        public_user = {
+            "username": "STAFF-USER", "rank": "User", "points": 1000,
+            "chat_timeout_until": None, "message_count": 0, "banned": False,
+        }
+        with (
+            patch.object(routes, "serialize_user", return_value=public_user),
+            patch.object(routes, "serialize_user_profile") as profile,
+        ):
+            response = self.client.get("/admin/users/STAFF-USER")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.get_json()["user"]["email"])
+        profile.assert_not_called()
 
     def test_rank_reference_migration_replaces_legacy_rank_names(self):
         legacy_user = {"_id": ObjectId(), "rank": "VIP"}
@@ -202,9 +248,9 @@ class ModeratorPermissionTests(unittest.TestCase):
             or {"rank": query["rank"]}
         )
 
-        for actor_rank in ("Moderator", "VIP Moderator", "Greawerling Moderator"):
+        for actor_rank in ("Moderator", "VIP Moderator", "Streamerling Moderator"):
             self.actor["rank"] = actor_rank
-            for rank in ("Subscriber", "Greawerling", "Greawerling Moderator", "VIP Moderator", "Moderator", "Mod"):
+            for rank in ("Subscriber", "Streamerling", "Streamerling Moderator", "VIP Moderator", "Moderator", "Mod"):
                 self._set_target_rank("User")
                 with self.subTest(actor_rank=actor_rank, destination_rank=rank):
                     denied = self.client.post(
@@ -213,7 +259,7 @@ class ModeratorPermissionTests(unittest.TestCase):
                     )
                     self.assertEqual(denied.status_code, 403)
 
-            for source_rank in ("Greawerling", "Greawerling Moderator", "Subscriber", "VIP Moderator", "Moderator", "Mod"):
+            for source_rank in ("Streamerling", "Streamerling Moderator", "Subscriber", "VIP Moderator", "Moderator", "Mod"):
                 self._set_target_rank(source_rank)
                 with self.subTest(actor_rank=actor_rank, source_rank=source_rank):
                     denied = self.client.post(
@@ -272,7 +318,7 @@ class ModeratorPermissionTests(unittest.TestCase):
             403,
         )
 
-        for protected_rank in ("Mod", "Greawerling", "Greawerling Moderator", "admin"):
+        for protected_rank in ("Mod", "Streamerling", "Streamerling Moderator", "admin"):
             self.target["_id"] = ObjectId()
             self.target["username"] = "target-user"
             self._set_target_rank(protected_rank)

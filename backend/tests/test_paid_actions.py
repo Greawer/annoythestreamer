@@ -20,9 +20,12 @@ from PIL import Image
 from pymongo.errors import DuplicateKeyError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_env  # noqa: F401  (must come before the backend imports)
+from memory_db import isolate_routes_collections
 import imagememe_files
 import routes
-from backend.tests.permission_fixtures import configure_role_permissions
+from permission_fixtures import configure_role_permissions
 
 
 class InMemoryUsers:
@@ -226,6 +229,7 @@ class EventSocketRecorder:
 
 class PaidActionAccountingTests(unittest.TestCase):
     def setUp(self):
+        isolate_routes_collections(self, routes)
         self.user_id = ObjectId()
         self.account = {
             '_id': self.user_id,
@@ -404,8 +408,8 @@ class PaidActionAccountingTests(unittest.TestCase):
         moderator = {**self.account, 'rank': 'Moderator'}
         vip = {**self.account, 'rank': 'VIP'}
         user = {**self.account, 'rank': 'User'}
-        greawerling = {**self.account, 'rank': 'Greawerling'}
-        greawerling_moderator = {**self.account, 'rank': 'Greawerling Moderator'}
+        streamerling = {**self.account, 'rank': 'Streamerling'}
+        streamerling_moderator = {**self.account, 'rank': 'Streamerling Moderator'}
 
         self.assertTrue(routes.has_permission(admin, 'panel_access'))
         self.assertTrue(routes.has_permission(admin, 'inspect_users'))
@@ -415,8 +419,8 @@ class PaidActionAccountingTests(unittest.TestCase):
         self.assertEqual(routes.get_action_cost('normalmeme', admin), 0)
         self.assertEqual(routes.get_action_cost('normalmeme', vip), 3)
         self.assertEqual(routes.get_action_cost('normalmeme', user), 5)
-        self.assertEqual(routes.get_action_cost('normalmeme', greawerling), 3)
-        self.assertEqual(routes.get_action_cost('normalmeme', greawerling_moderator), 3)
+        self.assertEqual(routes.get_action_cost('normalmeme', streamerling), 3)
+        self.assertEqual(routes.get_action_cost('normalmeme', streamerling_moderator), 3)
 
     def test_vip_sound_action_uses_discounted_cost_once_across_retries(self):
         vip = {**self.account, 'rank': 'VIP'}
@@ -481,6 +485,7 @@ class PaidActionAccountingTests(unittest.TestCase):
 
 class PaidActionRouteTests(unittest.TestCase):
     def setUp(self):
+        isolate_routes_collections(self, routes)
         self.user_id = ObjectId()
         self.account = {
             '_id': self.user_id,
@@ -518,8 +523,6 @@ class PaidActionRouteTests(unittest.TestCase):
         self.permissions = Mock()
         self.app = Flask(__name__, static_folder=None)
         self.app.secret_key = 'test-only-secret'
-        routes.registerroutes(self.app, None)
-        self.client = self.app.test_client()
         self.media_temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.media_temp_dir.cleanup)
         self.public_dir = Path(self.media_temp_dir.name) / 'public'
@@ -533,6 +536,10 @@ class PaidActionRouteTests(unittest.TestCase):
             self.facememe_template_path,
             format='PNG',
         )
+        # Archives are rendered on the server; without a source image it draws on this template.
+        self.imagememe_template_path = self.public_dir / 'img' / 'meme' / 'imagememe' / 'imagememe-template-placeholder.png'
+        self.imagememe_template_path.parent.mkdir(parents=True)
+        Image.new('RGB', (800, 600), (40, 80, 120)).save(self.imagememe_template_path, format='PNG')
         self.base_dir_patch = patch.object(routes, 'IMAGEMEME_BASE_DIR', str(self.base_dir))
         self.public_dir_patch = patch.object(routes, 'PUBLIC_DIR', str(self.public_dir))
         self.archive_dir_patch = patch.object(
@@ -560,6 +567,8 @@ class PaidActionRouteTests(unittest.TestCase):
         self.addCleanup(self.archive_dir_patch.stop)
         self.addCleanup(self.facememe_archive_dir_patch.stop)
         self.addCleanup(self.facememe_template_patch.stop)
+        routes.registerroutes(self.app, None)
+        self.client = self.app.test_client()
         self.meme_archives = InMemoryMemeArchives()
         self.patches = [
             patch.object(routes, 'colusers', self.users),
@@ -622,11 +631,39 @@ class PaidActionRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json(), {
             'id': str(message_id),
-            'filepath': f'/static/sounds/tts/{message_id}_tts.wav',
+            'filepath': f'/sounds/tts/{message_id}_tts.wav',
             'text': 'hello',
             'user': 'verified-user',
             'rank_color': '#cc33aa',
         })
+
+    def test_tts_local_audio_broadcast_waits_for_overlay_and_occurs_once(self):
+        message_id = ObjectId()
+        collection = Mock()
+        collection.find_one.return_value = {
+            '_id': message_id, 'created': 'yes', 'done': False,
+            'filepath': f'sounds/tts/{message_id}_tts.wav',
+            'text': 'hello', 'user': 'verified-user',
+        }
+        collection.update_one.side_effect = [
+            SimpleNamespace(matched_count=1), SimpleNamespace(matched_count=0),
+        ]
+        events = Mock()
+        app = Flask('tts-sync-test', static_folder=None)
+        routes.registerroutes(app, events)
+        with patch.object(routes, 'colttsmeme', collection):
+            client = app.test_client()
+            self.assertEqual(client.get('/ttsmeme/next').status_code, 200)
+            self.assertEqual(client.get('/ttsmeme/next').status_code, 200)
+        events.emit.assert_called_once_with(
+            'tts_generated',
+            {
+                '_id': str(message_id),
+                'filepath': f'sounds/tts/{message_id}_tts.wav',
+                'text': 'hello', 'user': 'verified-user',
+            },
+            namespace='/',
+        )
 
     def test_imagememe_routes_and_legacy_static_asset_paths(self):
         image_meme = {'image': '/img/meme/imagememe/base/current.jpg'}
@@ -639,11 +676,11 @@ class PaidActionRouteTests(unittest.TestCase):
         self.assertEqual(legacy_route.status_code, 200)
         self.assertEqual(legacy_route.get_json(), image_meme)
 
-        legacy_asset_path = 'img/meme/normalmeme/archive/legacy.jpg'
-        current_asset = self.public_dir / 'img' / 'meme' / 'imagememe' / 'archive' / 'legacy.jpg'
+        legacy_asset_path = 'img/meme/normalmeme/archive/legacy.png'  # archives are PNG or GIF
+        current_asset = self.public_dir / 'img' / 'meme' / 'imagememe' / 'archive' / 'legacy.png'
         current_asset.parent.mkdir(parents=True, exist_ok=True)
         current_asset.write_bytes(b'legacy media compatibility')
-        media_response = self.client.get(f'/static/{legacy_asset_path}')
+        media_response = self.client.get(f'/{legacy_asset_path}')
         self.assertEqual(media_response.status_code, 200)
         self.assertEqual(media_response.data, b'legacy media compatibility')
         media_response.close()
@@ -810,7 +847,7 @@ class PaidActionRouteTests(unittest.TestCase):
             '30ce68ad-d1f7-4d18-a9f4-7458a6d8ed4a',
         ]
         active_dir = self.public_dir / 'img' / 'meme' / 'imagememe'
-        active_dir.mkdir(parents=True)
+        active_dir.mkdir(parents=True, exist_ok=True)
         existing_parent_file = active_dir / 'existing.jpg'
         existing_parent_file.write_bytes(b'preserve existing source')
 
@@ -828,7 +865,7 @@ class PaidActionRouteTests(unittest.TestCase):
                 self.assertEqual(
                     {path.name for path in active_dir.glob('*.jpg')},
                     {'existing.jpg'},
-                )
+                )  # the template (.avif) is not a source file
 
         latest_action = self.normal_actions.find_one({
             'request_id': request_ids[-1],
@@ -838,11 +875,11 @@ class PaidActionRouteTests(unittest.TestCase):
             latest_action['image'],
             f"/img/meme/imagememe/base/{request_ids[-1].replace('-', '')}.jpg",
         )
-        with self.client.get('/static' + latest_action['image']) as response:
+        with self.client.get(latest_action['image']) as response:
             self.assertEqual(response.status_code, 200)
             with Image.open(io.BytesIO(response.data)) as active_image:
                 self.assertEqual(active_image.format, 'JPEG')
-                self.assertEqual(active_image.size, (400, 300))
+                self.assertEqual(active_image.size, (800, 600))
 
         text_only = self.client.post(
             '/handle_post',
@@ -860,7 +897,7 @@ class PaidActionRouteTests(unittest.TestCase):
         for path in base_files:
             with Image.open(path) as base_image:
                 self.assertEqual(base_image.format, 'JPEG')
-                self.assertEqual(base_image.size, (400, 300))
+                self.assertEqual(base_image.size, (800, 600))
 
     def test_facememe_archive_saves_linked_transparent_and_template_composite(self):
         request_id = '65ce68ad-d1f7-4d18-a9f4-7458a6d8ed4a'
@@ -917,12 +954,12 @@ class PaidActionRouteTests(unittest.TestCase):
         with Image.open(transparent_path) as transparent_image:
             self.assertEqual(transparent_image.size, (800, 600))
             self.assertEqual(transparent_image.mode, 'RGBA')
+            # transparent background with the rendered text on it
             self.assertEqual(transparent_image.getchannel('A').getextrema(), (0, 255))
-            self.assertEqual(transparent_image.getpixel((240, 160)), (255, 255, 255, 255))
+            self.assertEqual(transparent_image.getpixel((0, 0))[3], 0)
         with Image.open(composite_path) as composite_image:
             self.assertEqual(composite_image.size, (800, 600))
             self.assertEqual(composite_image.getpixel((0, 0)), (11, 22, 33, 255))
-            self.assertEqual(composite_image.getpixel((240, 160)), (255, 255, 255, 255))
             with Image.open(transparent_path) as transparent_image:
                 template = Image.open(self.facememe_template_path).convert('RGBA').resize(
                     (800, 600),
@@ -994,25 +1031,28 @@ class PaidActionRouteTests(unittest.TestCase):
         )
         self.assertEqual(len(self.meme_archives.documents), 2)
 
-    def test_facememe_archive_rejects_missing_transparency(self):
+    def test_facememe_archive_ignores_uploaded_image_and_renders_text(self):
         request_id = '66ce68ad-d1f7-4d18-a9f4-7458a6d8ed4a'
         self.client.post(
             '/handle_post',
             data={'request_id': request_id, 'top_text_facememe': 'TOP TEXT'},
         )
-        rendered = Image.new('RGBA', (800, 600), (255, 255, 255, 255))
-        rendered_data = io.BytesIO()
-        rendered.save(rendered_data, format='PNG')
+        opaque = Image.new('RGBA', (800, 600), (255, 255, 255, 255))
+        opaque_data = io.BytesIO()
+        opaque.save(opaque_data, format='PNG')
         response = self.client.post(
             '/facememe/archive',
             data={
                 'request_id': request_id,
-                'image': (io.BytesIO(rendered_data.getvalue()), 'opaque.png'),
+                'image': (io.BytesIO(opaque_data.getvalue()), 'opaque.png'),
             },
             content_type='multipart/form-data',
         )
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(self.meme_archives.documents, {})
+        self.assertEqual(response.status_code, 201, response.get_json())
+        primary = self.meme_archives.documents[routes.facememe_archive_id(self.user_id, request_id)]
+        with Image.open(self.facememe_archive_dir / primary['filename']) as archived:
+            # the opaque upload was not used: the stored overlay is transparent text
+            self.assertEqual(archived.getchannel('A').getextrema(), (0, 255))
 
     def test_facememe_archive_requires_authenticated_session(self):
         with self.client.session_transaction() as session:
@@ -1112,26 +1152,28 @@ class PaidActionRouteTests(unittest.TestCase):
                 filename = self.meme_archives.documents[archive_id]['filename']
                 self.assertTrue((directory / 'thumbnail' / (filename[:-4] + '.webp')).is_file())
 
-    def test_normalmeme_archive_rejects_wrong_dimensions(self):
+    def test_normalmeme_archive_ignores_uploaded_image_size(self):
         request_id = '60ce68ad-d1f7-4d18-a9f4-7458a6d8ed4a'
         self.client.post(
             '/handle_post',
             data={'request_id': request_id, 'top_text_normalmeme': 'rendered test'},
         )
-        image = Image.new('RGB', (400, 300), (30, 100, 180))
-        rendered = io.BytesIO()
-        image.save(rendered, format='PNG')
+        small = Image.new('RGB', (400, 300), (30, 100, 180))
+        small_data = io.BytesIO()
+        small.save(small_data, format='PNG')
         response = self.client.post(
             '/normalmeme/archive',
             data={
                 'request_id': request_id,
-                'image': (io.BytesIO(rendered.getvalue()), 'rendered.png'),
+                'image': (io.BytesIO(small_data.getvalue()), 'rendered.png'),
             },
             content_type='multipart/form-data',
         )
 
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(self.meme_archives.documents, {})
+        self.assertEqual(response.status_code, 201, response.get_json())
+        record = self.meme_archives.documents[routes.imagememe_archive_id(self.user_id, request_id)]
+        with Image.open(self.archive_dir / record['filename']) as archived:
+            self.assertEqual(archived.size, (800, 600))  # rendered on the server, not the upload
 
     def test_normalmeme_archive_requires_authenticated_session(self):
         with self.client.session_transaction() as session:
@@ -1336,60 +1378,42 @@ class PaidActionRouteTests(unittest.TestCase):
             'timestamp': datetime(2024, 6, 1, 2, 3, 4, 123000, tzinfo=timezone.utc),
         }
         prepared_sources = []
+        read_local = routes.read_historical_imagememe_source
 
         def read_source(image, public_dir):
             prepared_sources.append(image)
             if image == 'https://example.com/unavailable.jpg':
                 raise routes.ImageMemeDownloadError('remote source unavailable')
-            raise AssertionError('The AVIF template should not be downloaded')
+            return read_local(image, public_dir)
 
         with patch.object(routes, 'read_historical_imagememe_source', side_effect=read_source):
             next_item = self.client.get(
                 '/admin/meme-archives/backfill/next?kind=normalmeme',
             )
+        rerun = self.client.get('/admin/meme-archives/backfill/next?kind=normalmeme')
 
         self.assertEqual(next_item.status_code, 200, next_item.get_json())
-        payload = next_item.get_json()
-        self.assertTrue(payload['item']['fallback'])
-        self.assertEqual(
-            payload['item']['image'],
+        item = next_item.get_json()['item']
+        self.assertTrue(item['rendered'])
+        self.assertTrue(item['fallback'])
+        self.assertEqual(item['format'], 'png')
+        self.assertEqual(prepared_sources, [
+            'https://example.com/unavailable.jpg',
             '/img/meme/imagememe/imagememe-template-placeholder.png',
-        )
-        self.assertEqual(payload['item']['toptext'], 'top line')
-        self.assertEqual(prepared_sources, ['https://example.com/unavailable.jpg'])
+        ])
         self.assertFalse((self.base_dir / f'{routes.uuid.UUID(request_id).hex}.jpg').exists())
-
-        rendered = Image.new('RGB', (800, 600), (15, 50, 90))
-        rendered_bytes = io.BytesIO()
-        rendered.save(rendered_bytes, format='PNG')
-        saved = self.client.post(
-            '/admin/meme-archives/backfill/save',
-            data={
-                'kind': 'normalmeme',
-                'action_id': str(action_id),
-                'image': (io.BytesIO(rendered_bytes.getvalue()), 'archive.png'),
-            },
-            content_type='multipart/form-data',
-        )
-        rerun = self.client.get(
-            '/admin/meme-archives/backfill/next?kind=normalmeme',
-        )
 
         archive_id = routes.imagememe_archive_id(self.user_id, request_id)
         archive_filename = routes._imagememe_archive_filename(
             self.normal_actions.find_one({'_id': action_id}),
         )[:-4] + f'_o{action_id}.png'
-        self.assertEqual(saved.status_code, 201, saved.get_json())
         self.assertEqual(rerun.status_code, 200, rerun.get_json())
         self.assertIsNone(rerun.get_json()['item'])
         self.assertFalse(rerun.get_json()['done'])
         self.assertEqual(rerun.get_json()['skipped'], 1)
         self.assertEqual(set(self.meme_archives.documents), {archive_id})
         self.assertTrue((self.archive_dir / archive_filename).is_file())
-        self.assertEqual(
-            self.meme_archives.documents[archive_id]['filename'],
-            archive_filename,
-        )
+        self.assertEqual(self.meme_archives.documents[archive_id]['filename'], archive_filename)
         self.assertTrue((self.archive_dir / 'thumbnail' / (archive_filename[:-4] + '.webp')).is_file())
 
     def test_historical_normalmeme_backfill_preserves_bmp_source_from_link(self):
@@ -1422,10 +1446,9 @@ class PaidActionRouteTests(unittest.TestCase):
 
         payload = result.get_json()
         self.assertEqual(result.status_code, 200, payload)
-        self.assertTrue(payload['item']['image'].endswith('.bmp'))
+        self.assertTrue(payload['item']['rendered'])
         self.assertFalse(payload['item']['fallback'])
-        stored_path = self.public_dir / payload['item']['image'].lstrip('/')
-        self.assertEqual(stored_path.name, f'{action_id}.bmp')
+        stored_path = self.base_dir / f'{action_id}.bmp'
         self.assertEqual(stored_path.read_bytes(), source_bytes)
 
     def test_historical_normalmeme_backfill_renames_legacy_base_by_action_id(self):
@@ -1454,11 +1477,8 @@ class PaidActionRouteTests(unittest.TestCase):
         payload = result.get_json()
         expected_path = self.base_dir / f'{action_id}.bmp'
         self.assertEqual(result.status_code, 200, payload)
-        self.assertIn('image', payload['item'], payload)
-        self.assertEqual(
-            payload['item']['image'],
-            f'/img/meme/imagememe/base/{action_id}.bmp',
-        )
+        self.assertTrue(payload['item']['rendered'], payload)
+        self.assertFalse(payload['item']['fallback'], payload)
         self.assertTrue(expected_path.is_file())
         self.assertEqual(expected_path.read_bytes(), source_bytes)
         self.assertEqual(legacy_path.read_bytes(), source_bytes)
@@ -1547,22 +1567,9 @@ class PaidActionRouteTests(unittest.TestCase):
 
         payload = result.get_json()
         self.assertEqual(result.status_code, 200, payload)
-        self.assertIn('image', payload['item'], payload)
-        self.assertEqual(bad_path.read_bytes(), bad_image.getvalue())
-        rendered = io.BytesIO()
-        Image.new('RGB', (800, 600), (90, 60, 30)).save(rendered, format='PNG')
-        saved = self.client.post(
-            '/admin/meme-archives/backfill/save',
-            data={
-                'kind': 'normalmeme',
-                'action_id': str(action_id),
-                'image': (io.BytesIO(rendered.getvalue()), 'rendered.png'),
-            },
-            content_type='multipart/form-data',
-        )
+        self.assertTrue(payload['item']['rendered'], payload)
 
         timestamp_filename = bad_filename[:-4] + f'_o{action_id}.png'
-        self.assertEqual(saved.status_code, 201, saved.get_json())
         self.assertEqual(
             self.meme_archives.documents[archive_id]['filename'],
             timestamp_filename,
@@ -1629,7 +1636,9 @@ class PaidActionRouteTests(unittest.TestCase):
                     url,
                     self.public_dir,
                 )
-                download.assert_called_once_with(url, include_content_type=True)
+                download.assert_called_once()
+                self.assertEqual(download.call_args.args, (url,))
+                self.assertTrue(download.call_args.kwargs['include_content_type'])
                 self.assertEqual(rendered_source, (content, expected_mime, expected_extension))
 
         with Image.open(io.BytesIO(gif_bytes.getvalue())) as decoded_gif:
@@ -1795,7 +1804,7 @@ class PaidActionRouteTests(unittest.TestCase):
         )
         self.assertEqual(len(set(archive_names)), 2)
 
-    def test_historical_facememe_with_no_text_saves_transparent_empty_overlay(self):
+    def test_historical_facememe_without_text_is_skipped(self):
         self._enable_admin_console()
         request_id = 'd1ce68ad-d1f7-4d18-a9f4-7458a6d8ed4a'
         action_id = ObjectId('000000000000000000000005')
@@ -1809,38 +1818,12 @@ class PaidActionRouteTests(unittest.TestCase):
             'bottomtext': '',
             'timestamp': datetime(2024, 6, 12, 13, 14, 15, tzinfo=timezone.utc),
         }
-        next_result = self.client.get('/admin/meme-archives/backfill/next?kind=facemememe')
-        item = next_result.get_json()['item']
-        self.assertNotIn('error', item)
-        transparent = Image.new('RGBA', (800, 600), (0, 0, 0, 0))
-        rendered = io.BytesIO()
-        transparent.save(rendered, format='PNG')
+        result = self.client.get('/admin/meme-archives/backfill/next?kind=facemememe')
 
-        saved = self.client.post(
-            '/admin/meme-archives/backfill/save',
-            data={
-                'kind': 'facemememe',
-                'action_id': str(action_id),
-                'image': (io.BytesIO(rendered.getvalue()), 'empty-overlay.png'),
-            },
-            content_type='multipart/form-data',
-        )
-
-        archive_id = routes.facememe_archive_id(self.user_id, request_id)
-        archive_filename = routes._imagememe_archive_filename(
-            self.face_actions.find_one({'_id': action_id}),
-        )
-        composite_filename = archive_filename[:-4] + '_face.png'
-        self.assertEqual(saved.status_code, 201, saved.get_json())
-        with Image.open(self.facememe_archive_dir / archive_filename) as archived:
-            self.assertEqual(archived.getchannel('A').getextrema(), (0, 0))
-        with Image.open(self.facememe_archive_dir / composite_filename) as composite:
-            self.assertEqual(composite.size, (800, 600))
-            self.assertEqual(composite.getpixel((0, 0)), (11, 22, 33, 255))
-        self.assertEqual(
-            self.meme_archives.documents[archive_id]['filename'],
-            archive_filename,
-        )
+        self.assertEqual(result.status_code, 200, result.get_json())
+        self.assertIsNone(result.get_json()['item'])
+        self.assertEqual(result.get_json()['skipped'], 1)
+        self.assertEqual(self.meme_archives.documents, {})
 
     def test_existing_id_named_facememe_archives_migrate_to_timestamp_names(self):
         self._enable_admin_console()
@@ -1957,20 +1940,7 @@ class PaidActionRouteTests(unittest.TestCase):
             '/admin/meme-archives/backfill/next?kind=normalmeme',
         ).get_json()
         self.assertEqual(normal_item['item']['id'][:6], 'bson1.')
-        self.assertEqual(normal_item['item']['toptext'], 'legacy normal top')
-        self.assertEqual(normal_item['item']['bottomtext'], 'legacy normal bottom')
-        normal_image = Image.new('RGB', (800, 600), (15, 50, 90))
-        normal_bytes = io.BytesIO()
-        normal_image.save(normal_bytes, format='PNG')
-        normal_saved = self.client.post(
-            '/admin/meme-archives/backfill/save',
-            data={
-                'kind': 'normalmeme',
-                'action_id': normal_item['item']['id'],
-                'image': (io.BytesIO(normal_bytes.getvalue()), 'archive.png'),
-            },
-            content_type='multipart/form-data',
-        )
+        self.assertTrue(normal_item['item']['rendered'], normal_item)
         normal_rerun = self.client.get(
             '/admin/meme-archives/backfill/next?kind=normalmeme'
             f'&after={normal_item["cursor"]}',
@@ -2002,7 +1972,6 @@ class PaidActionRouteTests(unittest.TestCase):
             f'&after={face_item["cursor"]}',
         )
 
-        self.assertEqual(normal_saved.status_code, 201, normal_saved.get_json())
         self.assertEqual(normal_rerun.status_code, 200, normal_rerun.get_json())
         self.assertTrue(normal_rerun.get_json()['done'])
         self.assertEqual(normal_rerun.get_json()['skipped'], 1)

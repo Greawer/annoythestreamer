@@ -1,6 +1,6 @@
 "use client"
 
-import { getMemeOverlayStyle, MemeOverlayText } from "@/components/meme-overlay-text"
+import { MemeOverlayText } from "@/components/meme-overlay-text"
 
 interface ImageMemeArtworkProps {
   image?: string
@@ -15,8 +15,6 @@ export function ImageMemeArtwork({
   bottomtext,
   fullScreen = false,
 }: ImageMemeArtworkProps) {
-  const textStyle = getMemeOverlayStyle()
-
   return (
     <div style={{
       position: fullScreen ? "fixed" : "relative",
@@ -53,20 +51,14 @@ export function ImageMemeArtwork({
         <MemeOverlayText
           text={toptext}
           position="top"
-          style={{
-            ...textStyle,
-            padding: "2cqw",
-          }}
+          variant="outline-font"
         />
       ) : null}
       {bottomtext ? (
         <MemeOverlayText
           text={bottomtext}
           position="bottom"
-          style={{
-            ...textStyle,
-            padding: "2cqw",
-          }}
+          variant="outline-font"
         />
       ) : null}
     </div>

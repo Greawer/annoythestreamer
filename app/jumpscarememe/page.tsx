@@ -12,7 +12,7 @@ interface JumpscareEvent {
 }
 
 const VALID_JUMPSCARE_IMAGE = /^\/img\/jumpscare\/[0-9a-f]{64}\.(?:jpg|png|gif|webp|bmp)$/
-const VALID_JUMPSCARE_AUDIO = "/sounds/jumpscare/jumpscare.mp3"
+const VALID_JUMPSCARE_AUDIO = "/sounds/jumpscare/jumpscare-placeholder.mp3"
 
 export default function JumpscareOverlayPage() {
   const overlayRef = useRef<HTMLElement>(null)
@@ -59,12 +59,14 @@ export default function JumpscareOverlayPage() {
         || !VALID_JUMPSCARE_IMAGE.test(event.image_url)
         || event.audio_url !== VALID_JUMPSCARE_AUDIO
         || typeof event.hold_seconds !== "number"
-        || !Number.isInteger(event.hold_seconds)
+        || !Number.isFinite(event.hold_seconds)
+        || Math.abs(event.hold_seconds * 10 - Math.round(event.hold_seconds * 10)) > 1e-6
         || event.hold_seconds < 0
         || event.hold_seconds > 60
         || typeof event.fade_seconds !== "number"
-        || !Number.isInteger(event.fade_seconds)
-        || event.fade_seconds < 1
+        || !Number.isFinite(event.fade_seconds)
+        || Math.abs(event.fade_seconds * 10 - Math.round(event.fade_seconds * 10)) > 1e-6
+        || event.fade_seconds < 0
         || event.fade_seconds > 30
       ) {
         reject()
@@ -79,6 +81,7 @@ export default function JumpscareOverlayPage() {
       image.onload = () => {
         const id = event.job_id as string
         const fadeSeconds = event.fade_seconds as number
+        const holdSeconds = event.hold_seconds as number
         const overlay = overlayRef.current
         if (!overlay) {
           reject()
@@ -89,6 +92,7 @@ export default function JumpscareOverlayPage() {
         image.className = "jumpscare-overlay-image"
         image.alt = ""
         image.draggable = false
+        image.style.setProperty("--jumpscare-hold", `${holdSeconds}s`)
         image.style.setProperty("--jumpscare-fade", `${fadeSeconds}s`)
         overlay.appendChild(image)
 
@@ -97,7 +101,7 @@ export default function JumpscareOverlayPage() {
         const timer = window.setTimeout(() => {
           image.remove()
           timers.delete(id)
-        }, fadeSeconds * 1000 + 150)
+        }, (holdSeconds + fadeSeconds) * 1000 + 150)
         timers.set(id, timer)
 
         const audio = new Audio(VALID_JUMPSCARE_AUDIO)

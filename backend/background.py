@@ -56,7 +56,7 @@ def resolve_piper_model(language, model_directory):
 def _load_piper_voice(model_path):
     from piper import PiperVoice
 
-    return PiperVoice.load(model_path)
+    return PiperVoice.load(model_path, download_dir=Path(model_path).parent)
 
 
 def _synthesize_piper_wav(text, model_path, output_path):
@@ -190,16 +190,6 @@ def process_next_tts_message(tts_folder, socketio, model_directory=None):
             },
         )
         logging.warning("TTS generated: %s", db_filepath)
-        socketio.emit(
-            "tts_generated",
-            {
-                "_id": tts_id,
-                "filepath": db_filepath,
-                "text": text,
-                "user": claimed.get("user", ""),
-            },
-            namespace="/",
-        )
     except Exception as error:
         try:
             _unlink_if_exists(temporary_filepath)

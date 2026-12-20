@@ -20,6 +20,7 @@ The project is being developed incrementally with AI coding agents. Correctness,
 8. If requirements conflict, code is ambiguous, or a destructive action appears necessary, stop and ask the user rather than guessing.
 9. Never expose credentials, session cookies, passwords, secret keys, or environment-file contents in logs, reports, commits, or generated documentation.
 10. Do not modify unrelated files to make a task easier.
+11. **ABSOLUTELY FORBIDDEN: keeping any backup, rollback copy, `.orig`/`.bak`/`pre-*`/`before-*` file, rollback folder, or rollback/old Docker image tag on `mf`.** The server holds only the deployed code and live data. Save every rollback copy on the PC (for example in `rollbacks_from_mf/` in the migration workspace) before changing anything, and never create one on `mf`, not even temporarily and not in the home directory. If a build or rebuild leaves an old image or file behind, remove exactly that leftover as part of the same task. Report any backup you find on `mf` instead of adding to it.
 
 ## 3. Technology and project architecture
 

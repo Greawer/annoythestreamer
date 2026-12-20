@@ -16,6 +16,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageOps
 
 from archive_gallery import archive_thumbnail_name, open_archive_thumbnail
+import meme_render
 
 
 MAX_IMAGEMEME_IMAGE_BYTES = 16 * 1024 * 1024
@@ -54,9 +55,13 @@ class ImageMemeDownloadError(ValueError):
 
 
 class PreparedImageMeme:
-    def __init__(self, jpeg_bytes, active_url):
-        self.jpeg_bytes = jpeg_bytes
+    """A normalised 800 x 600 base image: a JPEG, or a looping GIF for animations."""
+
+    def __init__(self, content, active_url, extension='jpg'):
+        self.content = content
         self.active_url = active_url
+        self.extension = extension
+        self.mimetype = 'image/gif' if extension == 'gif' else 'image/jpeg'
 
 
 def normalize_imagememe_public_path(relative_path):
@@ -133,7 +138,7 @@ def _read_image_source(image, public_dir):
         raise ValueError('The local image could not be read') from error
 
 
-def _download_public_image(source_url, include_content_type=False):
+def _download_public_image(source_url, include_content_type=False, timeout=10):
     for _ in range(6):
         try:
             parsed = urllib.parse.urlsplit(source_url)
@@ -160,13 +165,14 @@ def _download_public_image(source_url, include_content_type=False):
             for address in addresses
         ):
             raise ValueError('Image URLs must resolve only to public addresses')
+        addresses = sorted(addresses, key=lambda address: address[0] != socket.AF_INET)
 
         def connect(connection, secure):
             last_error = None
             for family, socket_type, protocol, _, address in addresses:
                 image_socket = socket.socket(family, socket_type, protocol)
                 try:
-                    image_socket.settimeout(10)
+                    image_socket.settimeout(timeout)
                     image_socket.connect(address)
                     if secure:
                         image_socket = connection._context.wrap_socket(
@@ -187,13 +193,13 @@ def _download_public_image(source_url, include_content_type=False):
                 def connect(self):
                     connect(self, True)
 
-            connection = PinnedHTTPSConnection(parsed.hostname, port=default_port, timeout=10)
+            connection = PinnedHTTPSConnection(parsed.hostname, port=default_port, timeout=timeout)
         else:
             class PinnedHTTPConnection(http.client.HTTPConnection):
                 def connect(self):
                     connect(self, False)
 
-            connection = PinnedHTTPConnection(parsed.hostname, port=default_port, timeout=10)
+            connection = PinnedHTTPConnection(parsed.hostname, port=default_port, timeout=timeout)
 
         request_path = f'/{parsed.path.lstrip("/")}' if parsed.path else '/'
         if parsed.query:
@@ -223,7 +229,9 @@ def _download_public_image(source_url, include_content_type=False):
                 else:
                     content_type = response.getheader('Content-Type', '').split(';', 1)[0].strip().lower()
                     content = response.read(MAX_IMAGEMEME_IMAGE_BYTES + 1)
-        except (http.client.HTTPException, TimeoutError, OSError) as error:
+        except TimeoutError as error:
+            raise ImageMemeDownloadError('The image URL timed out while downloading') from error
+        except (http.client.HTTPException, OSError) as error:
             raise ImageMemeDownloadError('The image URL could not be downloaded') from error
         finally:
             connection.close()
@@ -236,7 +244,7 @@ def _download_public_image(source_url, include_content_type=False):
     raise ImageMemeDownloadError('The image URL redirected too many times')
 
 
-def read_historical_imagememe_source(image, public_dir):
+def read_historical_imagememe_source(image, public_dir, timeout=10):
     if not isinstance(image, str) or len(image) > (MAX_IMAGEMEME_IMAGE_BYTES * 4 // 3) + 4096:
         raise ValueError('The historical image source is invalid or too large')
 
@@ -251,7 +259,7 @@ def read_historical_imagememe_source(image, public_dir):
     else:
         parsed = urllib.parse.urlsplit(image)
         if parsed.scheme.lower() in {'http', 'https'}:
-            content, content_type = _download_public_image(image, include_content_type=True)
+            content, content_type = _download_public_image(image, include_content_type=True, timeout=timeout)
             source_path = parsed.path
         else:
             content = _read_image_source(image, public_dir)
@@ -336,15 +344,53 @@ def _empty_meme_jpeg():
     return output.getvalue()
 
 
+def _animated_gif(source):
+    """Return a normalised looping GIF if ``source`` is animated, else None."""
+    try:
+        with Image.open(io.BytesIO(source)) as probe:
+            if probe.format not in {'GIF', 'PNG', 'WEBP'} or getattr(probe, 'n_frames', 1) < 2:
+                return None
+    except (OSError, Image.DecompressionBombError):
+        return None
+    try:
+        return meme_render.normalize_animated_base(source)
+    except meme_render.MemeRenderError as error:
+        raise ValueError(str(error)) from error
+
+
 def prepare_imagememe_image(image, request_id, public_dir):
-    filename = f'{_request_id_hex(request_id)}.jpg'
+    request_hex = _request_id_hex(request_id)
     if image:
-        jpeg_bytes = _encode_jpeg(_read_image_source(image, public_dir))
-        active_url = f'/img/meme/imagememe/base/{filename}'
+        source = _read_image_source(image, public_dir)
+        gif_bytes = _animated_gif(source)
+        if gif_bytes is not None:
+            content, extension = gif_bytes, 'gif'
+        else:
+            content, extension = _encode_jpeg(source), 'jpg'
+        active_url = f'/img/meme/imagememe/base/{request_hex}.{extension}'
     else:
-        jpeg_bytes = _empty_meme_jpeg()
+        content, extension = _empty_meme_jpeg(), 'jpg'
         active_url = None
-    return PreparedImageMeme(jpeg_bytes, active_url)
+    return PreparedImageMeme(content, active_url, extension)
+
+
+def render_facememe_transparent(toptext, bottomtext):
+    """The Face Meme caption as a transparent 800 x 600 PNG, drawn by the server."""
+    try:
+        overlay = meme_render.render_overlay(toptext, bottomtext)
+    except meme_render.MemeRenderError as error:
+        raise ValueError(str(error)) from error
+    output = io.BytesIO()
+    overlay.save(output, format='PNG')
+    return output.getvalue()
+
+
+def render_imagememe_archive(source_bytes, toptext, bottomtext):
+    """Render the finished Image Meme on the server: ``(bytes, 'png' | 'gif')``."""
+    try:
+        return meme_render.render_archive(source_bytes, toptext, bottomtext)
+    except meme_render.MemeRenderError as error:
+        raise ValueError(str(error)) from error
 
 
 def _ensure_directory(path):
@@ -403,9 +449,12 @@ def store_archive_thumbnail(content, archive_dir, filename):
         return False
     try:
         with Image.open(io.BytesIO(content)) as image:
-            if image.format != 'PNG' or image.size != MEME_ARCHIVE_SIZE:
-                raise ValueError('The archive image is not a valid 800 x 600 PNG')
+            if image.format not in {'PNG', 'GIF'} or image.size != MEME_ARCHIVE_SIZE:
+                raise ValueError('The archive image is not a valid 800 x 600 PNG or GIF')
+            image.seek(0)
             image.load()
+            if image.format == 'GIF':
+                image = image.convert('RGB')  # first frame; PNG keeps any transparency
             image.thumbnail((320, 240), Image.Resampling.LANCZOS)
             output = io.BytesIO()
             image.save(output, format='WEBP', quality=80, method=4, xmp=fingerprint)
@@ -430,11 +479,11 @@ def store_archive_thumbnail(content, archive_dir, filename):
 def create_active_imagememe_image(prepared, request_id, public_dir):
     if prepared.active_url is None:
         return False
-    filename = f'{_request_id_hex(request_id)}.jpg'
+    filename = f'{_request_id_hex(request_id)}.{prepared.extension}'
     base_dir = _ensure_directory(
         Path(public_dir) / 'img' / 'meme' / 'imagememe' / 'base'
     )
-    created = _create_managed_file(base_dir / filename, prepared.jpeg_bytes)
+    created = _create_managed_file(base_dir / filename, prepared.content)
     return created
 
 
@@ -463,8 +512,11 @@ def encode_imagememe_archive(content):
         raise ValueError('The rendered Image Meme image is invalid or too large')
     try:
         with Image.open(io.BytesIO(content)) as image:
-            if image.format not in {'PNG', 'JPEG'} or image.size != MEME_ARCHIVE_SIZE:
-                raise ValueError('Rendered Image Meme images must be 800 × 600 PNG or JPEG')
+            if image.format not in {'PNG', 'JPEG', 'GIF'} or image.size != MEME_ARCHIVE_SIZE:
+                raise ValueError('Rendered Image Meme images must be 800 × 600 PNG, JPEG or GIF')
+            if image.format == 'GIF':
+                image.seek(image.n_frames - 1)  # every frame must decode
+                return content  # keep the animation byte for byte
             image.load()
             rendered = image.convert('RGBA' if 'A' in image.getbands() else 'RGB')
             output = io.BytesIO()
@@ -515,9 +567,9 @@ def compose_facememe_archive(content, template_path):
 
 
 def store_imagememe_base_image(prepared, request_id, base_dir):
-    filename = f'{_request_id_hex(request_id)}.jpg'
+    filename = f'{_request_id_hex(request_id)}.{prepared.extension}'
     base_dir = _ensure_directory(Path(base_dir))
-    return _create_managed_file(base_dir / filename, prepared.jpeg_bytes)
+    return _create_managed_file(base_dir / filename, prepared.content)
 
 
 def store_historical_imagememe_source(content, source_id, extension, base_dir):
@@ -538,7 +590,7 @@ def store_imagememe_archive_image(image_bytes, archive_id, archive_dir, filename
     if filename is None:
         filename = f'{archive_id}.png'
     elif not re.fullmatch(
-        r'(?:[0-9a-f]{64}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}_[0-9]{2}_[0-9]{2}(?:\.[0-9]{1,6})?(?:[+-][0-9]{2}_[0-9]{2})?(?:_[A-Za-z0-9_-]+)?)\.png',
+        r'(?:[0-9a-f]{64}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}_[0-9]{2}_[0-9]{2}(?:\.[0-9]{1,6})?(?:[+-][0-9]{2}_[0-9]{2})?(?:_[A-Za-z0-9_-]+)?)\.(?:png|gif)',
         filename,
     ):
         raise ValueError('A valid Image Meme archive filename is required')
@@ -563,22 +615,25 @@ def store_facememe_archive_image(image_bytes, archive_id, archive_dir, suffix=''
 
 
 def remove_active_imagememe_image(request_id, public_dir):
-    filename = f'{_request_id_hex(request_id)}.jpg'
     base_dir = Path(public_dir).absolute() / 'img' / 'meme' / 'imagememe' / 'base'
     if base_dir.exists() and base_dir.resolve() != base_dir:
         raise ValueError('The Image Meme base directory must not be a symbolic link')
-    path = base_dir / filename
-    if path.is_symlink():
-        raise ValueError('A Image Meme base path is not a regular file')
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
+    for extension in ('jpg', 'gif'):
+        path = base_dir / f'{_request_id_hex(request_id)}.{extension}'
+        if path.is_symlink():
+            raise ValueError('A Image Meme base path is not a regular file')
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def is_managed_active_imagememe_image(image, request_id):
-    request_path = f'/base/{_request_id_hex(request_id)}.jpg'
+    request_paths = [
+        f'/base/{_request_id_hex(request_id)}.{extension}' for extension in ('jpg', 'gif')
+    ]
     return image in {
-        f'/img/meme/imagememe{request_path}',
-        f'/img/meme/normalmeme{request_path}',
+        f'{prefix}{request_path}'
+        for request_path in request_paths
+        for prefix in ('/img/meme/imagememe', '/img/meme/normalmeme')
     }

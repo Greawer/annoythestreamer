@@ -71,6 +71,8 @@ env/
 # Dedicated local media storage: ignore all filenames and nested contents.
 /public/img/badges/*
 !/public/img/badges/.gitkeep
+/public/img/clicker/*
+!/public/img/clicker/*-placeholder.png
 /public/img/emoji/*
 !/public/img/emoji/.gitkeep
 /public/img/jumpscare/*
@@ -106,10 +108,19 @@ env/
 !/public/img/meme/imagememe/archive/thumbnail/
 /public/img/meme/imagememe/archive/thumbnail/*
 !/public/img/meme/imagememe/archive/thumbnail/.gitkeep
+/public/sounds/achievement/*
+!/public/sounds/achievement/.gitkeep
+!/public/sounds/achievement/achievement-placeholder.mp3
+/public/sounds/easter-egg/*
+!/public/sounds/easter-egg/easter-egg-placeholder.mp3
+/public/img/easter-egg/*
+!/public/img/easter-egg/easter-egg-placeholder.png
 /public/sounds/button/*
 !/public/sounds/button/.gitkeep
+!/public/sounds/button/*-placeholder.mp3
 /public/sounds/jumpscare/*
 !/public/sounds/jumpscare/.gitkeep
+!/public/sounds/jumpscare/jumpscare-placeholder.mp3
 /public/sounds/soundboard/*
 !/public/sounds/soundboard/.gitkeep
 /public/sounds/tts/*

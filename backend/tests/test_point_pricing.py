@@ -8,9 +8,12 @@ from bson import ObjectId
 from flask import Flask
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import testing_env  # noqa: F401  (must come before the backend imports)
+from memory_db import isolate_routes_collections
 import routes
-from backend.tests.permission_fixtures import configure_role_permissions
+from permission_fixtures import configure_role_permissions
 
 
 class InMemoryPricing:
@@ -49,6 +52,7 @@ class InMemoryPricing:
 
 class PointPricingTests(unittest.TestCase):
     def setUp(self):
+        isolate_routes_collections(self, routes)
         self.app = Flask(__name__)
         self.app.secret_key = 'test-only-secret'
         self.socketio = Mock()
@@ -142,7 +146,10 @@ class PointPricingTests(unittest.TestCase):
                     'purchase_items': {},
                     'use_default': 10,
                     'use_items': {},
-                    'random': {'purchase': -1, 'use': 10},
+                    'random': {
+                        'purchase': -1, 'use': 10,
+                        'discount_percent': 20, 'favorite_discount_percent': 10,
+                    },
                 },
             },
             'proposal_rewards': {
@@ -181,6 +188,7 @@ class PointPricingTests(unittest.TestCase):
                 'maximum_y_ratio': 4.0,
                 'jumpscare_hold_seconds': 3,
                 'jumpscare_fade_seconds': 1,
+                'jumpscare_use_items': {},
             },
         }
 
@@ -290,7 +298,7 @@ class PointPricingTests(unittest.TestCase):
 
         response = self.client.put(
             '/admin/pricing',
-            json={'pricing': self.admin_payload()},
+            json={'pricing': self.admin_payload(), 'announce_activity': True},
         )
         retrieved = self.client.get('/admin/pricing')
 
@@ -418,24 +426,43 @@ class PointPricingTests(unittest.TestCase):
         self.assertEqual(run_pricing['purchase_items'][item_id], 75)
         self.assertEqual(run_pricing['use_default'], 20)
         self.assertEqual(run_pricing['use_items'][item_id], 8)
-        self.assertEqual(run_pricing['random'], {'purchase': -1, 'use': 4})
+        self.assertEqual(run_pricing['random'], {
+            'purchase': -1, 'use': 4,
+            'discount_percent': 20, 'favorite_discount_percent': 10,
+        })
         self.assertEqual(resolved['purchase_price'], 75)
         self.assertEqual(resolved['effective_purchase_price'], 75)
         self.assertEqual(resolved['use_price'], 8)
         self.assertEqual(resolved['effective_use_price'], 4)
         self.assertEqual(random_prices['purchase_price'], -1)
         self.assertEqual(random_prices['effective_purchase_price'], -1)
-        self.assertEqual(random_prices['effective_use_price'], 2)
+        self.assertEqual(random_prices['effective_use_price'], 8)
+
+    def test_running_meme_random_percentage_validation_and_rounding(self):
+        payload = self.admin_payload()
+        run = payload['catalog']['running_meme']
+        run['use_default'] = 11
+        run['random'] = {
+            'purchase': -1, 'use': 4,
+            'discount_percent': 20, 'favorite_discount_percent': 10,
+        }
+        pricing = routes.validate_point_pricing(payload)
+        self.assertEqual(routes.resolve_random_running_meme_prices(pricing)['use_price'], 9)
+        self.assertEqual(routes.resolve_random_running_meme_prices(pricing, favorite=True)['use_price'], 10)
+        for invalid in (-1, 101, 2.5, True):
+            run['random']['discount_percent'] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                routes.validate_point_pricing(payload)
 
     def test_send_your_chaos_running_and_obs_prices_apply_rank_rules(self):
         roles = self.ranks.find.return_value
         roles.extend([
-            {'_id': ObjectId(), 'rank': 'Greawerling', 'color': '#ffffff'},
-            {'_id': ObjectId(), 'rank': 'Greawerling Moderator', 'color': '#ffffff'},
+            {'_id': ObjectId(), 'rank': 'Streamerling', 'color': '#ffffff'},
+            {'_id': ObjectId(), 'rank': 'Streamerling Moderator', 'color': '#ffffff'},
         ])
         routes.seed_role_permissions()
 
-        for rank in ('VIP', 'VIP Moderator', 'Greawerling', 'Greawerling Moderator'):
+        for rank in ('VIP', 'VIP Moderator', 'Streamerling', 'Streamerling Moderator'):
             with self.subTest(rank=rank):
                 account = {**self.user, 'rank': rank}
                 profile = routes.role_permissions(account)
