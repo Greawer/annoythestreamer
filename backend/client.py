@@ -334,6 +334,8 @@ _database = get_database()
 colchatevents = _database['chat_events']
 colmemearchives = _database['meme_archives']
 colactivityevents = _database['activity_events']
+colstreamoverlays = _database['stream_overlays']
+colstreamoverlayframes = _database['stream_overlay_frames']
 colstreamsessions = _database['stream_sessions']
 coluserachievements = _database['user_achievements']
 colachievementtiers = _database['achievement_tiers']
@@ -488,4 +490,4 @@ def refresh_collections():
         colbuttonactions,
         colsoundfavorites,
     ) = get_collections()
-    print("Collections refreshed")
+    print("Collections refreshed")

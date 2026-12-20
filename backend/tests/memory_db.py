@@ -143,9 +143,16 @@ class MemoryCollection:
             self.insert_one(dict(replacement))
         return SimpleNamespace(matched_count=1, modified_count=1, upserted_id=None)
 
-    def find_one_and_update(self, query, update, upsert=False, **_kwargs):
-        self.update_one(query, update, upsert=upsert)
-        return self.find_one(query)
+    def find_one_and_update(self, query, update, upsert=False, return_document=False, **_kwargs):
+        match = next((item for item in self.documents if _matches(item, query)), None)
+        if match is None:
+            if not upsert:
+                return None
+            self.update_one(query, update, upsert=True)
+            return copy.deepcopy(self.documents[-1]) if return_document else None
+        before = copy.deepcopy(match)
+        self._apply(match, update)
+        return copy.deepcopy(match) if return_document else before
 
     def delete_one(self, query, **_kwargs):
         for index, item in enumerate(self.documents):

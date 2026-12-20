@@ -273,6 +273,83 @@ def list_camera_items():
     return cameras
 
 
+MIC_INPUT_KINDS = {
+    'wasapi_input_capture',
+    'coreaudio_input_capture',
+    'pulse_input_capture',
+    'alsa_input_capture',
+}
+
+
+def list_mic_inputs():
+    with OBSWebSocket() as obs:
+        inputs = obs.request('GetInputList').get('inputs', [])
+    return [
+        {'source_name': item['inputName'], 'input_kind': item['inputKind']}
+        for item in inputs
+        if item.get('inputKind') in MIC_INPUT_KINDS and isinstance(item.get('inputName'), str)
+    ]
+
+
+def get_mic_state(source_name):
+    """Return {'muted': bool, 'filters': [names]}; raises OBSRequestError if the source is missing."""
+    with OBSWebSocket() as obs:
+        muted = obs.request('GetInputMute', {'inputName': source_name}).get('inputMuted')
+        if not isinstance(muted, bool):
+            raise OBSRequestError('OBS did not report the microphone mute state')
+        filters = obs.request('GetSourceFilterList', {'sourceName': source_name}).get('filters', [])
+    return {
+        'muted': muted,
+        'filters': [item['filterName'] for item in filters if isinstance(item.get('filterName'), str)],
+    }
+
+
+MIC_MANUAL_FILTER_NAME = 'Manual'
+MIC_MANUAL_FILTER_KIND = 'cb_pitch_shift'
+
+
+def set_mic_effect(source_name, filters=None, muted=None, manual_semitones=None):
+    """Enable/disable the streamer's microphone filters and optionally set mute.
+
+    `filters` maps an existing OBS filter name to whether it should be enabled;
+    filters missing from the source are skipped. `manual_semitones` first
+    creates or updates the site's own `Manual` pitch filter.
+    """
+    with OBSWebSocket() as obs:
+        if filters or manual_semitones is not None:
+            present = {
+                item.get('filterName')
+                for item in obs.request('GetSourceFilterList', {'sourceName': source_name}).get('filters', [])
+            }
+        if manual_semitones is not None:
+            settings = {'semitones': float(manual_semitones)}
+            if MIC_MANUAL_FILTER_NAME in present:
+                obs.request('SetSourceFilterSettings', {
+                    'sourceName': source_name,
+                    'filterName': MIC_MANUAL_FILTER_NAME,
+                    'filterSettings': settings,
+                    'overlay': True,
+                })
+            else:
+                obs.request('CreateSourceFilter', {
+                    'sourceName': source_name,
+                    'filterName': MIC_MANUAL_FILTER_NAME,
+                    'filterKind': MIC_MANUAL_FILTER_KIND,
+                    'filterSettings': settings,
+                })
+                present.add(MIC_MANUAL_FILTER_NAME)
+        if filters:
+            for name, enabled in filters.items():
+                if name in present:
+                    obs.request('SetSourceFilterEnabled', {
+                        'sourceName': source_name,
+                        'filterName': name,
+                        'filterEnabled': bool(enabled),
+                    })
+        if muted is not None:
+            obs.request('SetInputMute', {'inputName': source_name, 'inputMuted': muted})
+
+
 def list_video_items():
     video_items = []
     with OBSWebSocket() as obs:

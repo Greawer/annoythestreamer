@@ -129,3 +129,10 @@ env/
 !/public/static/sounds/tts/.gitkeep
 /public/video/playback/*
 !/public/video/playback/.gitkeep
+
+# Stream overlays: only the folders are tracked; files are referenced from MongoDB
+/public/img/overlay/*
+!/public/img/overlay/.gitkeep
+!/public/img/overlay/base/
+/public/img/overlay/base/*
+!/public/img/overlay/base/.gitkeep

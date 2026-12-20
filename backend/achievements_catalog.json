@@ -666,7 +666,7 @@
   "name": "Turn off camera",
   "description": "Turn off the streamer's camera",
   "metric": "camera_off",
-  "glyph": "aperture",
+  "glyph": "camera",
   "number": "",
   "threshold": 1
  },
@@ -677,7 +677,7 @@
   "name": "Rotate the camera",
   "description": "Rotate the camera",
   "metric": "camera_rotations",
-  "glyph": "aperture",
+  "glyph": "camera",
   "number": "",
   "threshold": 1
  },
@@ -688,7 +688,7 @@
   "name": "Flip the camera",
   "description": "Flip the camera",
   "metric": "camera_flips",
-  "glyph": "aperture",
+  "glyph": "camera",
   "number": "",
   "threshold": 1
  },
@@ -699,7 +699,7 @@
   "name": "Resize the camera",
   "description": "Resize the camera",
   "metric": "camera_resizes",
-  "glyph": "aperture",
+  "glyph": "camera",
   "number": "",
   "threshold": 1
  },
@@ -710,18 +710,29 @@
   "name": "Add a filter to the camera",
   "description": "Add a filter to the camera",
   "metric": "camera_filters",
-  "glyph": "aperture",
+  "glyph": "camera",
+  "number": "",
+  "threshold": 1
+ },
+ {
+  "id": "camera_custom_filter",
+  "category": "chaos",
+  "tier": "common",
+  "name": "Add a custom filter to the camera",
+  "description": "Add a manual filter to the camera",
+  "metric": "camera_custom_filters",
+  "glyph": "camera",
   "number": "",
   "threshold": 1
  },
  {
   "id": "camera_every_type",
   "category": "chaos",
-  "tier": "common",
+  "tier": "rare",
   "name": "Use every camera effect",
   "description": "Apply each type of camera effect at least once",
   "metric": "camera_effect_types_used",
-  "glyph": "aperture",
+  "glyph": "camera",
   "number": "ALL",
   "threshold": "all"
  },
@@ -732,42 +743,97 @@
   "name": "Use every camera effect at once",
   "description": "Have each type of camera effect active at the same time",
   "metric": "camera_effects_all_at_once",
-  "glyph": "aperture",
+  "glyph": "camera",
   "number": "MAX",
+  "threshold": 1
+ },
+ {
+  "id": "mic_filter",
+  "category": "chaos",
+  "tier": "common",
+  "name": "Add a filter to the microphone",
+  "description": "Add a filter to the microphone",
+  "metric": "mic_filters",
+  "glyph": "mic",
+  "number": "",
+  "threshold": 1
+ },
+ {
+  "id": "mic_custom_filter",
+  "category": "chaos",
+  "tier": "common",
+  "name": "Add a custom filter to the microphone",
+  "description": "Add a manual pitch filter to the microphone",
+  "metric": "mic_custom_filters",
+  "glyph": "mic",
+  "number": "",
+  "threshold": 1
+ },
+ {
+  "id": "mic_off",
+  "category": "chaos",
+  "tier": "common",
+  "name": "Turn the microphone off",
+  "description": "Turn off the streamer's microphone",
+  "metric": "mic_off",
+  "glyph": "mic",
+  "number": "",
+  "threshold": 1
+ },
+ {
+  "id": "mic_on",
+  "category": "chaos",
+  "tier": "common",
+  "name": "Turn the microphone on",
+  "description": "Turn the streamer's microphone back on",
+  "metric": "mic_on",
+  "glyph": "mic",
+  "number": "",
+  "threshold": 1
+ },
+ {
+  "id": "mic_every_type",
+  "category": "chaos",
+  "tier": "rare",
+  "name": "Use every microphone effect",
+  "description": "Use a preset filter, a custom filter, turn off and turn on the microphone",
+  "metric": "mic_effect_types_used",
+  "glyph": "mic",
+  "number": "ALL",
+  "threshold": "all"
+ },
+ {
+  "id": "mic_off_with_effect",
+  "category": "chaos",
+  "tier": "rare",
+  "name": "Turn off the microphone with an effect on",
+  "description": "Turn off the microphone while a microphone filter is active",
+  "metric": "mic_off_with_effect",
+  "glyph": "mic",
+  "number": "",
   "threshold": 1
  },
  {
   "id": "camera_changes_50",
   "category": "chaos",
   "tier": "rare",
-  "name": "Change camera effects 50 times",
-  "description": "Change camera effects 50 times",
-  "metric": "camera_effect_changes",
+  "name": "Change OBS effects 100 times",
+  "description": "Change camera or microphone effects 100 times",
+  "metric": "obs_effect_changes",
   "glyph": "aperture",
-  "number": "50",
-  "threshold": 50
+  "number": "100",
+  "threshold": 100
  },
  {
   "id": "camera_changes_250",
   "category": "chaos",
   "tier": "super_rare",
-  "name": "Change camera effects 250 times",
-  "description": "Change camera effects 250 times",
-  "metric": "camera_effect_changes",
+  "name": "Change OBS effects 500 times",
+  "description": "Change camera or microphone effects 500 times",
+  "metric": "obs_effect_changes",
   "glyph": "aperture",
-  "number": "250",
-  "threshold": 250
- },
- {
-  "id": "mic_filter",
-  "category": "chaos",
-  "tier": "common",
-  "name": "Change the microphone filter",
-  "description": "Change the microphone filter",
-  "metric": "mic_filters",
-  "glyph": "mic",
-  "number": "",
-  "threshold": 1
+  "number": "500",
+  "threshold": 500
  },
  {
   "id": "video_show",
@@ -935,6 +1001,28 @@
   "threshold": 25
  },
  {
+  "id": "store_propose_sound",
+  "category": "store",
+  "tier": "rare",
+  "name": "Add a sound to the site",
+  "description": "Add a sound to the site",
+  "metric": "sound_proposals",
+  "glyph": "volume-2",
+  "number": "",
+  "threshold": 1
+ },
+ {
+  "id": "store_propose_sound_exclusive",
+  "category": "store",
+  "tier": "super_rare",
+  "name": "Add an exclusive sound",
+  "description": "Add an exclusive sound",
+  "metric": "exclusive_sound_proposals",
+  "glyph": "volume-2",
+  "number": "",
+  "threshold": 1
+ },
+ {
   "id": "store_first_running",
   "category": "store",
   "tier": "common",
@@ -1012,17 +1100,6 @@
   "threshold": 1
  },
  {
-  "id": "store_propose_sound",
-  "category": "store",
-  "tier": "rare",
-  "name": "Add a sound to the site",
-  "description": "Add a sound to the site",
-  "metric": "sound_proposals",
-  "glyph": "volume-2",
-  "number": "",
-  "threshold": 1
- },
- {
   "id": "store_propose_emoji_exclusive",
   "category": "store",
   "tier": "super_rare",
@@ -1030,17 +1107,6 @@
   "description": "Add an exclusive emoji",
   "metric": "exclusive_emoji_proposals",
   "glyph": "smile",
-  "number": "",
-  "threshold": 1
- },
- {
-  "id": "store_propose_sound_exclusive",
-  "category": "store",
-  "tier": "super_rare",
-  "name": "Add an exclusive sound",
-  "description": "Add an exclusive sound",
-  "metric": "exclusive_sound_proposals",
-  "glyph": "volume-2",
   "number": "",
   "threshold": 1
  },
@@ -1315,7 +1381,7 @@
   "name": "Press the button",
   "description": "Press the button",
   "metric": "button_presses",
-  "glyph": "mouse-pointer-click",
+  "glyph": "circle-dot",
   "number": "",
   "threshold": 1
  },
@@ -1338,6 +1404,17 @@
   "description": "Found her",
   "metric": "easter_eggs_found",
   "glyph": "egg",
+  "number": "",
+  "threshold": 1
+ },
+ {
+  "id": "misc_error",
+  "category": "misc",
+  "tier": "common",
+  "name": "Get an error",
+  "description": "Get an error message",
+  "metric": "errors_received",
+  "glyph": "ban",
   "number": "",
   "threshold": 1
  },

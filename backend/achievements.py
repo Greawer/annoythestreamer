@@ -49,18 +49,34 @@ OBS_METRICS = {
     'videos_hidden': ['video_hide'],
     'videos_hidden_all': ['video_hide_all'],
     'camera_effect_changes': CAMERA_TYPES,
-    'mic_filters': ['mic_filter'],  # reward type of the upcoming microphone filter action
+    'obs_effect_changes': CAMERA_TYPES + ['mic_filter', 'mic_filter_custom', 'mic_off', 'mic_on'],
+    'mic_custom_filters': ['mic_filter_custom'],
+    'mic_off': ['mic_off'],
+    'mic_on': ['mic_on'],
+}
+# reward-job queries for the metrics that need more than the reward type
+OBS_QUERY_METRICS = {
+    'mic_filters': {'reward.type': {'$in': ['mic_filter', 'mic_filter_custom']}, 'reward.preset_name': {'$ne': 'Default'}},
+    'camera_custom_filters': {'reward.type': 'camera_filter', 'reward.filter_settings': {'$exists': True}},
+    'mic_off_with_effect': {'reward.type': 'mic_off', 'with_effect': True},
+}
+MIC_GROUPS = {
+    'preset': {'reward.type': 'mic_filter', 'reward.preset_name': {'$ne': 'Default'}},
+    'custom': {'reward.type': 'mic_filter_custom'},
+    'off': {'reward.type': 'mic_off'},
+    'on': {'reward.type': 'mic_on'},
 }
 GEX = re.compile(r'\b(say gex|gex|sesbian lex)\b', re.IGNORECASE)
 CHAOS_TX_TYPES = {'normalmeme', 'facemememe', 'soundmeme', 'running_meme', 'tts', 'obs_reward',
-                  'obs_jumpscare', 'obs_camera_filter', 'obs_video_reward', 'obs_video_bulk_reward'}
+                  'obs_jumpscare', 'obs_camera_filter', 'obs_video_reward', 'obs_video_bulk_reward',
+                  'obs_mic_effect'}
 TX_METRICS = {'points_earned', 'points_spent', 'max_balance', 'exact_balance', 'balance_contains_67_and_69',
               'admin_grants_received', 'clicker_cashed_out', 'clicker_manual_clicks',
               'max_chaos_actions_in_one_stream'}
 MAX_NAME_LENGTH = 60
 MAX_DESCRIPTION_LENGTH = 200
 MAX_NUMBER_LENGTH = 6
-GLYPHS = ['aperture', 'archive', 'at-sign', 'award', 'ban', 'bar-chart-3', 'coins', 'discord', 'egg',
+GLYPHS = ['aperture', 'archive', 'camera', 'circle-dot', 'at-sign', 'award', 'ban', 'bar-chart-3', 'coins', 'discord', 'egg',
           'external-link', 'film', 'flame', 'footprints', 'ghost', 'gift', 'github', 'image', 'message-square',
           'mic', 'mouse-pointer-click', 'palette', 'plex', 'points', 'smile', 'star', 'trophy', 'tv', 'users',
           'volume-2']
@@ -104,7 +120,15 @@ METRICS = {
     'random_running_meme_runs': {'label': 'Random running memes run', 'unit': 'count'},
     'random_favorite_running_meme_runs': {'label': 'Random favorite running memes run', 'unit': 'count'},
     'camera_effect_changes': {'label': 'Camera effects changed (any)', 'unit': 'count'},
-    'mic_filters': {'label': 'Microphone filter changed', 'unit': 'count'},
+    'obs_effect_changes': {'label': 'OBS effects changed (camera and microphone)', 'unit': 'count'},
+    'mic_filters': {'label': 'Microphone filters applied', 'unit': 'count'},
+    'mic_custom_filters': {'label': 'Custom microphone filters applied', 'unit': 'count'},
+    'mic_off': {'label': 'Microphone turned off', 'unit': 'count'},
+    'mic_on': {'label': 'Microphone turned on', 'unit': 'count'},
+    'mic_effect_types_used': {'label': 'Microphone effect types used', 'unit': 'count', 'all': True},
+    'mic_off_with_effect': {'label': 'Microphone turned off while a filter was on', 'unit': 'count'},
+    'camera_custom_filters': {'label': 'Custom camera filters applied', 'unit': 'count'},
+    'errors_received': {'label': 'Got an error message', 'unit': 'count'},
     'gex_messages': {'label': 'Said gex in chat', 'unit': 'count'},
     'admin_inspections': {'label': 'Profile inspected by an admin', 'unit': 'count'},
     'archive_completed': {'label': 'Both archives unlocked and downloaded', 'unit': 'none'},
@@ -363,9 +387,10 @@ class AchievementEngine:
         q.update(query or {})
         return self.db[collection].count_documents(q)
 
-    def _obs(self, user, types):
+    def _obs(self, user, types=None, query=None):
         return self.db['obs_reward_jobs'].count_documents({
-            'user_id': user['_id'], 'reward.type': {'$in': types},
+            'user_id': user['_id'], **({'reward.type': {'$in': types}} if types is not None else {}),
+            **(query or {}),
             'state': {'$nin': list(FAILED_STATES)}, 'execution_state': {'$ne': 'failed'},
         })
 
@@ -510,6 +535,12 @@ class AchievementEngine:
                        and self._activity(user, 'archive_download', 'imagememe') > 0)
         if name in OBS_METRICS:
             return self._obs(user, OBS_METRICS[name])
+        if name in OBS_QUERY_METRICS:
+            return self._obs(user, query=OBS_QUERY_METRICS[name])
+        if name == 'mic_effect_types_used':
+            return sum(1 for query in MIC_GROUPS.values() if self._obs(user, query=query))
+        if name == 'errors_received':
+            return self._activity(user, 'error_received')
         if name == 'camera_effect_types_used':
             return sum(1 for types in CAMERA_GROUPS.values() if self._obs(user, types))
         if name == 'camera_effects_all_at_once':
@@ -636,6 +667,8 @@ class AchievementEngine:
             return 8
         if metric == 'camera_effect_types_used':
             return len(CAMERA_GROUPS)
+        if metric == 'mic_effect_types_used':
+            return len(MIC_GROUPS)
         if metric == 'achievements_unlocked':
             return sum(1 for i in self.catalog if i['metric'] != 'achievements_unlocked')
         raise ValueError(f'No "all" target for {metric}')

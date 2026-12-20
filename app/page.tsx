@@ -213,11 +213,15 @@ interface PointPricing {
       | "video_show"
       | "video_hide"
       | "video_show_all"
-      | "video_hide_all",
+      | "video_hide_all"
+      | "mic_filter_preset"
+      | "mic_filter_custom"
+      | "mic_power",
       number
     >
     duration_seconds: number
     camera_effect_durations: Record<"zoom" | "flip" | "rotate" | "power" | "filter", number>
+    mic_effect_durations: Record<"filter" | "off", number>
     minimum_x_ratio: number
     maximum_x_ratio: number
     minimum_y_ratio: number
@@ -353,6 +357,16 @@ interface ShopCatalog {
   obs_rewards: ObsReward[]
   obs_videos: ObsVideo[]
   obs_filter_presets: ObsFilterPreset[]
+  obs_mic?: {
+    presets: string[]
+    semitone_range?: [number, number]
+    rewards: {
+      id: "mic_filter" | "mic_filter_custom" | "mic_off" | "mic_on"
+      price: number
+      duration_seconds: number | null
+      status: string
+    }[]
+  }
   jumpscare_presets: JumpscarePreset[]
   button_price: number | null
   proposal_prices?: Record<"emoji" | "sound", {
@@ -759,7 +773,7 @@ export default function AnnoyTheStreamer() {
   const [actionError, setActionError] = useState("")
   const [pointsLoading, setPointsLoading] = useState(true)
   const [pointsError, setPointsError] = useState(false)
-  const [adminView, setAdminView] = useState<"users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares" | "clicker" | "achievements">("users")
+  const [adminView, setAdminView] = useState<"users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares" | "clicker" | "achievements" | "overlay">("users")
   const [lookupUsername, setLookupUsername] = useState("")
   const [managedUser, setManagedUser] = useState<ManagedUser | null>(null)
   const [adminBadges, setAdminBadges] = useState<BadgeAsset[]>([])
@@ -871,6 +885,32 @@ export default function AnnoyTheStreamer() {
   const [obsDurationDrafts, setObsDurationDrafts] = useState<Record<string, string>>({})
   const [obsResetError, setObsResetError] = useState("")
   const [obsResetNotice, setObsResetNotice] = useState("")
+  const [overlays, setOverlays] = useState<{ id: string; name: string; frame_id: string | null; frame_name: string | null; base_url: string; rendered_url: string }[]>([])
+  const [overlayFrames, setOverlayFrames] = useState<{ id: string; name: string; url: string; used_by: number }[]>([])
+  const [activeOverlayId, setActiveOverlayId] = useState<string | null>(null)
+  const [selectedOverlayId, setSelectedOverlayId] = useState("")
+  const [overlayName, setOverlayName] = useState("")
+  const [overlayBaseFile, setOverlayBaseFile] = useState<File | null>(null)
+  const [overlayFrameId, setOverlayFrameId] = useState("")
+  const [overlayEditing, setOverlayEditing] = useState<{ kind: "overlay" | "frame"; id: string } | null>(null)
+  const [overlayEditName, setOverlayEditName] = useState("")
+  const [overlayManageKind, setOverlayManageKind] = useState<"overlay" | "frame">("overlay")
+  const [overlayManageLookup, setOverlayManageLookup] = useState("")
+  const [overlayManageError, setOverlayManageError] = useState("")
+  const [selectedFrameId, setSelectedFrameId] = useState("")
+  const [frameName, setFrameName] = useState("")
+  const [frameFile, setFrameFile] = useState<File | null>(null)
+  const [overlayBaseUrl, setOverlayBaseUrl] = useState("")
+  const [frameUrl, setFrameUrl] = useState("")
+  const [overlaySaving, setOverlaySaving] = useState(false)
+  const [overlayError, setOverlayError] = useState("")
+  const [overlayNotice, setOverlayNotice] = useState("")
+  const [obsMicSources, setObsMicSources] = useState<string[]>([])
+  const [obsMicSource, setObsMicSource] = useState("")
+  const [obsMicLoading, setObsMicLoading] = useState(false)
+  const [obsMicSaving, setObsMicSaving] = useState(false)
+  const [obsMicError, setObsMicError] = useState("")
+  const [obsMicNotice, setObsMicNotice] = useState("")
   const [editedCatalogPrices, setEditedCatalogPrices] = useState<Record<string, string>>({})
   const [pricingLoading, setPricingLoading] = useState(false)
   const [pricingSaving, setPricingSaving] = useState(false)
@@ -1003,6 +1043,12 @@ export default function AnnoyTheStreamer() {
   const [themeShopSearch, setThemeShopSearch] = useState("")
   const [runningMemeShopSearch, setRunningMemeShopSearch] = useState("")
   const [obsCameraAction, setObsCameraAction] = useState<"zoom" | "flip" | "rotate" | "power" | "filter">("zoom")
+  const [obsDevice, setObsDevice] = useState<"camera" | "microphone">("camera")
+  const [obsMicAction, setObsMicAction] = useState<"effect" | "power">("effect")
+  const [obsMicFilterMode, setObsMicFilterMode] = useState<"preset" | "manual">("preset")
+  const [obsMicPreset, setObsMicPreset] = useState("Default")
+  const [obsMicSemitones, setObsMicSemitones] = useState(0)
+  const [obsMicMuted, setObsMicMuted] = useState<boolean | null>(null)
   const [obsZoomAxis, setObsZoomAxis] = useState<"x" | "y">("x")
   const [obsZoomRatio, setObsZoomRatio] = useState("2.0")
   const [obsFlipDirection, setObsFlipDirection] = useState<"horizontal" | "vertical">("horizontal")
@@ -1139,6 +1185,34 @@ export default function AnnoyTheStreamer() {
       window.clearInterval(interval)
     }
   }, [activeTab, cameraPowerPurchasePending, obsCameraAction, username])
+
+  const micPowerPurchasePending = Boolean(
+    purchasingAssetId?.startsWith("obs-mic:mic_off:")
+    || purchasingAssetId?.startsWith("obs-mic:mic_on:"),
+  )
+  useEffect(() => {
+    if (!username || activeTab !== "obs_rewards" || obsDevice !== "microphone" || obsMicAction !== "power") {
+      setObsMicMuted(null)
+      return
+    }
+    let cancelled = false
+    const refreshMicState = async () => {
+      try {
+        const response = await fetch("/api/shop/obs/mic-state", { cache: "no-store" })
+        const result = await response.json()
+        if (cancelled || micPowerPurchasePending) return
+        setObsMicMuted(response.ok && typeof result.muted === "boolean" ? result.muted : null)
+      } catch {
+        if (!cancelled && !micPowerPurchasePending) setObsMicMuted(null)
+      }
+    }
+    void refreshMicState()
+    const interval = window.setInterval(() => void refreshMicState(), 5000)
+    return () => {
+      cancelled = true
+      window.clearInterval(interval)
+    }
+  }, [activeTab, micPowerPurchasePending, obsDevice, obsMicAction, username])
 
   useEffect(() => {
     const canvas = obsFilterPreviewCanvas
@@ -2393,6 +2467,248 @@ export default function AnnoyTheStreamer() {
     }
   }, [])
 
+  const loadOverlays = useCallback(async (selectId?: string) => {
+    setOverlayError("")
+    try {
+      const response = await fetch("/api/admin/overlays", { cache: "no-store" })
+      const result = await response.json()
+      if (!response.ok || !Array.isArray(result.overlays)) throw new Error(result.message || "Could not load overlays")
+      setOverlays(result.overlays)
+      const frames = Array.isArray(result.frames) ? result.frames : []
+      setOverlayFrames(frames)
+      setSelectedFrameId((current) => (frames.some((frame: { id: string }) => frame.id === current) ? current : frames[0]?.id ?? ""))
+      setActiveOverlayId(result.active_id ?? null)
+      setSelectedOverlayId((current) => selectId ?? (current || result.active_id || result.overlays[0]?.id || ""))
+    } catch (error) {
+      setOverlayError(error instanceof Error ? error.message : "Could not load overlays")
+    }
+  }, [])
+
+  const renderOverlayFileField = (
+    id: string,
+    label: string,
+    url: string,
+    setUrl: (value: string) => void,
+    file: File | null,
+    setFile: (value: File | null) => void,
+    accept: string,
+  ) => (
+    <div className="space-y-1">
+      <div className="flex items-end gap-2">
+        <label className="min-w-0 flex-1 space-y-1 text-xs">
+          <span>{label}</span>
+          <Input
+            type="url"
+            value={url}
+            onChange={(event) => {
+              setUrl(event.target.value)
+              if (event.target.value) setFile(null)
+            }}
+            placeholder="URL..."
+            className="h-7 w-full sm:h-8"
+            aria-label={`${label} URL`}
+          />
+        </label>
+        <div className="relative">
+          <Input
+            type="file"
+            accept={accept}
+            onChange={(event) => {
+              const picked = event.target.files?.[0] ?? null
+              event.currentTarget.value = ""
+              setFile(picked)
+              if (picked) setUrl("")
+            }}
+            className="hidden"
+            id={id}
+            aria-label={`${label} file to upload`}
+          />
+          <Button type="button" variant="outline" size="icon" className="h-7 w-7 bg-transparent sm:h-8 sm:w-8" asChild>
+            <label htmlFor={id} className="cursor-pointer flex items-center justify-center">
+              <Upload className="h-3 w-3" />
+            </label>
+          </Button>
+        </div>
+      </div>
+      {file && (
+        <div className="flex min-w-0 items-center gap-2 text-xs">
+          <p className="min-w-0 flex-1 truncate text-muted-foreground">{file.name}</p>
+          <Button type="button" variant="outline" size="sm" className="h-7 shrink-0 px-2 sm:h-8" onClick={() => setFile(null)}>
+            Clear file
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+
+  const createOverlay = async () => {
+    if (!overlayName.trim() || (!overlayBaseFile && !overlayBaseUrl.trim())) {
+      setOverlayError("Enter a name and choose a background file or URL.")
+      return
+    }
+    setOverlaySaving(true)
+    setOverlayError("")
+    setOverlayNotice("")
+    try {
+      const form = new FormData()
+      form.append("name", overlayName.trim())
+      if (overlayBaseFile) form.append("base", overlayBaseFile)
+      else form.append("source_url", overlayBaseUrl.trim())
+      if (overlayFrameId) form.append("frame_id", overlayFrameId)
+      const response = await fetch("/api/admin/overlays", { method: "POST", body: form })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || "Could not create the overlay")
+      setOverlayName("")
+      setOverlayBaseFile(null)
+      setOverlayBaseUrl("")
+      setOverlayNotice(`Created ${result.overlay.name}.`)
+      await loadOverlays(result.overlay.id)
+    } catch (error) {
+      setOverlayError(error instanceof Error ? error.message : "Could not create the overlay")
+    } finally {
+      setOverlaySaving(false)
+    }
+  }
+
+  const createFrame = async () => {
+    if (!frameName.trim() || (!frameFile && !frameUrl.trim())) {
+      setOverlayError("Enter a name and choose a frame file or URL.")
+      return
+    }
+    setOverlaySaving(true)
+    setOverlayError("")
+    setOverlayNotice("")
+    try {
+      const form = new FormData()
+      form.append("name", frameName.trim())
+      if (frameFile) form.append("file", frameFile)
+      else form.append("source_url", frameUrl.trim())
+      const response = await fetch("/api/admin/overlay-frames", { method: "POST", body: form })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || "Could not add the frame")
+      setFrameName("")
+      setFrameFile(null)
+      setFrameUrl("")
+      setSelectedFrameId(result.frame.id)
+      setOverlayNotice(`Added ${result.frame.name}.`)
+      await loadOverlays()
+    } catch (error) {
+      setOverlayError(error instanceof Error ? error.message : "Could not add the frame")
+    } finally {
+      setOverlaySaving(false)
+    }
+  }
+
+  const renameOverlayItem = async (kind: "overlay" | "frame", id: string, current: string) => {
+    const name = overlayEditName.trim()
+    if (!name) {
+      setOverlayError("Enter a name.")
+      return
+    }
+    if (name === current) return
+    setOverlaySaving(true)
+    setOverlayError("")
+    setOverlayNotice("")
+    try {
+      const url = kind === "overlay" ? `/api/admin/overlays/${id}/name` : `/api/admin/overlay-frames/${id}`
+      const response = await fetch(url, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || "Could not rename")
+      setOverlayNotice(`Renamed to ${result.name}.`)
+      await loadOverlays()
+    } catch (error) {
+      setOverlayError(error instanceof Error ? error.message : "Could not rename")
+    } finally {
+      setOverlaySaving(false)
+    }
+  }
+
+  const deleteFrame = async (id: string) => {
+    const frame = overlayFrames.find((item) => item.id === id)
+    if (!frame || !window.confirm(`Delete the frame "${frame.name}"?`)) return
+    setOverlaySaving(true)
+    setOverlayError("")
+    setOverlayNotice("")
+    try {
+      const response = await fetch(`/api/admin/overlay-frames/${id}`, { method: "DELETE" })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || "Could not delete the frame")
+      if (overlayFrameId === id) setOverlayFrameId("")
+      setOverlayEditing(null)
+      setOverlayNotice(`Deleted ${frame.name}.`)
+      await loadOverlays()
+    } catch (error) {
+      setOverlayError(error instanceof Error ? error.message : "Could not delete the frame")
+    } finally {
+      setOverlaySaving(false)
+    }
+  }
+
+  const setStreamOverlay = async (id: string | null) => {
+    setOverlaySaving(true)
+    setOverlayError("")
+    setOverlayNotice("")
+    try {
+      const response = await fetch("/api/admin/overlays/active", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || "Could not change the stream overlay")
+      setActiveOverlayId(result.active_id ?? null)
+      setOverlayNotice(id ? "Overlay is now on stream." : "Stream overlay hidden.")
+    } catch (error) {
+      setOverlayError(error instanceof Error ? error.message : "Could not change the stream overlay")
+    } finally {
+      setOverlaySaving(false)
+    }
+  }
+
+  const deleteOverlay = async (id: string) => {
+    const overlay = overlays.find((item) => item.id === id)
+    if (!overlay || !window.confirm(`Delete the overlay "${overlay.name}" and its files?`)) return
+    setOverlaySaving(true)
+    setOverlayError("")
+    setOverlayNotice("")
+    try {
+      const response = await fetch(`/api/admin/overlays/${id}`, { method: "DELETE" })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || "Could not delete the overlay")
+      setSelectedOverlayId("")
+      setOverlayEditing(null)
+      setOverlayNotice(`Deleted ${overlay.name}.`)
+      await loadOverlays("")
+    } catch (error) {
+      setOverlayError(error instanceof Error ? error.message : "Could not delete the overlay")
+    } finally {
+      setOverlaySaving(false)
+    }
+  }
+
+  const loadObsMicTarget = useCallback(async () => {
+    setObsMicLoading(true)
+    setObsMicError("")
+    setObsMicNotice("")
+    try {
+      const response = await fetch("/api/admin/obs/mic-target")
+      const result = await response.json()
+      if (typeof result.source_name === "string") setObsMicSource(result.source_name)
+      if (!response.ok || !Array.isArray(result.sources)) {
+        throw new Error(result.message || "Could not load OBS microphones")
+      }
+      setObsMicSources((result.sources as { source_name: string }[]).map((item) => item.source_name))
+    } catch (error) {
+      setObsMicError(error instanceof Error ? error.message : "Could not load OBS microphones")
+    } finally {
+      setObsMicLoading(false)
+    }
+  }, [])
+
   const loadObsVideos = useCallback(async () => {
     setObsVideoLoading(true)
     setObsVideoError("")
@@ -2648,6 +2964,44 @@ export default function AnnoyTheStreamer() {
       setObsResetNotice("Camera effects reset.")
     } catch (error) {
       setObsResetError(error instanceof Error ? error.message : "Could not reset OBS camera effects")
+    } finally {
+      setObsFilterSaving(false)
+    }
+  }
+
+  const saveObsMicTarget = async () => {
+    setObsMicSaving(true)
+    setObsMicError("")
+    setObsMicNotice("")
+    try {
+      const response = await fetch("/api/admin/obs/mic-target", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source_name: obsMicSource }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || "Could not save the OBS microphone")
+      setObsMicNotice("Microphone saved.")
+    } catch (error) {
+      setObsMicError(error instanceof Error ? error.message : "Could not save the OBS microphone")
+    } finally {
+      setObsMicSaving(false)
+    }
+  }
+
+  const resetObsMicEffects = async () => {
+    setObsFilterSaving(true)
+    setObsResetError("")
+    setObsResetNotice("")
+    try {
+      const response = await fetch("/api/admin/obs/mic/reset", { method: "POST" })
+      const result = await response.json()
+      if (!response.ok || result.status !== "ok") {
+        throw new Error(result.message || "Could not reset OBS microphone effects")
+      }
+      setObsResetNotice("Microphone effects reset.")
+    } catch (error) {
+      setObsResetError(error instanceof Error ? error.message : "Could not reset OBS microphone effects")
     } finally {
       setObsFilterSaving(false)
     }
@@ -3012,6 +3366,12 @@ export default function AnnoyTheStreamer() {
       setPricingError("Camera effect durations must be -1 or 1 to 86,400 seconds.")
       return
     }
+    if (Object.values(pointPricing.obs_rewards.mic_effect_durations ?? {}).some((value) =>
+      !Number.isInteger(value) || (value !== -1 && (value < 1 || value > 86400)),
+    )) {
+      setPricingError("Microphone effect durations must be -1 or 1 to 86,400 seconds.")
+      return
+    }
     if (Object.entries(editedCatalogPrices).some(([key, value]) =>
       key.startsWith("sound-play:")
         ? !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))
@@ -3240,9 +3600,11 @@ export default function AnnoyTheStreamer() {
     }
     if (adminView === "obs" && isAdmin) {
       void loadObsTarget()
+      void loadObsMicTarget()
       void loadPointPricing()
     }
     if (adminView === "video" && isAdmin) void loadObsVideos()
+    if (adminView === "overlay" && isAdmin) void loadOverlays()
     if (adminView === "filters" && isAdmin) {
       void loadObsFilterPresets()
     }
@@ -6236,6 +6598,75 @@ useEffect(() => {
     }
   }
 
+  const purchaseMicReward = async (
+    rewardId: "mic_filter" | "mic_filter_custom" | "mic_off" | "mic_on",
+    expectedPrice: number,
+    options: { preset_name?: string; semitones?: number } = {},
+  ) => {
+    const requestKey = `obs-mic:${rewardId}:${options.preset_name ?? ""}:${options.semitones ?? ""}`
+    const storageKey = `ats-shop-purchase:${username}:${requestKey}`
+    let requestId = pendingShopRequestIds.current[requestKey]
+    if (!requestId) {
+      try {
+        requestId = sessionStorage.getItem(storageKey) || ""
+      } catch {
+        requestId = ""
+      }
+    }
+    if (!requestId) requestId = createRequestId()
+    pendingShopRequestIds.current[requestKey] = requestId
+    try {
+      sessionStorage.setItem(storageKey, requestId)
+    } catch {
+      // The in-memory request ID still protects retries during this page session.
+    }
+    const forgetRequest = () => {
+      delete pendingShopRequestIds.current[requestKey]
+      try {
+        sessionStorage.removeItem(storageKey)
+      } catch {
+        // Storage is optional; the backend remains authoritative.
+      }
+    }
+    setPurchasingAssetId(requestKey)
+    setObsRewardError("")
+    try {
+      const response = await fetch("/api/shop/obs/mic", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: rewardId,
+          expected_price: expectedPrice,
+          request_id: requestId,
+          ...options,
+        }),
+      })
+      const result = await response.json()
+      if (!response.ok || result.status !== "ok") {
+        if (response.status !== 503 || result.code) forgetRequest()
+        if (typeof result.muted === "boolean") setObsMicMuted(result.muted)
+        if (result.code === "price_changed" || result.code === "action_unavailable") {
+          try {
+            setShopAssets(await fetchShopCatalog())
+          } catch (error) {
+            console.error("Updated microphone reward availability could not be loaded:", error)
+          }
+        }
+        throw new Error(result.message || "Microphone reward could not be purchased")
+      }
+      acceptPointBalance(result.points)
+      if (["applied", "expired", "uncertain"].includes(result.execution_state)) forgetRequest()
+      if (result.execution_state === "applied" && (rewardId === "mic_off" || rewardId === "mic_on")) {
+        setObsMicMuted(rewardId === "mic_off")
+      }
+      if (result.execution_state === "uncertain" && result.message) setObsRewardError(result.message)
+    } catch (error) {
+      setObsRewardError(error instanceof Error ? error.message : "Microphone reward could not be purchased")
+    } finally {
+      setPurchasingAssetId(null)
+    }
+  }
+
   const purchaseJumpscareReward = async (reward: ObsReward, presetName?: string) => {
     const customPhotoFile = jumpscarePhotoFile || (jumpscarePhotoBlob
       ? new File([jumpscarePhotoBlob], "jumpscare", { type: jumpscarePhotoBlob.type })
@@ -6295,7 +6726,158 @@ useEffect(() => {
     }
   }
 
+  const renderMicRewardControls = () => {
+    const micRewards = shopAssets.obs_mic?.rewards ?? []
+    const [minSemitones, maxSemitones] = shopAssets.obs_mic?.semitone_range ?? [-12, 12]
+    const rewardId = obsMicAction === "power"
+      ? obsMicMuted === null ? null : obsMicMuted ? "mic_on" : "mic_off"
+      : obsMicFilterMode === "manual" ? "mic_filter_custom" : "mic_filter"
+    const reward = micRewards.find((item) => item.id === rewardId)
+    const options = rewardId === "mic_filter"
+      ? { preset_name: obsMicPreset }
+      : rewardId === "mic_filter_custom"
+        ? { semitones: obsMicSemitones }
+        : {}
+    const requestKey = `obs-mic:${rewardId}:${options.preset_name ?? ""}:${options.semitones ?? ""}`
+    const isPurchasing = purchasingAssetId === requestKey
+    const actionLabel = rewardId === "mic_on"
+      ? "Turn on"
+      : rewardId === "mic_off"
+        ? "Turn off"
+        : rewardId === "mic_filter_custom"
+          ? "Manual"
+          : obsMicPreset
+    return (
+      <ScrollArea className="h-full min-h-0 flex-1 [&>[data-radix-scroll-area-viewport]>div]:h-full">
+        <div className="flex h-full min-h-0 flex-col gap-2" data-testid="chaos-obs-mic">
+          {obsRewardError && <p role="alert" className="text-xs text-destructive">{obsRewardError}</p>}
+          <label className="block space-y-1 text-xs">
+            <span>Device</span>
+            <select
+              aria-label="OBS device"
+              value={obsDevice}
+              onChange={(event) => setObsDevice(event.target.value as typeof obsDevice)}
+              className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs sm:h-8"
+            >
+              <option value="camera">Camera</option>
+              <option value="microphone">Microphone</option>
+            </select>
+          </label>
+          <label className="block space-y-1 text-xs">
+            <span>Microphone action</span>
+            <select
+              aria-label="Microphone action"
+              value={obsMicAction}
+              onChange={(event) => setObsMicAction(event.target.value as typeof obsMicAction)}
+              className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs sm:h-8"
+            >
+              <option value="effect">Effect</option>
+              <option value="power">Turn on/off</option>
+            </select>
+          </label>
+          {obsMicAction === "effect" && (
+            <label className="block space-y-1 text-xs">
+              <span>Filter</span>
+              <select
+                aria-label="Microphone filter mode"
+                value={obsMicFilterMode}
+                onChange={(event) => setObsMicFilterMode(event.target.value as typeof obsMicFilterMode)}
+                className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs sm:h-8"
+              >
+                <option value="preset">Preset</option>
+                <option value="manual">Manual</option>
+              </select>
+            </label>
+          )}
+          {obsMicAction === "effect" && obsMicFilterMode === "preset" && (
+            <label className="block space-y-1 text-xs">
+              <span>Preset</span>
+              <select
+                aria-label="Microphone filter preset"
+                value={obsMicPreset}
+                onChange={(event) => setObsMicPreset(event.target.value)}
+                className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs sm:h-8"
+              >
+                {(shopAssets.obs_mic?.presets ?? ["Default"]).map((name) => (
+                  <option key={name} value={name}>{name}</option>
+                ))}
+              </select>
+            </label>
+          )}
+          {obsMicAction === "effect" && obsMicFilterMode === "manual" && (
+            <div className="space-y-1 text-xs">
+              <div className="flex items-center justify-between">
+                <span>Pitch</span>
+                <span className="font-medium">
+                  {obsMicSemitones > 0 ? `+${obsMicSemitones}` : obsMicSemitones} semitones
+                </span>
+              </div>
+              <input
+                type="range"
+                aria-label="Microphone pitch in semitones"
+                min={minSemitones}
+                max={maxSemitones}
+                step={1}
+                value={obsMicSemitones}
+                onChange={(event) => setObsMicSemitones(Number(event.target.value))}
+                className="w-full accent-primary"
+              />
+              <div className="flex justify-between text-muted-foreground">
+                <span>{minSemitones} · Low</span>
+                <span>0</span>
+                <span>High · +{maxSemitones}</span>
+              </div>
+            </div>
+          )}
+          {reward ? (
+            <>
+              <div className="flex min-h-5 items-center justify-between text-xs font-medium text-foreground" aria-live="polite">
+                <span>{isPurchasing && obsMicAction === "power" ? (rewardId === "mic_off" ? "Turning off" : "Turning on") : actionLabel}</span>
+                <span>
+                  {reward.status !== "available"
+                    ? "Unavailable"
+                    : reward.duration_seconds === null
+                      ? ""
+                      : reward.duration_seconds === -1
+                        ? "No time limit"
+                        : `${reward.duration_seconds}s`}
+                </span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                className="mt-auto h-7 w-full text-xs sm:h-8 sm:text-sm"
+                aria-label={`Purchase microphone ${actionLabel.toLowerCase()} for ${formatPoints(reward.price)} points`}
+                disabled={
+                  reward.status !== "available"
+                  || currentPoints === null
+                  || currentPoints < reward.price
+                  || isPurchasing
+                  || (obsMicAction === "power" && micPowerPurchasePending)
+                }
+                onClick={() => void purchaseMicReward(reward.id, reward.price, options)}
+              >
+                {isPurchasing
+                  ? "Submitting..."
+                  : reward.status !== "available"
+                    ? "Unavailable"
+                    : `${formatPoints(reward.price)}❖`}
+              </Button>
+            </>
+          ) : (
+            <p className="py-4 text-center text-xs text-muted-foreground">
+              {obsMicAction === "power" && obsMicMuted === null
+                ? "Microphone status unavailable."
+                : "Microphone rewards are not available."}
+            </p>
+          )}
+        </div>
+      </ScrollArea>
+    )
+  }
+
   const renderObsRewardControls = (category: "camera" | "jumpscare" | "video") => {
+    if (category === "camera" && obsDevice === "microphone") return renderMicRewardControls()
     const pendingCameraPowerAction = purchasingAssetId?.startsWith("obs:camera_off:")
       ? "Turning off"
       : purchasingAssetId?.startsWith("obs:camera_on:")
@@ -6324,6 +6906,20 @@ useEffect(() => {
         }
       >
         {obsRewardError && <p role="alert" className="text-xs text-destructive">{obsRewardError}</p>}
+        {category === "camera" && (
+          <label className="block space-y-1 text-xs">
+            <span>Device</span>
+            <select
+              aria-label="OBS device"
+              value={obsDevice}
+              onChange={(event) => setObsDevice(event.target.value as typeof obsDevice)}
+              className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs sm:h-8"
+            >
+              <option value="camera">Camera</option>
+              <option value="microphone">Microphone</option>
+            </select>
+          </label>
+        )}
         {category === "camera" && (
           <label className="block space-y-1 text-xs">
             <span>Camera action</span>
@@ -7951,7 +8547,7 @@ if (!username) {
                     setAdminNotice("")
                     setAdminError("")
                   }
-                  setAdminView(value as "users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares" | "clicker" | "achievements")
+                  setAdminView(value as "users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares" | "clicker" | "achievements" | "overlay")
                 }} className="flex flex-col landscape:h-full">
                   <TabsList
                     data-columns={isAdmin ? "3" : "2"}
@@ -7983,6 +8579,11 @@ if (!username) {
                     {permission("admin_console") && (
                       <TabsTrigger value="obs" className="gap-1 text-[10px] sm:text-xs px-1">
                         <Aperture className="h-3 w-3" /> OBS
+                      </TabsTrigger>
+                    )}
+                    {permission("admin_console") && (
+                      <TabsTrigger value="overlay" className="gap-1 text-[10px] sm:text-xs px-1">
+                        <ImageIcon className="h-3 w-3" /> Overlay
                       </TabsTrigger>
                     )}
                     {permission("admin_console") && (
@@ -8021,12 +8622,12 @@ if (!username) {
                       </TabsTrigger>
                     )}
                     {permission("admin_console") && (
-                      <TabsTrigger value="themes" className="col-start-2 gap-1 text-[10px] sm:text-xs px-1">
+                      <TabsTrigger value="themes" className="gap-1 text-[10px] sm:text-xs px-1">
                         <Palette className="h-3 w-3" /> Themes
                       </TabsTrigger>
                     )}
                     {permission("admin_console") && (
-                      <TabsTrigger value="achievements" className="gap-1 text-[10px] sm:text-xs px-1">
+                      <TabsTrigger value="achievements" className="col-start-2 gap-1 text-[10px] sm:text-xs px-1">
                         <Trophy className="h-3 w-3" /> Achievements
                       </TabsTrigger>
                     )}
@@ -9043,19 +9644,29 @@ if (!username) {
                         <details className="order-6 border-t pt-3">
                         <summary className="cursor-pointer text-sm font-semibold">OBS</summary>
                         <section className="space-y-3 pt-3">
-                          <div className="grid grid-cols-2 gap-2">
-                            {([
+                          {([
+                            ["Camera", [
                               ["resize", "Zoom"],
                               ["flip_horizontal", "Flip"],
                               ["rotate", "Rotation"],
-                              ["camera_off", "Camera on/off"],
+                              ["camera_off", "Turn on/off"],
                               ["camera_filter_preset", "Filter preset"],
-                              ["camera_filter_custom", "Filter custom"],
-                            ] as const).map(([reward, label]) => (
+                              ["camera_filter_custom", "Filter manual"],
+                            ]],
+                            ["Microphone", [
+                              ["mic_filter_preset", "Filter preset"],
+                              ["mic_filter_custom", "Filter manual"],
+                              ["mic_power", "Turn on/off"],
+                            ]],
+                          ] as const).map(([device, rewards]) => (
+                          <div key={device} className="space-y-2">
+                          <h4 className="text-xs font-semibold text-muted-foreground">{device}</h4>
+                          <div className="grid grid-cols-2 gap-2">
+                            {rewards.map(([reward, label]) => (
                               <label key={reward} className="space-y-1 text-xs">
-                                <span>{label} price</span>
+                                <span>{label}</span>
                                 <Input
-                                  aria-label={`${label} OBS reward price`}
+                                  aria-label={`${device} ${label} OBS reward price`}
                                   type="number"
                                   min={-1}
                                   step={1}
@@ -9078,6 +9689,8 @@ if (!username) {
                               </label>
                             ))}
                           </div>
+                          </div>
+                          ))}
                         </section>
                         </details>
 
@@ -9352,6 +9965,51 @@ if (!username) {
                         {obsTargetError && <p role="alert" className="text-xs text-destructive">{obsTargetError}</p>}
                         {obsTargetNotice && <p role="status" className="text-xs text-muted-foreground">{obsTargetNotice}</p>}
                       </section>
+                      <section className="space-y-2 rounded-md border p-3">
+                        <h3 className="text-sm font-semibold">Microphone source</h3>
+                        <div className="flex items-end gap-2">
+                          <label className="block min-w-0 flex-1 space-y-1 text-xs">
+                            <span>Microphone</span>
+                            <select
+                              aria-label="OBS microphone source"
+                              value={obsMicSource}
+                              onChange={(event) => setObsMicSource(event.target.value)}
+                              disabled={obsMicLoading || obsMicSaving}
+                              className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
+                            >
+                              <option value="">
+                                {obsMicLoading ? "Loading OBS microphones..." : "Select microphone"}
+                              </option>
+                              {obsMicSource && !obsMicSources.includes(obsMicSource) && (
+                                <option value={obsMicSource}>{obsMicSource}</option>
+                              )}
+                              {obsMicSources.map((name) => (
+                                <option key={name} value={name}>{name}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={obsMicLoading || obsMicSaving}
+                            onClick={() => void loadObsMicTarget()}
+                          >
+                            Refresh
+                          </Button>
+                        </div>
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="w-full"
+                          disabled={obsMicLoading || obsMicSaving || !obsMicSource}
+                          onClick={() => void saveObsMicTarget()}
+                        >
+                          {obsMicSaving ? "Saving..." : "Save microphone"}
+                        </Button>
+                        {obsMicError && <p role="alert" className="text-xs text-destructive">{obsMicError}</p>}
+                        {obsMicNotice && <p role="status" className="text-xs text-muted-foreground">{obsMicNotice}</p>}
+                      </section>
 
                       <details className="rounded-md border">
                         <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">OBS reward settings</summary>
@@ -9446,14 +10104,240 @@ if (!username) {
                           {pricingNotice && <p role="status" className="text-xs text-muted-foreground">{pricingNotice}</p>}
                         </section>
                       </details>
+                      <details className="rounded-md border">
+                        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Microphone effect duration</summary>
+                        <section className="space-y-3 px-3 pb-3">
+                          <p className="text-xs text-muted-foreground">Seconds; use -1 for no time limit.</p>
+                          {pointPricing && (
+                            <div className="grid grid-cols-2 gap-2">
+                              {([
+                                ["filter", "Filter"],
+                                ["off", "Microphone off"],
+                              ] as const).map(([field, label]) => (
+                                <label key={field} className="space-y-1 text-xs">
+                                  <span>{label}</span>
+                                  <Input
+                                    aria-label={`${label} microphone effect duration`}
+                                    type="text"
+                                    inputMode="numeric"
+                                    value={obsDurationDrafts[`mic:${field}`] ?? String(pointPricing.obs_rewards.mic_effect_durations?.[field] ?? 60)}
+                                    onChange={(event) => {
+                                      const draft = event.target.value
+                                      setObsDurationDrafts((current) => ({ ...current, [`mic:${field}`]: draft }))
+                                      const seconds = /^-?\d+$/.test(draft) ? Number(draft) : NaN
+                                      setPointPricing((current) => current ? {
+                                        ...current,
+                                        obs_rewards: {
+                                          ...current.obs_rewards,
+                                          mic_effect_durations: {
+                                            ...current.obs_rewards.mic_effect_durations,
+                                            [field]: seconds,
+                                          },
+                                        },
+                                      } : current)
+                                    }}
+                                  />
+                                </label>
+                              ))}
+                            </div>
+                          )}
+                          <Button type="button" className="w-full" disabled={pricingSaving || pricingLoading || !pointPricing} onClick={() => void savePointPricing(false, "Microphone effect durations saved.")}>
+                            {pricingSaving ? "Saving..." : "Save microphone effect durations"}
+                          </Button>
+                          {pricingError && <p role="alert" className="text-xs text-destructive">{pricingError}</p>}
+                          {pricingNotice && <p role="status" className="text-xs text-muted-foreground">{pricingNotice}</p>}
+                        </section>
+                      </details>
                       <section className="space-y-2 rounded-md border p-3">
-                        <h3 className="text-sm font-semibold">Camera effects</h3>
+                        <h3 className="text-sm font-semibold">Effects</h3>
                         <Button type="button" variant="outline" className="w-full" disabled={obsFilterSaving} onClick={() => void resetObsCameraFilter()}>
                           Reset camera effects
+                        </Button>
+                        <Button type="button" variant="outline" className="w-full" disabled={obsFilterSaving} onClick={() => void resetObsMicEffects()}>
+                          Reset microphone effects
                         </Button>
                         {obsResetError && <p role="alert" className="text-xs text-destructive">{obsResetError}</p>}
                         {obsResetNotice && <p role="status" className="text-xs text-muted-foreground">{obsResetNotice}</p>}
                       </section>
+                    </TabsContent>
+                  )}
+                  {permission("admin_console") && (
+                    <TabsContent value="overlay" className="mt-0 space-y-4 landscape:flex-1 landscape:min-h-0 landscape:overflow-y-auto landscape:scrollbar-outset">
+                      <section className="space-y-2 rounded-md border p-3">
+                        <h3 className="text-sm font-semibold">Overlays</h3>
+                        <label className="block space-y-1 text-xs">
+                          <span>Overlay</span>
+                          <select aria-label="Overlay" value={selectedOverlayId} onChange={(event) => setSelectedOverlayId(event.target.value)} className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs">
+                            {overlays.length === 0 && <option value="">No overlays</option>}
+                            {overlays.map((overlay) => (
+                              <option key={overlay.id} value={overlay.id}>
+                                {overlay.name}{overlay.id === activeOverlayId ? " • on stream" : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        {(() => {
+                          const overlay = overlays.find((item) => item.id === selectedOverlayId)
+                          if (!overlay) return null
+                          return (
+                            <>
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img src={overlay.rendered_url} alt={`${overlay.name} overlay`} className="w-full rounded border bg-[repeating-conic-gradient(#8884_0_25%,transparent_0_50%)] bg-[length:16px_16px]" />
+                              <p className="text-xs text-muted-foreground">Frame: {overlay.frame_name ?? "None"}</p>
+                              <Button
+                                type="button"
+                                size="sm"
+                                className="w-full"
+                                disabled={overlaySaving}
+                                onClick={() => void setStreamOverlay(overlay.id === activeOverlayId ? null : overlay.id)}
+                              >
+                                {overlay.id === activeOverlayId ? "Hide on stream" : "Use on stream"}
+                              </Button>
+                            </>
+                          )
+                        })()}
+                      </section>
+                      <details className="rounded-md border">
+                        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">New overlay</summary>
+                        <form className="space-y-2 px-3 pb-3" onSubmit={(event) => { event.preventDefault(); void createOverlay() }}>
+                          <label className="block space-y-1 text-xs">
+                            <span>Name</span>
+                            <Input aria-label="Overlay name" maxLength={80} value={overlayName} onChange={(event) => setOverlayName(event.target.value)} />
+                          </label>
+                          {renderOverlayFileField("admin-overlay-base-file", "Background", overlayBaseUrl, setOverlayBaseUrl, overlayBaseFile, setOverlayBaseFile, ".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp")}
+                          <label className="block space-y-1 text-xs">
+                            <span>Frame</span>
+                            <select aria-label="Overlay frame" value={overlayFrameId} onChange={(event) => setOverlayFrameId(event.target.value)} className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs">
+                              <option value="">None</option>
+                              {overlayFrames.map((frame) => (
+                                <option key={frame.id} value={frame.id}>{frame.name}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <Button type="submit" size="sm" className="w-full" disabled={overlaySaving}>
+                            {overlaySaving ? "Saving..." : "Create overlay"}
+                          </Button>
+                        </form>
+                      </details>
+                      <details className="rounded-md border">
+                        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Frames</summary>
+                        <section className="space-y-2 px-3 pb-3">
+                        <label className="block space-y-1 text-xs">
+                          <span>Frame</span>
+                          <select aria-label="Frame" value={selectedFrameId} onChange={(event) => setSelectedFrameId(event.target.value)} className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs">
+                            {overlayFrames.length === 0 && <option value="">No frames</option>}
+                            {overlayFrames.map((frame) => (
+                              <option key={frame.id} value={frame.id}>{frame.name}</option>
+                            ))}
+                          </select>
+                        </label>
+                        {(() => {
+                          const frame = overlayFrames.find((item) => item.id === selectedFrameId)
+                          if (!frame) return null
+                          return (
+                            <>
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img src={frame.url} alt={`${frame.name} frame`} className="w-full rounded border bg-[repeating-conic-gradient(#8884_0_25%,transparent_0_50%)] bg-[length:16px_16px]" />
+                              <p className="text-xs text-muted-foreground">Used by {frame.used_by} {frame.used_by === 1 ? "overlay" : "overlays"}</p>
+                            </>
+                          )
+                        })()}
+                        </section>
+                      </details>
+                      <details className="rounded-md border">
+                        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">New frame</summary>
+                        <form className="space-y-2 px-3 pb-3" onSubmit={(event) => { event.preventDefault(); void createFrame() }}>
+                          <label className="block space-y-1 text-xs">
+                            <span>Name</span>
+                            <Input aria-label="Frame name" maxLength={80} value={frameName} onChange={(event) => setFrameName(event.target.value)} />
+                          </label>
+                          {renderOverlayFileField("admin-overlay-frame-file", "Picture", frameUrl, setFrameUrl, frameFile, setFrameFile, ".png,image/png")}
+                          <Button type="submit" size="sm" className="w-full" disabled={overlaySaving}>
+                            {overlaySaving ? "Saving..." : "Add frame"}
+                          </Button>
+                        </form>
+                      </details>
+                      <section className="space-y-2 rounded-md border p-3">
+                        <h3 className="text-sm font-semibold">Manage existing overlay elements</h3>
+                        <label className="block space-y-1 text-xs">
+                          <span>Type</span>
+                          <select
+                            aria-label="Overlay element type"
+                            value={overlayManageKind}
+                            onChange={(event) => {
+                              setOverlayManageKind(event.target.value as "overlay" | "frame")
+                              setOverlayEditing(null)
+                              setOverlayManageError("")
+                            }}
+                            className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                          >
+                            <option value="overlay">Overlay</option>
+                            <option value="frame">Frame</option>
+                          </select>
+                        </label>
+                        <form
+                          className="flex items-end gap-2"
+                          onSubmit={(event) => {
+                            event.preventDefault()
+                            const lookup = overlayManageLookup.trim().toLocaleLowerCase()
+                            const items: { id: string; name: string }[] = overlayManageKind === "overlay" ? overlays : overlayFrames
+                            const match = items.find((item) => item.name.trim().toLocaleLowerCase() === lookup)
+                            setOverlayEditing(match ? { kind: overlayManageKind, id: match.id } : null)
+                            setOverlayEditName(match?.name ?? "")
+                            setOverlayManageError(match ? "" : `No ${overlayManageKind} found with that name.`)
+                          }}
+                        >
+                          <label className="min-w-0 flex-1 space-y-1 text-xs">
+                            <span>Find {overlayManageKind} by name</span>
+                            <Input
+                              aria-label={`Find ${overlayManageKind} by name`}
+                              value={overlayManageLookup}
+                              onChange={(event) => {
+                                setOverlayManageLookup(event.target.value)
+                                setOverlayEditing(null)
+                              }}
+                            />
+                          </label>
+                          <Button type="submit">Load</Button>
+                        </form>
+                        {(() => {
+                          if (!overlayEditing) return null
+                          const kind = overlayEditing.kind
+                          const item = kind === "overlay"
+                            ? overlays.find((entry) => entry.id === overlayEditing.id)
+                            : overlayFrames.find((entry) => entry.id === overlayEditing.id)
+                          if (!item) return null
+                          const preview = "rendered_url" in item ? item.rendered_url : item.url
+                          const inUse = "used_by" in item && item.used_by > 0
+                          return (
+                            <div className="space-y-2">
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img src={preview} alt="" className="w-full rounded border bg-[repeating-conic-gradient(#8884_0_25%,transparent_0_50%)] bg-[length:16px_16px]" />
+                              <label className="block space-y-1 text-xs">
+                                <span>Name</span>
+                                <Input aria-label="Name" maxLength={80} value={overlayEditName} onChange={(event) => setOverlayEditName(event.target.value)} />
+                              </label>
+                              <div className="grid grid-cols-2 gap-2 pt-2">
+                                <Button type="button" variant="outline" className="w-full" disabled={overlaySaving} onClick={() => void renameOverlayItem(kind, item.id, item.name)}>
+                                  Save changes
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="destructive"
+                                  className="w-full"
+                                  disabled={overlaySaving || inUse}
+                                  onClick={() => void (kind === "overlay" ? deleteOverlay(item.id) : deleteFrame(item.id))}
+                                >
+                                  Remove
+                                </Button>
+                              </div>
+                            </div>
+                          )
+                        })()}
+                        {overlayManageError && <p role="alert" className="text-sm text-destructive">{overlayManageError}</p>}
+                      </section>
+                      {overlayError && <p role="alert" className="text-xs text-destructive">{overlayError}</p>}
+                      {overlayNotice && <p role="status" className="text-xs text-muted-foreground">{overlayNotice}</p>}
                     </TabsContent>
                   )}
                   {permission("admin_console") && (

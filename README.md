@@ -29,8 +29,9 @@ Current version: `2.0.0-alpha.1`.
 - **Send Your Chaos.** Points are spent on stream actions: Face Memes and Image
   Memes with custom text, text-to-speech in several languages, soundboard
   sounds, running memes that move across the screen, jumpscares, camera effects
-  (turning the camera off, rotating, flipping, resizing, colour filters) and
-  showing or hiding videos in OBS.
+  (turning the camera off, rotating, flipping, resizing, colour filters),
+  microphone effects (voice presets, a manual pitch shift, turning the
+  microphone off and on) and showing or hiding videos in OBS.
 - **Point Shop.** Sounds, emojis, running memes and visual themes can be bought
   permanently. Viewers can also add their own sound or emoji to the site for a
   fee, optionally as an exclusive item.
@@ -51,12 +52,14 @@ Current version: `2.0.0-alpha.1`.
 
 **For the streamer and staff**
 
-- An admin panel for pricing, assets, themes, badges, OBS settings, videos,
-  camera filters, jumpscares, the clicker, achievements, polls and users.
+- An admin panel for pricing, assets, themes, badges, OBS settings, stream
+  overlays, videos, camera and microphone filters, jumpscares, the clicker,
+  achievements, polls and users.
 - Ranks with different permissions (Admin, Moderator, VIP Moderator, VIP and
   User), timeouts, point adjustments and account recovery.
 - Browser-source pages for OBS that display memes, TTS, sounds, running memes,
-  jumpscares and the chat on stream.
+  jumpscares, the chat and the stream overlay on stream. Overlays are rendered
+  by the site from a background picture and a reusable frame.
 - A stream on/off switch that controls point awards, available from the admin
   panel or from an external trigger such as a Stream Deck.
 

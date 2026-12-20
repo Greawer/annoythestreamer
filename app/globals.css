@@ -428,7 +428,9 @@ html:has([data-archive-page]) {
 html:has([data-running-meme-overlay]),
 body:has([data-running-meme-overlay]),
 html:has([data-jumpscare-overlay]),
-body:has([data-jumpscare-overlay]) {
+body:has([data-jumpscare-overlay]),
+html:has([data-stream-overlay]),
+body:has([data-stream-overlay]) {
   background-color: transparent !important;
   background-image: none !important;
 }

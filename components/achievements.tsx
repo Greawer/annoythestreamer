@@ -1,11 +1,11 @@
 "use client"
 
 import type React from "react"
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useId, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { LucideIcon } from "lucide-react"
 import {
-  Archive, Aperture, Egg, AtSign, Award, Ban, BarChart3, Coins, Flame, Ghost, Gift, ExternalLink, Film, Footprints, Image as ImageGlyph,
+  Archive, Aperture, Camera, CircleDot, Egg, AtSign, Award, Ban, BarChart3, Coins, Flame, Ghost, Gift, ExternalLink, Film, Footprints, Image as ImageGlyph,
   MessageSquare, Mic, MousePointerClick, Palette, Shield, Smile, Star, Trophy, Tv, Users, Volume2,
 } from "lucide-react"
 import { formatPoints } from "@/lib/utils"
@@ -42,7 +42,7 @@ export const TIER_LABELS: Record<AchievementDefinition["tier"], string> = {
 }
 
 const LUCIDE_GLYPHS: Record<string, LucideIcon> = {
-  archive: Archive, aperture: Aperture, egg: Egg, "at-sign": AtSign, award: Award, ban: Ban, "bar-chart-3": BarChart3,
+  archive: Archive, aperture: Aperture, camera: Camera, "circle-dot": CircleDot, egg: Egg, "at-sign": AtSign, award: Award, ban: Ban, "bar-chart-3": BarChart3,
   coins: Coins, flame: Flame, ghost: Ghost, gift: Gift,
   "external-link": ExternalLink, film: Film, footprints: Footprints, image: ImageGlyph,
   "message-square": MessageSquare, mic: Mic, "mouse-pointer-click": MousePointerClick, palette: Palette,
@@ -68,7 +68,9 @@ export function AchievementIcon({
   achievement, size = 40, locked = false,
 }: { achievement: Pick<AchievementDefinition, "id" | "tier" | "glyph" | "number">; size?: number; locked?: boolean }) {
   const t = TIERS[achievement.tier] ?? TIERS.common
-  const id = `ach-${achievement.id}`
+  // useId keeps gradient ids unique when the same achievement is drawn twice
+  // (grid + unlock popup); duplicate ids make browsers paint from a hidden copy.
+  const id = `ach-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}-${achievement.id}`
   const num = achievement.number
   const glyphSize = num ? 24 : 28
   const g = num ? 21 : 24

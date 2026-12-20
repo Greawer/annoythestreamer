@@ -36,6 +36,7 @@ SERVER_KINDS = {
     'archive_download',
     'jumpscare_sent',
     'admin_inspected',
+    'error_received',
 }
 ALL_KINDS = set(CLIENT_KINDS) | SERVER_KINDS
 _ASSET_ID = re.compile(r'^[A-Za-z0-9_-]{1,64}$')

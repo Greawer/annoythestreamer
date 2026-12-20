@@ -37,6 +37,8 @@ from client import (
     colobsfilterpresets,
     colobsjumpscarepresets,
     colactivityevents,
+    colstreamoverlays,
+    colstreamoverlayframes,
     colstreamsessions,
     coluserachievements,
     colachievementtiers,
@@ -55,6 +57,9 @@ from obs_control import (
     get_camera_filter_state,
     find_video_items_by_slug,
     list_camera_items,
+    list_mic_inputs,
+    get_mic_state,
+    set_mic_effect,
     set_scene_item_enabled,
     set_scene_item_state,
     set_camera_filter,
@@ -111,6 +116,7 @@ from collections import deque
 from mutagen import File as MutagenFile
 from werkzeug.datastructures import FileStorage
 from PIL import Image, UnidentifiedImageError
+from stream_overlay import normalize_png, render_overlay
 import warnings
 
 logging.basicConfig(level=logging.WARNING)
@@ -182,6 +188,22 @@ DEFAULT_THEMES = (
 )
 ASSET_PRICE_UNCHANGED = object()
 POINT_PRICING_ID = 'point_pricing'
+# Microphone voice presets: names of filters the streamer keeps (disabled) on
+# the configured OBS microphone source; a purchase enables one of them.
+MIC_EFFECT_PRESETS = ('Deep', 'Demon', 'Chipmunk', 'Helium', 'Broken mic')
+MIC_DEFAULT_PRESET = 'Default'  # every preset (and Manual) off
+MIC_MANUAL_FILTER = 'Manual'  # pitch filter the site creates for manual purchases
+MIC_SEMITONE_RANGE = (-12, 12)
+MIC_DURATION_KINDS = ('filter', 'off')
+
+
+def mic_preset_filters(enabled_name=None):
+    return {name: name == enabled_name for name in (*MIC_EFFECT_PRESETS, MIC_MANUAL_FILTER)}
+
+
+MIC_REWARD_TYPES = {'mic_filter': 'filter', 'mic_filter_custom': 'filter', 'mic_off': 'off', 'mic_on': 'on'}
+MIC_PRICE_KEYS = {'mic_filter': 'mic_filter_preset', 'mic_filter_custom': 'mic_filter_custom',
+                  'mic_off': 'mic_power', 'mic_on': 'mic_power'}
 OBS_DURATION_CATEGORIES = {
     'resize': 'zoom',
     'flip_horizontal': 'flip',
@@ -248,8 +270,15 @@ DEFAULT_POINT_PRICING = {
             'video_hide': 100,
             'video_show_all': 100,
             'video_hide_all': 100,
+            'mic_filter_preset': 1000,
+            'mic_filter_custom': 1500,
+            'mic_power': 5000,
         },
         'duration_seconds': 60,
+        'mic_effect_durations': {
+            'filter': 60,
+            'off': 60,
+        },
         'camera_effect_durations': {
             'zoom': 60,
             'flip': 60,
@@ -293,6 +322,9 @@ SOUNDDIR = os.path.join(PUBLIC_DIR, 'sounds', 'soundboard')
 EMOJIDIR = os.path.join(PUBLIC_DIR, 'img', 'emoji')
 BADGEDIR = os.path.join(PUBLIC_DIR, 'img', 'badges')
 RUNNING_MEME_DIR = os.path.join(PUBLIC_DIR, 'img', 'run')
+OVERLAY_DIR = os.path.join(PUBLIC_DIR, 'img', 'overlay')  # frames (-no-bg) and rendered overlays
+OVERLAY_BASE_DIR = os.path.join(OVERLAY_DIR, 'base')  # uploaded background pictures
+MAX_OVERLAY_UPLOAD_BYTES = 25 * 1024 * 1024
 onlineusers = set()  # GLOBAL FIXED
 socket_users = {}  # sid -> {'user_id': str, 'username': str}, verified at connect
 jumpscare_overlay_clients = set()
@@ -1314,6 +1346,16 @@ def validate_point_pricing(value):
                 ),
             )
         obs_rewards.setdefault('jumpscare_use_items', {})
+        obs_rewards.setdefault(
+            'mic_effect_durations',
+            dict(DEFAULT_POINT_PRICING['obs_rewards']['mic_effect_durations']),
+        )
+        for legacy_field in ('mic_filter', 'mic_off'):
+            obs_rewards['prices'].pop(legacy_field, None)
+        for field in ('mic_filter_preset', 'mic_filter_custom', 'mic_power'):
+            obs_rewards['prices'].setdefault(
+                field, DEFAULT_POINT_PRICING['obs_rewards']['prices'][field],
+            )
         for axis in ('x', 'y'):
             obs_rewards.setdefault(
                 f'minimum_{axis}_ratio',
@@ -1339,6 +1381,9 @@ def validate_point_pricing(value):
         'video_hide',
         'video_show_all',
         'video_hide_all',
+        'mic_filter_preset',
+        'mic_filter_custom',
+        'mic_power',
     )
     if (
         not isinstance(obs_rewards, dict)
@@ -1346,6 +1391,7 @@ def validate_point_pricing(value):
             'prices',
             'duration_seconds',
             'camera_effect_durations',
+            'mic_effect_durations',
             'minimum_x_ratio',
             'maximum_x_ratio',
             'minimum_y_ratio',
@@ -1378,6 +1424,16 @@ def validate_point_pricing(value):
             or not (seconds == -1 or 1 <= seconds <= 86_400)
         ):
             raise ValueError(f'Camera {category} duration must be -1 or 1 to 86,400 seconds')
+    mic_durations = obs_rewards['mic_effect_durations']
+    if not isinstance(mic_durations, dict) or set(mic_durations) != set(MIC_DURATION_KINDS):
+        raise ValueError('Microphone effect durations are invalid')
+    for category, seconds in mic_durations.items():
+        if (
+            isinstance(seconds, bool)
+            or not isinstance(seconds, int)
+            or not (seconds == -1 or 1 <= seconds <= 86_400)
+        ):
+            raise ValueError(f'Microphone {category} duration must be -1 or 1 to 86,400 seconds')
     ratios = {}
     for axis in ('x', 'y'):
         minimum_ratio = obs_rewards[f'minimum_{axis}_ratio']
@@ -1424,6 +1480,7 @@ def validate_point_pricing(value):
             'prices': normalized_obs_prices,
             'duration_seconds': duration,
             'camera_effect_durations': durations,
+            'mic_effect_durations': mic_durations,
             **ratios,
             'jumpscare_hold_seconds': jumpscare_hold_seconds,
             'jumpscare_fade_seconds': jumpscare_fade_seconds,
@@ -3040,6 +3097,26 @@ def list_shop_assets(account):
     ]
     assets['obs_videos'] = obs_videos
     assets['obs_filter_presets'] = obs_filter_presets
+    mic_ready = obs_mic_source() is not None
+    assets['obs_mic'] = {
+        'presets': [MIC_DEFAULT_PRESET, *MIC_EFFECT_PRESETS],
+        'semitone_range': list(MIC_SEMITONE_RANGE),
+        'rewards': [
+            {
+                'id': reward_type,
+                'price': obs_prices[MIC_PRICE_KEYS[reward_type]],
+                'duration_seconds': (
+                    obs_pricing['mic_effect_durations'][kind] if kind in MIC_DURATION_KINDS else None
+                ),
+                'status': (
+                    'available'
+                    if mic_ready and obs_prices[MIC_PRICE_KEYS[reward_type]] >= 0
+                    else 'unavailable'
+                ),
+            }
+            for reward_type, kind in MIC_REWARD_TYPES.items()
+        ],
+    }
     assets['jumpscare_presets'] = [
         {
             **preset,
@@ -6412,6 +6489,310 @@ def restore_expired_obs_camera_filter(force=False):
         release_obs_effect_lock(owner)
 
 
+def overlay_slug(name):
+    slug = re.sub(r'[^a-z0-9]+', '-', name.casefold()).strip('-')[:60]
+    return slug or 'overlay'
+
+
+def serialize_overlay(overlay, frame_names=None):
+    version = int(overlay.get('rendered_at', overlay.get('created_at')).timestamp())
+    frame_id = overlay.get('frame_id')
+    return {
+        'id': str(overlay['_id']),
+        'name': overlay['name'],
+        'frame_id': str(frame_id) if frame_id else None,
+        'frame_name': (frame_names or {}).get(frame_id),
+        'base_url': f"/img/overlay/base/{overlay['base_file']}",
+        'rendered_url': f"/img/overlay/{overlay['rendered_file']}?v={version}",
+    }
+
+
+def serialize_overlay_frame(frame, used_by=0):
+    return {
+        'id': str(frame['_id']),
+        'name': frame['name'],
+        'url': f"/img/overlay/{frame['file']}",
+        'used_by': used_by,
+    }
+
+
+def _free_overlay_key(name, filename):
+    base = overlay_slug(name)
+    key, suffix = base, 2
+    while os.path.exists(os.path.join(OVERLAY_DIR, filename(key))):
+        key, suffix = f'{base}-{suffix}', suffix + 1
+    return key
+
+
+def _write_new_files(targets):
+    written = []
+    try:
+        for path, data in targets:
+            with open(path, 'xb') as handle:
+                handle.write(data)
+            written.append(path)
+    except Exception:
+        _remove_files(written)
+        raise
+    return written
+
+
+def _remove_files(paths):
+    for path in paths:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.exception('Could not remove overlay file %s', path)
+
+
+def claim_legacy_memes(user):
+    """Link old-site Face/Image Memes (username only, no account id) to a new account."""
+    username = user.get('username')
+    if not isinstance(username, str) or not username or not isinstance(user.get('_id'), ObjectId):
+        return 0
+    claimed = 0
+    for collection in (colimagememe, colfacememe):
+        try:
+            claimed += collection.update_many(
+                {'user': username, 'user_id': {'$exists': False}},
+                {'$set': {'user_id': user['_id']}},
+            ).modified_count
+        except PyMongoError:
+            logger.exception('Could not link old memes to new account %s', user['_id'])
+    return claimed
+
+
+def obs_mic_source():
+    settings = colsettings.find_one({'_id': 'obs_rewards'})
+    source = settings.get('mic_source') if isinstance(settings, dict) else None
+    return source if isinstance(source, str) and source else None
+
+
+def _restore_mic_slot_locked(kind, slot):
+    source_name = slot.get('source_name')
+    if not isinstance(source_name, str) or not source_name:
+        raise OBSRequestError('Stored microphone effect source is invalid')
+    if kind == 'filter':
+        set_mic_effect(source_name, filters=mic_preset_filters())
+    else:
+        baseline = slot.get('baseline_muted')
+        set_mic_effect(source_name, muted=baseline if isinstance(baseline, bool) else False)
+    colsettings.update_one({'_id': 'obs_rewards'}, {'$unset': {f'active_mic_{kind}': ''}})
+    colobsrewardjobs.update_one(
+        {
+            '_id': slot.get('job_id'),
+            'action_type': 'obs_mic_effect',
+            'execution_state': {'$in': ['applied', 'uncertain']},
+        },
+        {'$set': {'execution_state': 'expired', 'restored_at': datetime.now(timezone.utc)}},
+    )
+
+
+def process_obs_mic_effect_job(job_id, socketio=None):
+    owner = acquire_obs_effect_lock()
+    if not owner:
+        return 'pending'
+    job = None
+    kind = None
+    try:
+        job = colobsrewardjobs.find_one_and_update(
+            {'_id': job_id, 'action_type': 'obs_mic_effect', 'execution_state': 'pending'},
+            {'$set': {'execution_state': 'processing', 'claimed_at': datetime.now(timezone.utc)}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not job:
+            current = colobsrewardjobs.find_one({'_id': job_id})
+            return current.get('execution_state', 'unknown') if current else 'missing'
+        reward = job.get('reward') or {}
+        kind = MIC_REWARD_TYPES.get(reward.get('type'))
+        source_name = job.get('source_name')
+        if kind is None or source_name != obs_mic_source():
+            raise OBSRequestError('The OBS microphone changed before the effect ran')
+        custom = reward.get('type') == 'mic_filter_custom'
+        preset = MIC_MANUAL_FILTER if custom else reward.get('preset_name') if kind == 'filter' else None
+        if kind == 'filter' and not custom and preset not in (*MIC_EFFECT_PRESETS, MIC_DEFAULT_PRESET):
+            raise OBSRequestError('Stored microphone preset is invalid')
+        semitones = reward.get('semitones') if custom else None
+        if custom and (
+            isinstance(semitones, bool)
+            or not isinstance(semitones, int)
+            or not MIC_SEMITONE_RANGE[0] <= semitones <= MIC_SEMITONE_RANGE[1]
+        ):
+            raise OBSRequestError('Stored microphone pitch is invalid')
+        duration_seconds = job.get('duration_seconds')
+        if (
+            isinstance(duration_seconds, bool)
+            or not isinstance(duration_seconds, int)
+            or not (duration_seconds == -1 or 1 <= duration_seconds <= 86_400)
+        ):
+            raise OBSRequestError('Stored microphone effect duration is invalid')
+
+        now = datetime.now(timezone.utc)
+        state = colsettings.find_one({'_id': 'obs_rewards'}) or {}
+        if kind == 'on':
+            off_slot = state.get('active_mic_off')
+            if isinstance(off_slot, dict):
+                colobsrewardjobs.update_one(
+                    {
+                        '_id': off_slot.get('job_id'),
+                        'action_type': 'obs_mic_effect',
+                        'execution_state': {'$in': ['applied', 'uncertain']},
+                    },
+                    {'$set': {'execution_state': 'expired', 'restored_at': now}},
+                )
+            colsettings.update_one({'_id': 'obs_rewards'}, {'$unset': {'active_mic_off': ''}})
+            set_mic_effect(source_name, muted=False)
+            colobsrewardjobs.update_one(
+                {'_id': job['_id'], 'execution_state': 'processing'},
+                {'$set': {'execution_state': 'applied', 'applied_at': now, 'done': True}},
+            )
+            return 'applied'
+        previous = state.get(f'active_mic_{kind}')
+        baseline_muted = None
+        if isinstance(previous, dict) and previous.get('job_id') != job['_id']:
+            # A new purchase replaces the active effect of the same kind.
+            if kind == 'off' and previous.get('source_name') == source_name:
+                baseline_muted = previous.get('baseline_muted')
+            colobsrewardjobs.update_one(
+                {
+                    '_id': previous.get('job_id'),
+                    'action_type': 'obs_mic_effect',
+                    'execution_state': {'$in': ['applied', 'uncertain']},
+                },
+                {'$set': {'execution_state': 'expired', 'restored_at': now}},
+            )
+        if kind == 'off' and not isinstance(baseline_muted, bool):
+            baseline_muted = get_mic_state(source_name)['muted']
+        if kind == 'off':
+            filter_slot = state.get('active_mic_filter')
+            if isinstance(filter_slot, dict) and obs_effect_is_active(filter_slot, now):
+                colobsrewardjobs.update_one({'_id': job['_id']}, {'$set': {'with_effect': True}})
+        if kind == 'filter' and preset == MIC_DEFAULT_PRESET:
+            colsettings.update_one({'_id': 'obs_rewards'}, {'$unset': {'active_mic_filter': ''}})
+            set_mic_effect(source_name, filters=mic_preset_filters())
+            colobsrewardjobs.update_one(
+                {'_id': job['_id'], 'execution_state': 'processing'},
+                {'$set': {'execution_state': 'applied', 'applied_at': now, 'done': True}},
+            )
+            return 'applied'
+        expires_at = None if duration_seconds == -1 else now + timedelta(seconds=duration_seconds)
+        colsettings.update_one(
+            {'_id': 'obs_rewards'},
+            {'$set': {f'active_mic_{kind}': {
+                'job_id': job['_id'],
+                'source_name': source_name,
+                'preset_name': preset,
+                'expires_at': expires_at,
+                'no_time_limit': duration_seconds == -1,
+                'baseline_muted': baseline_muted,
+            }}},
+            upsert=True,
+        )
+        if kind == 'filter':
+            set_mic_effect(source_name, filters=mic_preset_filters(preset), manual_semitones=semitones)
+        else:
+            set_mic_effect(source_name, muted=True)
+        colobsrewardjobs.update_one(
+            {'_id': job['_id'], 'execution_state': 'processing'},
+            {'$set': {
+                'execution_state': 'applied',
+                'applied_at': now,
+                'expires_at': expires_at,
+                'done': True,
+            }},
+        )
+        return 'applied'
+    except Exception:
+        if job and kind:
+            try:
+                state = colsettings.find_one({'_id': 'obs_rewards'}) or {}
+                slot = state.get(f'active_mic_{kind}')
+                if isinstance(slot, dict) and slot.get('job_id') == job.get('_id'):
+                    _restore_mic_slot_locked(kind, slot)
+            except Exception:
+                logger.exception('Could not immediately restore the microphone for job %s', str(job_id))
+        colobsrewardjobs.update_one(
+            {'_id': job_id, 'execution_state': 'processing'},
+            {'$set': {
+                'execution_state': 'uncertain',
+                'refund_status': 'pending',
+                'outcome': 'OBS may have received this microphone effect; it will not be replayed automatically.',
+                'updated_at': datetime.now(timezone.utc),
+                'done': True,
+            }},
+        )
+        uncertain_job = colobsrewardjobs.find_one({'_id': job_id}) or job
+        if uncertain_job:
+            refund_uncertain_obs_reward(uncertain_job, socketio)
+        logger.exception('OBS microphone effect outcome is uncertain for job %s', str(job_id))
+        return 'uncertain'
+    finally:
+        release_obs_effect_lock(owner)
+
+
+def restore_expired_obs_mic_effects():
+    state = colsettings.find_one({'_id': 'obs_rewards'}) or {}
+    now = datetime.now(timezone.utc)
+    due = [
+        kind for kind in MIC_DURATION_KINDS
+        if isinstance(state.get(f'active_mic_{kind}'), dict)
+        and not obs_effect_is_active(state[f'active_mic_{kind}'], now)
+    ]
+    if not due:
+        return True
+    owner = acquire_obs_effect_lock()
+    if not owner:
+        return False
+    try:
+        state = colsettings.find_one({'_id': 'obs_rewards'}) or {}
+        for kind in due:
+            slot = state.get(f'active_mic_{kind}')
+            if isinstance(slot, dict) and not obs_effect_is_active(slot, datetime.now(timezone.utc)):
+                _restore_mic_slot_locked(kind, slot)
+        return True
+    except Exception:
+        logger.exception('Could not restore the OBS microphone')
+        return False
+    finally:
+        release_obs_effect_lock(owner)
+
+
+def _reset_obs_mic_effects_locked(source_name):
+    state = colsettings.find_one({'_id': 'obs_rewards'}) or {}
+    off_slot = state.get('active_mic_off')
+    filter_slot = state.get('active_mic_filter')
+    if isinstance(off_slot, dict):
+        _restore_mic_slot_locked('off', off_slot)
+    if isinstance(filter_slot, dict):
+        _restore_mic_slot_locked('filter', filter_slot)
+    # Also turns off preset filters left enabled by any earlier failure.
+    set_mic_effect(source_name, filters=mic_preset_filters())
+
+
+def reset_obs_mic_effects():
+    owner = acquire_obs_effect_lock()
+    if not owner:
+        return 'busy'
+    try:
+        if colobsrewardjobs.find_one({
+            'action_type': 'obs_mic_effect',
+            'execution_state': {'$in': ['pending', 'processing']},
+        }):
+            return 'busy'
+        source_name = obs_mic_source()
+        if source_name is None:
+            raise OBSRequestError('No OBS microphone is configured')
+        _reset_obs_mic_effects_locked(source_name)
+        return 'ok'
+    except Exception:
+        logger.exception('Could not reset OBS microphone effects')
+        return 'error'
+    finally:
+        release_obs_effect_lock(owner)
+
+
 def process_obs_jumpscare_job(job_id, socketio=None):
     job = colobsrewardjobs.find_one_and_update(
         {
@@ -6736,9 +7117,12 @@ def start_obs_reward_worker(socketio: SocketIO):
                         process_obs_reward_job(job['_id'], socketio)
                     elif job.get('action_type') == 'obs_camera_filter':
                         process_obs_camera_filter_job(job['_id'], socketio)
+                    elif job.get('action_type') == 'obs_mic_effect':
+                        process_obs_mic_effect_job(job['_id'], socketio)
                 cleanup_expired_jumpscare_photos()
                 restore_expired_obs_effects()
                 restore_expired_obs_camera_filter()
+                restore_expired_obs_mic_effects()
             except Exception:
                 logger.exception("OBS reward worker failed")
             socketio.sleep(1)
@@ -7580,6 +7964,25 @@ def registerroutes(app, socketio: SocketIO):
             break
 
     @app.after_request
+    def record_error_received(response):
+        if (
+            request.method in {'POST', 'PUT', 'PATCH', 'DELETE'}
+            and response.status_code in {400, 402, 403, 404, 409, 503}
+            and response.is_json
+        ):
+            try:
+                body = response.get_json(silent=True)
+                account = get_session_user() if isinstance(body, dict) and body.get('message') else None
+                if account and isinstance(account.get('_id'), ObjectId):
+                    record_activity(
+                        colactivityevents, account['_id'], 'error_received',
+                        request_id=f"error-received:{account['_id']}",
+                    )
+            except Exception:
+                logger.exception('Could not record an error for achievements')
+        return response
+
+    @app.after_request
     def prevent_archive_cache(response):
         if request.environ.get('ats.private_archive') or request.path.startswith('/archive/'):
             response.headers['Cache-Control'] = 'private, no-store'
@@ -7643,6 +8046,36 @@ def registerroutes(app, socketio: SocketIO):
             }), 503
         return jsonify(result), status
 
+    def archive_credits(kind, names):
+        """Map archive filenames to the username that sent the meme (None if unknown)."""
+        archive_kind = 'normalmeme' if kind == 'imagememe' else 'facememe_face'
+        collection = colimagememe if kind == 'imagememe' else colfacememe
+        sources = {
+            record['filename']: record.get('source_action_id')
+            for record in colmemearchives.find(
+                {'kind': archive_kind, 'filename': {'$in': list(names)}},
+                {'filename': 1, 'source_action_id': 1},
+            )
+        }
+        actions = {
+            action['_id']: action
+            for action in collection.find(
+                {'_id': {'$in': [source for source in sources.values() if source is not None]}},
+                {'user': 1, 'user_id': 1},
+            )
+        }
+        user_ids = {action['user_id'] for action in actions.values() if isinstance(action.get('user_id'), ObjectId)}
+        usernames = {
+            user['_id']: user.get('username')
+            for user in colusers.find({'_id': {'$in': list(user_ids)}}, {'username': 1})
+        }
+        credits = {}
+        for name in names:
+            action = actions.get(sources.get(name)) or {}
+            username = usernames.get(action.get('user_id')) or action.get('user')
+            credits[name] = username if isinstance(username, str) and username else None
+        return credits
+
     @app.route('/archive/<kind>/files')
     @require_login
     def list_archive_files(kind):
@@ -7659,7 +8092,12 @@ def registerroutes(app, socketio: SocketIO):
         visitor = get_session_user()
         if visitor:
             record_activity(colactivityevents, visitor['_id'], 'archive_visit', kind)
-        response = jsonify({'files': names})
+        try:
+            credits = archive_credits(kind, names)
+        except PyMongoError:
+            logger.exception('Could not load %s archive credits', kind)
+            credits = {}
+        response = jsonify({'files': names, 'credits': credits})
         response.headers['Cache-Control'] = 'private, no-store'
         return response
 
@@ -8554,6 +8992,7 @@ def registerroutes(app, socketio: SocketIO):
                 user.get('points', 0),
                 user.get('points', 0),
             )
+            claim_legacy_memes(user)
         return jsonify(complete_authentication(user))
 
     @app.route('/auth/password-reset', methods=['POST'])
@@ -9020,6 +9459,316 @@ def registerroutes(app, socketio: SocketIO):
             return jsonify({'message': 'Camera filter preset could not be saved'}), 503
         emit_chat_activity(socketio, f'Updated camera filter preset: {name}.')
         return jsonify({'preset': {'name': name, 'settings': settings}})
+
+    @app.route('/stream-overlay/active', methods=['GET'])
+    def stream_overlay_active():
+        settings = colsettings.find_one({'_id': 'stream_overlay'}) or {}
+        overlay = colstreamoverlays.find_one({'_id': settings.get('active_id')}) if settings.get('active_id') else None
+        response = jsonify({'overlay': serialize_overlay(overlay) if overlay else None})
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @app.route('/admin/overlay-frames', methods=['POST'])
+    @require_login
+    def admin_overlay_frames():
+        if not get_admin_user('admin_console'):
+            return jsonify({'message': 'Admin login required'}), 403
+        if request.content_length and request.content_length > MAX_OVERLAY_UPLOAD_BYTES + 1024 * 1024:
+            return jsonify({'message': 'Frames must be no larger than 25 MB'}), 413
+        name = (request.form.get('name') or '').strip()
+        if not name or len(name) > 80:
+            return jsonify({'message': 'Enter a frame name of up to 80 characters'}), 400
+        if colstreamoverlayframes.find_one({'name': name}):
+            return jsonify({'message': 'A frame with this name already exists'}), 409
+        upload = request.files.get('file')
+        source_url = (request.form.get('source_url') or '').strip()
+        if bool(upload) == bool(source_url):
+            return jsonify({'message': 'Choose a file or enter a URL, not both'}), 400
+        try:
+            if source_url:
+                upload = fetch_admin_asset_url(source_url, 'image', MAX_OVERLAY_UPLOAD_BYTES)
+            data = normalize_png(upload.read(MAX_OVERLAY_UPLOAD_BYTES + 1))
+        except ValueError as error:
+            return jsonify({'message': str(error) if source_url else 'The frame could not be read; upload a PNG file'}), 400
+        except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+            return jsonify({'message': 'The frame could not be read; upload a PNG file'}), 400
+        key = _free_overlay_key(name, lambda key: f'{key}-no-bg.png')
+        document = {'name': name, 'file': f'{key}-no-bg.png', 'created_at': datetime.now(timezone.utc)}
+        try:
+            written = _write_new_files([(os.path.join(OVERLAY_DIR, document['file']), data)])
+            try:
+                colstreamoverlayframes.insert_one(document)
+            except Exception:
+                _remove_files(written)
+                raise
+        except Exception:
+            logger.exception('Could not save an overlay frame')
+            return jsonify({'message': 'The frame could not be saved'}), 503
+        emit_chat_activity(socketio, f'Added overlay frame: {name}.')
+        return jsonify({'frame': serialize_overlay_frame(document)})
+
+    def _rename_overlay_item(collection, item_id, label):
+        if not get_admin_user('admin_console'):
+            return jsonify({'message': 'Admin login required'}), 403
+        item = collection.find_one({'_id': ObjectId(item_id)}) if ObjectId.is_valid(item_id) else None
+        if not item:
+            return jsonify({'message': f'{label.capitalize()} not found'}), 404
+        data = request.get_json(silent=True)
+        name = (data.get('name') if isinstance(data, dict) else '') or ''
+        name = name.strip() if isinstance(name, str) else ''
+        if not name or len(name) > 80:
+            return jsonify({'message': f'Enter a {label} name of up to 80 characters'}), 400
+        if collection.find_one({'name': name, '_id': {'$ne': item['_id']}}):
+            return jsonify({'message': f'A {label} with this name already exists'}), 409
+        changes = {'name': name}
+        moves = []
+        if label == 'frame':
+            current_key = item['file'][:-len('-no-bg.png')]
+            if overlay_slug(name) != current_key:
+                key = _free_overlay_key(name, lambda key: f'{key}-no-bg.png')
+                changes['file'] = f'{key}-no-bg.png'
+                moves = [(os.path.join(OVERLAY_DIR, item['file']), os.path.join(OVERLAY_DIR, changes['file']))]
+        elif overlay_slug(name) != item['key']:
+            key = _free_overlay_key(name, lambda key: f'{key}.png')
+            while os.path.exists(os.path.join(OVERLAY_BASE_DIR, f'{key}.png')):
+                key = _free_overlay_key(f'{key}-2', lambda key: f'{key}.png')
+            changes.update({'key': key, 'base_file': f'{key}.png', 'rendered_file': f'{key}.png',
+                            'rendered_at': datetime.now(timezone.utc)})
+            moves = [(os.path.join(OVERLAY_BASE_DIR, item['base_file']), os.path.join(OVERLAY_BASE_DIR, changes['base_file'])),
+                     (os.path.join(OVERLAY_DIR, item['rendered_file']), os.path.join(OVERLAY_DIR, changes['rendered_file']))]
+        done = []
+        try:
+            for old, new in moves:
+                os.rename(old, new)
+                done.append((old, new))
+            collection.update_one({'_id': item['_id']}, {'$set': changes})
+        except Exception:
+            for old, new in reversed(done):
+                try:
+                    os.rename(new, old)
+                except OSError:
+                    logger.exception('Could not undo overlay file rename %s', new)
+            logger.exception('Could not rename %s', label)
+            return jsonify({'message': f'The {label} could not be renamed'}), 503
+        emit_chat_activity(socketio, f"Renamed {label}: {item['name']} to {name}.")
+        return jsonify({'id': item_id, 'name': name})
+
+    @app.route('/admin/overlay-frames/<frame_id>', methods=['PATCH'])
+    @require_login
+    def admin_overlay_frame_rename(frame_id):
+        return _rename_overlay_item(colstreamoverlayframes, frame_id, 'frame')
+
+    @app.route('/admin/overlays/<overlay_id>/name', methods=['PATCH'])
+    @require_login
+    def admin_overlay_rename(overlay_id):
+        return _rename_overlay_item(colstreamoverlays, overlay_id, 'overlay')
+
+    @app.route('/admin/overlay-frames/<frame_id>', methods=['DELETE'])
+    @require_login
+    def admin_overlay_frame_delete(frame_id):
+        if not get_admin_user('admin_console'):
+            return jsonify({'message': 'Admin login required'}), 403
+        frame = colstreamoverlayframes.find_one({'_id': ObjectId(frame_id)}) if ObjectId.is_valid(frame_id) else None
+        if not frame:
+            return jsonify({'message': 'Frame not found'}), 404
+        users = [o['name'] for o in colstreamoverlays.find({'frame_id': frame['_id']}, {'name': 1})]
+        if users:
+            return jsonify({'message': f"The frame is used by: {', '.join(sorted(users))}"}), 409
+        colstreamoverlayframes.delete_one({'_id': frame['_id']})
+        _remove_files([os.path.join(OVERLAY_DIR, frame['file'])])
+        emit_chat_activity(socketio, f"Removed overlay frame: {frame['name']}.")
+        return jsonify({'status': 'ok'})
+
+    @app.route('/admin/overlays', methods=['GET', 'POST'])
+    @require_login
+    def admin_overlays():
+        if not get_admin_user('admin_console'):
+            return jsonify({'message': 'Admin login required'}), 403
+        if request.method == 'GET':
+            overlays = list(colstreamoverlays.find().sort('name', 1))
+            frames = list(colstreamoverlayframes.find().sort('name', 1))
+            names = {frame['_id']: frame['name'] for frame in frames}
+            settings = colsettings.find_one({'_id': 'stream_overlay'}) or {}
+            return jsonify({
+                'overlays': [serialize_overlay(o, names) for o in overlays],
+                'frames': [
+                    serialize_overlay_frame(f, sum(1 for o in overlays if o.get('frame_id') == f['_id']))
+                    for f in frames
+                ],
+                'active_id': str(settings['active_id']) if settings.get('active_id') else None,
+            })
+
+        if request.content_length and request.content_length > MAX_OVERLAY_UPLOAD_BYTES + 1024 * 1024:
+            return jsonify({'message': 'Pictures must be no larger than 25 MB'}), 413
+        name = (request.form.get('name') or '').strip()
+        if not name or len(name) > 80:
+            return jsonify({'message': 'Enter an overlay name of up to 80 characters'}), 400
+        if colstreamoverlays.find_one({'name': name}):
+            return jsonify({'message': 'An overlay with this name already exists'}), 409
+        base_upload = request.files.get('base')
+        source_url = (request.form.get('source_url') or '').strip()
+        if bool(base_upload) == bool(source_url):
+            return jsonify({'message': 'Choose a file or enter a URL, not both'}), 400
+        frame = None
+        frame_id = (request.form.get('frame_id') or '').strip()
+        if frame_id:
+            frame = colstreamoverlayframes.find_one({'_id': ObjectId(frame_id)}) if ObjectId.is_valid(frame_id) else None
+            if not frame:
+                return jsonify({'message': 'The frame no longer exists'}), 404
+        try:
+            if source_url:
+                base_upload = fetch_admin_asset_url(source_url, 'image', MAX_OVERLAY_UPLOAD_BYTES)
+            base_bytes = normalize_png(base_upload.read(MAX_OVERLAY_UPLOAD_BYTES + 1))
+            frame_bytes = None
+            if frame:
+                with open(os.path.join(OVERLAY_DIR, frame['file']), 'rb') as handle:
+                    frame_bytes = handle.read()
+            rendered = render_overlay(base_bytes, frame_bytes)
+        except ValueError as error:
+            if source_url:
+                return jsonify({'message': str(error)}), 400
+            logger.exception('Could not render a stream overlay')
+            return jsonify({'message': 'The picture could not be read; upload a PNG, JPG or WebP file'}), 400
+        except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+            logger.exception('Could not render a stream overlay')
+            return jsonify({'message': 'The picture could not be read; upload a PNG, JPG or WebP file'}), 400
+
+        key = _free_overlay_key(name, lambda key: f'{key}.png')
+        while os.path.exists(os.path.join(OVERLAY_BASE_DIR, f'{key}.png')):
+            key = _free_overlay_key(f'{key}-2', lambda key: f'{key}.png')
+        now = datetime.now(timezone.utc)
+        document = {
+            'name': name, 'key': key, 'base_file': f'{key}.png', 'rendered_file': f'{key}.png',
+            'frame_id': frame['_id'] if frame else None, 'created_at': now, 'rendered_at': now,
+        }
+        try:
+            os.makedirs(OVERLAY_BASE_DIR, exist_ok=True)
+            written = _write_new_files([
+                (os.path.join(OVERLAY_BASE_DIR, document['base_file']), base_bytes),
+                (os.path.join(OVERLAY_DIR, document['rendered_file']), rendered),
+            ])
+            try:
+                colstreamoverlays.insert_one(document)
+            except Exception:
+                _remove_files(written)
+                raise
+        except Exception:
+            logger.exception('Could not save a stream overlay')
+            return jsonify({'message': 'The overlay could not be saved'}), 503
+        emit_chat_activity(socketio, f'Added overlay: {name}.')
+        return jsonify({'overlay': serialize_overlay(document, {frame['_id']: frame['name']} if frame else {})})
+
+    @app.route('/admin/overlays/active', methods=['PUT'])
+    @require_login
+    def admin_overlay_active():
+        if not get_admin_user('admin_console'):
+            return jsonify({'message': 'Admin login required'}), 403
+        data = request.get_json(silent=True)
+        overlay_id = data.get('id') if isinstance(data, dict) else None
+        if overlay_id is None:
+            colsettings.update_one({'_id': 'stream_overlay'}, {'$set': {'active_id': None}}, upsert=True)
+            return jsonify({'active_id': None})
+        if not isinstance(overlay_id, str) or not ObjectId.is_valid(overlay_id):
+            return jsonify({'message': 'Choose an overlay'}), 400
+        overlay = colstreamoverlays.find_one({'_id': ObjectId(overlay_id)})
+        if not overlay:
+            return jsonify({'message': 'The overlay no longer exists'}), 404
+        colsettings.update_one(
+            {'_id': 'stream_overlay'}, {'$set': {'active_id': ObjectId(overlay_id)}}, upsert=True,
+        )
+        return jsonify({'active_id': overlay_id})
+
+    @app.route('/admin/overlays/<overlay_id>', methods=['DELETE'])
+    @require_login
+    def admin_overlay_delete(overlay_id):
+        if not get_admin_user('admin_console'):
+            return jsonify({'message': 'Admin login required'}), 403
+        if not ObjectId.is_valid(overlay_id):
+            return jsonify({'message': 'Overlay not found'}), 404
+        overlay = colstreamoverlays.find_one({'_id': ObjectId(overlay_id)})
+        if not overlay:
+            return jsonify({'message': 'Overlay not found'}), 404
+        colstreamoverlays.delete_one({'_id': overlay['_id']})
+        colsettings.update_one(
+            {'_id': 'stream_overlay', 'active_id': overlay['_id']}, {'$set': {'active_id': None}},
+        )
+        _remove_files([os.path.join(OVERLAY_BASE_DIR, overlay['base_file']),
+                       os.path.join(OVERLAY_DIR, overlay['rendered_file'])])
+        emit_chat_activity(socketio, f"Removed overlay: {overlay['name']}.")
+        return jsonify({'status': 'ok'})
+
+    @app.route('/admin/obs/mic-target', methods=['GET', 'PUT'])
+    @require_login
+    def admin_obs_mic_target():
+        if not get_admin_user('admin_console'):
+            return jsonify({'message': 'Admin login required'}), 403
+        if request.method == 'GET':
+            try:
+                sources = list_mic_inputs()
+            except (OBSConfigurationError, OBSConnectionError, OBSRequestError):
+                logger.exception('Could not read OBS microphone sources')
+                return jsonify({
+                    'message': 'OBS microphone sources could not be loaded',
+                    'source_name': obs_mic_source(),
+                }), 503
+            return jsonify({'sources': sources, 'source_name': obs_mic_source()})
+
+        data = request.get_json(silent=True)
+        source_name = data.get('source_name') if isinstance(data, dict) else None
+        if not isinstance(source_name, str) or not source_name or len(source_name) > 256:
+            return jsonify({'message': 'Select a valid OBS microphone source'}), 400
+        try:
+            available = {item['source_name'] for item in list_mic_inputs()}
+        except (OBSConfigurationError, OBSConnectionError, OBSRequestError):
+            logger.exception('Could not verify the selected OBS microphone')
+            return jsonify({'message': 'OBS microphone sources could not be verified'}), 503
+        if source_name not in available:
+            return jsonify({'message': 'The selected OBS microphone is no longer available'}), 404
+        owner = acquire_obs_effect_lock()
+        if not owner:
+            return jsonify({'message': 'A reward is being processed. Try again.'}), 409
+        try:
+            old_source = obs_mic_source()
+            if old_source == source_name:
+                return jsonify({'source_name': source_name})
+            if colobsrewardjobs.find_one({'action_type': 'obs_mic_effect', 'execution_state': 'processing'}):
+                return jsonify({'message': 'A microphone reward is being processed. Try again.'}), 409
+            if old_source is not None:
+                _reset_obs_mic_effects_locked(old_source)
+            now = datetime.now(timezone.utc)
+            colobsrewardjobs.update_many(
+                {'action_type': 'obs_mic_effect', 'execution_state': 'pending'},
+                {'$set': {
+                    'execution_state': 'uncertain',
+                    'refund_status': 'pending',
+                    'outcome': 'The microphone changed before this reward ran; it will not be replayed.',
+                    'updated_at': now,
+                    'done': True,
+                }},
+            )
+            colsettings.update_one(
+                {'_id': 'obs_rewards'},
+                {'$set': {'mic_source': source_name, 'updated_at': now}},
+                upsert=True,
+            )
+        except Exception:
+            logger.exception('Could not reset the old OBS microphone and select the new one')
+            return jsonify({'message': 'The microphone could not be changed'}), 503
+        finally:
+            release_obs_effect_lock(owner)
+        return jsonify({'source_name': source_name})
+
+    @app.route('/admin/obs/mic/reset', methods=['POST'])
+    @require_login
+    def admin_reset_obs_mic():
+        if not get_admin_user('admin_console'):
+            return jsonify({'message': 'Admin login required'}), 403
+        result = reset_obs_mic_effects()
+        if result == 'busy':
+            return jsonify({'message': 'Wait for microphone rewards to finish before resetting'}), 409
+        if result != 'ok':
+            return jsonify({'message': 'OBS microphone effects could not be reset'}), 503
+        return jsonify({'status': 'ok'})
 
     @app.route('/admin/obs/filter/reset', methods=['POST'])
     @require_login
@@ -13503,6 +14252,209 @@ def registerroutes(app, socketio: SocketIO):
             }), 503
 
         return finish_job(job, result)
+
+    @app.route('/shop/obs/mic-state', methods=['GET'])
+    @require_login
+    def shop_obs_mic_state():
+        source_name = obs_mic_source()
+        if source_name is None:
+            return jsonify({'message': 'No OBS microphone is configured'}), 404
+        try:
+            muted = get_mic_state(source_name)['muted']
+        except (OBSConfigurationError, OBSConnectionError, OBSRequestError):
+            logger.exception('Could not read the configured OBS microphone state')
+            return jsonify({'message': 'OBS microphone state could not be loaded'}), 503
+        return jsonify({'muted': muted})
+
+    @app.route('/shop/obs/mic', methods=['POST'])
+    @require_login
+    def shop_obs_mic():
+        account = get_session_user()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'status': 'error', 'message': 'Request body must be an object'}), 400
+        request_id = normalize_request_id(data.get('request_id'))
+        reward_type = data.get('type')
+        if not request_id or reward_type not in MIC_REWARD_TYPES:
+            return jsonify({'status': 'error', 'message': 'Choose a valid microphone reward'}), 400
+        allowed_fields = {'request_id', 'type', 'expected_price'}
+        if reward_type == 'mic_filter':
+            allowed_fields.add('preset_name')
+        elif reward_type == 'mic_filter_custom':
+            allowed_fields.add('semitones')
+        if set(data) - allowed_fields:
+            return jsonify({'status': 'error', 'message': 'Unexpected microphone reward option'}), 400
+        reward = {'type': reward_type}
+        if reward_type == 'mic_filter':
+            preset_name = data.get('preset_name')
+            if preset_name not in (MIC_DEFAULT_PRESET, *MIC_EFFECT_PRESETS):
+                return jsonify({'status': 'error', 'message': 'Choose a microphone filter'}), 400
+            reward['preset_name'] = preset_name
+        elif reward_type == 'mic_filter_custom':
+            semitones = data.get('semitones')
+            if (
+                isinstance(semitones, bool)
+                or not isinstance(semitones, int)
+                or not MIC_SEMITONE_RANGE[0] <= semitones <= MIC_SEMITONE_RANGE[1]
+            ):
+                return jsonify({
+                    'status': 'error',
+                    'message': 'Choose a pitch from -12 to 12 semitones',
+                }), 400
+            reward['semitones'] = semitones
+        kind = MIC_REWARD_TYPES[reward_type]
+        try:
+            pricing = load_point_pricing()['obs_rewards']
+        except ValueError as error:
+            logger.error('OBS reward pricing is invalid: %s', error)
+            return jsonify({'status': 'error', 'message': 'OBS rewards are not configured correctly'}), 503
+        profile = role_permissions(account)
+        capabilities = profile.get('capabilities', {}) if profile else {}
+        price = apply_send_your_chaos_price(pricing['prices'][MIC_PRICE_KEYS[reward_type]], capabilities)
+        expected_price = data.get('expected_price')
+        if isinstance(expected_price, bool) or not isinstance(expected_price, int):
+            return jsonify({'status': 'error', 'message': 'A valid expected price is required'}), 400
+        if price == -1:
+            return jsonify({
+                'status': 'error',
+                'code': 'action_unavailable',
+                'message': 'This microphone reward is currently unavailable.',
+            }), 403
+        if expected_price != price:
+            return jsonify({
+                'status': 'error',
+                'code': 'price_changed',
+                'message': 'The reward price changed. Refresh Annoy the Streamer and try again.',
+            }), 409
+
+        success_message = {
+            'off': 'Microphone turned off.', 'on': 'Microphone turned on.',
+        }.get(kind, 'Microphone filter applied.')
+        existing_job = colobsrewardjobs.find_one({'user_id': account['_id'], 'request_id': request_id})
+        if existing_job:
+            if existing_job.get('action_type') != 'obs_mic_effect' or existing_job.get('reward') != reward:
+                return jsonify({
+                    'status': 'error',
+                    'code': 'request_id_conflict',
+                    'message': 'This request ID belongs to a different OBS reward.',
+                }), 409
+            document = {
+                key: existing_job[key]
+                for key in ('action_type', 'reward', 'source_name', 'duration_seconds')
+                if key in existing_job
+            }
+            document['timestamp'] = datetime.now(timezone.utc)
+            result, status = accept_paid_action(
+                colobsrewardjobs, account, request_id, document, socketio,
+                point_cost_override=price,
+            )
+            if status != 200:
+                return jsonify(result), status
+            job = colobsrewardjobs.find_one({'_id': existing_job['_id']}) or existing_job
+            return jsonify(finish_obs_media_action(
+                job, result, account, socketio, process_obs_mic_effect_job, success_message,
+            ))
+
+        source_name = obs_mic_source()
+        if source_name is None:
+            return jsonify({
+                'status': 'error',
+                'code': 'action_unavailable',
+                'message': 'Microphone rewards are not available yet.',
+            }), 503
+        if not restore_expired_obs_mic_effects():
+            return jsonify({
+                'status': 'error',
+                'code': 'obs_unavailable',
+                'message': 'The previous microphone effect could not be reset. No points were charged.',
+            }), 503
+        if colobsrewardjobs.find_one({
+            'action_type': 'obs_mic_effect',
+            'execution_state': {'$in': ['pending', 'processing']},
+        }):
+            return jsonify({
+                'status': 'error',
+                'code': 'mic_effect_busy',
+                'message': 'A microphone purchase is already being processed.',
+            }), 409
+        try:
+            mic_state = get_mic_state(source_name)
+        except OBSRequestError:
+            logger.exception('Could not verify the configured OBS microphone for a reward')
+            return jsonify({
+                'status': 'error',
+                'code': 'obs_configuration',
+                'message': 'The configured OBS microphone is unavailable. No points were charged.',
+            }), 503
+        except (OBSConfigurationError, OBSConnectionError):
+            logger.exception('Could not verify the configured OBS microphone for a reward')
+            return jsonify({
+                'status': 'error',
+                'code': 'obs_unavailable',
+                'message': 'OBS is currently unavailable. No points were charged.',
+            }), 503
+
+        if kind in {'off', 'on'} and mic_state['muted'] == (kind == 'off'):
+            return jsonify({
+                'status': 'error',
+                'code': 'mic_state_changed',
+                'muted': mic_state['muted'],
+                'message': f"The microphone is already {'off' if mic_state['muted'] else 'on'}. No points were charged.",
+            }), 409
+        if (
+            reward_type == 'mic_filter'
+            and reward['preset_name'] != MIC_DEFAULT_PRESET
+            and reward['preset_name'] not in mic_state['filters']
+        ):
+            return jsonify({
+                'status': 'error',
+                'code': 'obs_configuration',
+                'message': 'This microphone filter is not set up in OBS. No points were charged.',
+            }), 503
+        document = {
+            'action_type': 'obs_mic_effect',
+            'reward': reward,
+            'source_name': source_name,
+            'duration_seconds': pricing['mic_effect_durations'][kind],
+            'execution_state': 'pending',
+            'timestamp': datetime.now(timezone.utc),
+        }
+        owner = acquire_obs_effect_lock()
+        if not owner:
+            return jsonify({
+                'status': 'error',
+                'message': 'An OBS reward is being processed. No points were charged.',
+            }), 409
+        try:
+            if obs_mic_source() != source_name:
+                return jsonify({
+                    'status': 'error',
+                    'message': 'The OBS microphone changed. Please retry. No points were charged.',
+                }), 409
+            result, status = accept_paid_action(
+                colobsrewardjobs, account, request_id, document, socketio,
+                point_cost_override=price,
+            )
+        except Exception:
+            logger.exception('Could not accept OBS microphone reward for account %s', account.get('_id'))
+            return jsonify({
+                'status': 'error',
+                'message': 'Microphone reward purchase could not be confirmed. Retry the same request.',
+            }), 503
+        finally:
+            release_obs_effect_lock(owner)
+        if status != 200:
+            return jsonify(result), status
+        job = colobsrewardjobs.find_one({'user_id': account['_id'], 'request_id': request_id})
+        if not job:
+            logger.error('Accepted OBS microphone reward could not be loaded for request %s', request_id)
+            return jsonify({
+                'status': 'error',
+                'message': 'Microphone reward was accepted but its status could not be loaded.',
+            }), 503
+        return jsonify(finish_obs_media_action(
+            job, result, account, socketio, process_obs_mic_effect_job, success_message,
+        ))
 
     @app.route('/shop/obs/jumpscare', methods=['POST'])
     @require_login

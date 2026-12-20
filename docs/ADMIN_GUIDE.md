@@ -74,6 +74,7 @@ matching your canvas (1920 × 1080 is typical).
 | `/runningmeme` | Running memes moving across the screen |
 | `/jumpscarememe` | Jumpscares |
 | `/chatcapture` | The chat, styled for the stream |
+| `/stream-overlay` | The stream overlay selected under Admin → Overlay |
 
 Enable **Control audio via OBS** on the sources that play sound so their volume
 can be mixed. The overlay pages do not need a login.
@@ -95,6 +96,66 @@ OBS. Allow audio playback for the site in the browser if nothing is heard.
 
 Camera effects (turn off, rotate, flip, resize, filter) affect the selected
 source in every scene that uses it.
+
+### Microphone
+
+Viewers choose **Device → Microphone** on the OBS tab, then a **Microphone
+action**:
+
+- **Effect → Preset**: Deep, Demon, Chipmunk, Helium, Broken mic, or
+  **Default** (turns every voice filter off; Noise Gate and Noise Suppression
+  stay on).
+- **Effect → Manual**: any pitch from −12 (low) to +12 (high) semitones. The site
+  keeps its own Pitch Shift filter named `Manual` on the source for this and
+  creates it on first use.
+- **Turn on/off**: mutes or unmutes the microphone. Viewers can only turn it off
+  while it is on and on while it is off.
+
+1. Install the free **Pitch Shift** plugin by ChiwaBots for OBS; the pitch
+   presets need it. Broken mic uses the built-in Noise Gate.
+2. Use an **Audio Input Capture** source for the microphone and add one
+   disabled filter per preset, named exactly `Deep`, `Demon`, `Chipmunk`,
+   `Helium` and `Broken mic` (Pitch Shift −5, −10, +7, +12 semitones; Broken
+   mic is a Noise Gate with open −30 dB, close −31 dB, 1 ms times). A purchase
+   enables one of them; tune them in OBS whenever you like. A preset whose
+   filter is missing cannot be bought.
+3. In the admin panel, open **OBS** and select the source under
+   **Microphone source**.
+
+A new filter purchase replaces the active filter. Turning the microphone off
+restores the original mute state when it expires; turning it on ends an active
+turn-off early.
+
+### Stream overlay
+
+Add a **Browser Source** in OBS pointing at `/stream-overlay`, sized 1920×1080. It
+shows the overlay selected under **Admin → Overlay** and switches within a few
+seconds when you pick another one. One source replaces all separate overlay
+images in OBS.
+
+**Admin → Overlay** has these sections:
+
+- **Overlays**: pick an overlay to preview it and see its frame. **Use on
+  stream** shows it; on the overlay already shown the same button reads **Hide
+  on stream**.
+- **New overlay**: a name, a background (file or HTTPS URL) and a frame, or
+  **None**.
+- **Frames** (collapsed): preview a frame and see how many overlays use it.
+- **New frame**: a name and a PNG (file or HTTPS URL). A frame is uploaded once
+  and can be used by any number of overlays.
+- **Manage existing overlay elements**: choose **Overlay** or **Frame**, find it
+  by name and **Load** it to rename or remove it. Renaming also renames its
+  files. A frame cannot be removed while an overlay uses it; removing an overlay
+  keeps its frame.
+
+When an overlay is created, the background is scaled to cover the frame, the
+frame is drawn on top, and every transparent area enclosed by the frame (the
+camera, game and meme boxes) is cut out. The transparent area around the frame
+keeps the background. Without a frame the picture is shown as it is. Uploads are
+limited to 25 MB.
+
+Adding, renaming and removing overlays and frames is announced in the chat log;
+switching the overlay on stream is not.
 
 ### Videos
 
@@ -216,8 +277,16 @@ owned badge next to their name in the chat.
 
 Select the **camera source** used for camera effects and set how long each kind
 of effect lasts (zoom/resize, flip, rotation, camera off, filter), in seconds.
-`-1` means the effect stays until it is reset. The reset button restores the
-camera's original position, size and the `Default` colour filter.
+`-1` means the effect stays until it is reset. Under **Effects**, **Reset
+camera effects** restores the camera's original position, size and the
+`Default` colour filter.
+
+Select the **microphone source** the same way. **Microphone effect duration**
+sets how long a voice filter and Microphone off last. **Reset microphone
+effects** turns the preset filters off and unmutes the microphone if
+the site muted it. Prices are under **Pricing → OBS**, split into **Camera** and
+**Microphone** (filter preset, filter manual, turn on/off; 1000, 1500 and 5000
+by default).
 
 ### Filters
 

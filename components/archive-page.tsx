@@ -87,6 +87,7 @@ function EasterEgg({ loggedIn }: { loggedIn: boolean }) {
 export function ArchivePage({ kind }: { kind?: Kind }) {
   const [theme, setTheme] = useState<SiteTheme | null>(null)
   const [files, setFiles] = useState<string[]>([])
+  const [credits, setCredits] = useState<Record<string, string | null>>({})
   const [filesLoaded, setFilesLoaded] = useState(false)
   const [error, setError] = useState("")
   const [selected, setSelected] = useState<string | null>(null)
@@ -162,6 +163,7 @@ export function ArchivePage({ kind }: { kind?: Kind }) {
             throw new Error("The archive returned an invalid file list.")
           }
           setFiles(result.files)
+          setCredits(result.credits && typeof result.credits === "object" ? result.credits : {})
           setFilesLoaded(true)
         }
       } catch (reason) {
@@ -394,6 +396,7 @@ export function ArchivePage({ kind }: { kind?: Kind }) {
                   <button type="button" className="card-hover w-full overflow-hidden rounded-xl border bg-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label={`Open ${name}`} onClick={(event) => { lastTrigger.current = event.currentTarget; setSelected(name) }}>
                     <img src={`/api/archive/${kind}/thumbnail/${encodeURIComponent(name)}`} alt={name} loading="lazy" className="aspect-[4/3] w-full object-contain" />
                   </button>
+                  <p className="truncate px-1 pt-1 text-center text-xs text-muted-foreground">Credit: {credits[name] || "Unknown"}</p>
                   {canDelete && <button type="button" aria-label={`Clear ${name}`} title="Clear generated image and thumbnail" disabled={deleting !== null} onClick={() => void clearImage(name)} className="archive-delete absolute right-12 top-2 rounded-md bg-card p-2 shadow transition-colors hover:bg-primary hover:text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"><Eraser className="h-4 w-4" /></button>}
                   {canDelete && <button type="button" aria-label={`Delete ${name}`} title="Delete meme" disabled={deleting !== null} onClick={() => void deleteImage(name)} className="archive-delete absolute right-2 top-2 rounded-md bg-card p-2 text-destructive shadow transition-colors hover:bg-destructive hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"><Trash2 className="h-4 w-4" /></button>}
                 </div>
