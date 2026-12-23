@@ -136,3 +136,6 @@ env/
 !/public/img/overlay/base/
 /public/img/overlay/base/*
 !/public/img/overlay/base/.gitkeep
+
+# Private agent instructions
+/AGENTS.md
