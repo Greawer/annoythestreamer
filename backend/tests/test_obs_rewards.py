@@ -777,9 +777,20 @@ class OBSRewardRouteTests(unittest.TestCase):
                 'target': self.target,
             },
         }
+        job = self.make_job({'type': 'camera_filter'})
+
+        def accept(*_args, **_kwargs):
+            self.jobs.job = copy.deepcopy(job)
+            return {'status': 'ok', 'points': 900, 'charged': True}, 200
+
+        def process(_job_id, *_args):
+            self.jobs.job['execution_state'] = 'applied'
+            return 'applied'
+
         with (
             patch.object(routes, 'get_camera_filter_state') as get_filter_state,
-            patch.object(routes, 'accept_paid_action') as accept_action,
+            patch.object(routes, 'accept_paid_action', side_effect=accept) as accept_action,
+            patch.object(routes, 'process_obs_camera_filter_job', side_effect=process),
         ):
             response = self.client.post('/shop/obs/reward', json={
                 'type': 'camera_filter',
@@ -788,7 +799,8 @@ class OBSRewardRouteTests(unittest.TestCase):
                 'request_id': 'a92107f2-4c63-4e8e-9e90-0c1a8da42d0f',
             })
 
-        self.assertNotEqual(response.get_json().get('code'), 'camera_filter_active')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['execution_state'], 'applied')
         get_filter_state.assert_called_once()
         accept_action.assert_called_once()
 

@@ -689,7 +689,8 @@ class PaidActionRouteTests(unittest.TestCase):
             imagememe_files.normalize_imagememe_public_path(
                 'img/meme/normalmeme/normalmeme-template.avif'
             ),
-            'img/meme/imagememe/imagememe-template-placeholder.png',
+            # in two parts, so the Git filter does not turn it into the placeholder
+            'img/meme/imagememe/imagememe-' 'template.avif',
         )
 
     def test_form_uses_authenticated_username_not_submitted_username(self):

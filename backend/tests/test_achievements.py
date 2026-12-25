@@ -4,6 +4,7 @@ import sys
 import threading
 import unittest
 import uuid
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 
@@ -78,10 +79,16 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(got, expected)
 
     def test_upgraded_clicks_count_full_value(self):
-        self.db.point_transactions.insert_one({'user_id': self.uid, 'action_type': 'clicker_cashout', 'amount': 1000,
-                                               'manual_clicks': 100, 'click_power': 10})
+        # clicks are counted when they are made, not when they are cashed out
+        self.db.users.update_one({'_id': self.uid}, {'$set': {'clicker': {'recorded_clicks': 100, 'recorded_value': 1000}}})
         user = self.db.users.find_one({'_id': self.uid})
         self.assertEqual(self.engine.metric(user, 'clicker_manual_clicks'), 1000)
+
+    def test_an_admin_counts_as_vip(self):
+        user = self.db.users.find_one({'_id': self.uid})
+        self.assertEqual(self.engine.metric(user, 'vip_granted'), 0)
+        self.engine.is_admin = lambda u: True
+        self.assertEqual(self.engine.metric(user, 'vip_granted'), 1)
 
     def test_admin_self_mention_and_admin_ownership(self):
         self.engine.is_admin = lambda u: u.get('username') == 'u'
@@ -240,6 +247,17 @@ class EngineTests(unittest.TestCase):
         self.assertIn('chat_popout', c.get('/achievements/user/U').get_json()['unlocked'])
         self.assertEqual(c.put('/admin/achievements/chat_popout', json={'name': 'X'}).status_code, 403)
         current['admin'] = True
+        # an admin's own profile only counts when it is inspected, not when it is just shown
+        inspected = lambda: self.db.activity_events.count_documents({'user_id': self.uid, 'kind': 'admin_inspected'})
+        c.get('/achievements/user/U')
+        self.assertEqual(inspected(), 0)
+        c.get('/achievements/user/U?inspect=1')
+        self.assertEqual(inspected(), 1)
+        self.assertIn('progress', c.get('/achievements/user/U?inspect=1&details=1&refresh=1').get_json())
+        self.engine._closeness = (0, None)  # kept for a minute, but checked again below
+        self.assertEqual(inspected(), 1)
+        self.assertEqual(c.get('/achievements/pending').get_json()['pending'], ['chat_admin_inspect'])
+        c.post('/achievements/seen', json={'ids': ['chat_admin_inspect']})
         self.assertEqual(c.put('/admin/achievements/nope', json={'name': 'X'}).status_code, 404)
         self.assertEqual(c.put('/admin/achievements/chat_popout', json={'name': 'x' * 61}).status_code, 400)
         r = c.put('/admin/achievements/chat_popout', json={'name': '  Second   screen '}).get_json()
@@ -248,6 +266,43 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(r['achievement']['name'], 'Pop out the chat')
         listed = c.get('/admin/achievements').get_json()['achievements']
         self.assertEqual(next(i for i in listed if i['id'] == 'chat_popout')['unlocked_count'], 1)
+        # a test account keeps its achievements, but is not counted
+        count = lambda: next(i for i in c.get('/admin/achievements').get_json()['achievements'] if i['id'] == 'chat_popout')['unlocked_count']
+        other = self.db.users.insert_one({'username': 'other'}).inserted_id
+        self.db.user_achievements.insert_one({'user_id': other, 'achievement_id': 'chat_popout'})
+        self.assertEqual(count(), 2)
+        self.db.users.update_one({'_id': other}, {'$set': {'test_account': True}})
+        self.assertEqual(count(), 1)
+        self.db.users.update_one({'_id': other}, {'$unset': {'test_account': ''}})
+        self.assertEqual(count(), 2)
+        # actions in one stream count when they are sent, also for free
+        now = datetime.now(timezone.utc)
+        send = lambda collection, n, **fields: self.db[collection].insert_many(
+            [{'user_id': self.uid, 'timestamp': now, 'state': 'accepted', 'point_cost': 0, **fields} for _ in range(n)])
+        send('facememe', 4)
+        send('sound_actions', 5, action_type='soundmeme')
+        send('obs_reward_jobs', 3, execution_state='applied')
+        send('obs_reward_jobs', 2, execution_state='failed')
+        send('ttsmeme', 2, state='refunded')
+        send('ttsmeme', 6, timestamp=now - timedelta(days=3))
+        self.assertEqual(self.engine.metric(self.db.users.find_one({'_id': self.uid}), 'max_chaos_actions_in_one_stream'), 12)
+        # the achievements page
+        self.assertNotIn('progress', c.get('/achievements/user/u').get_json())
+        self.db.user_achievements.insert_one({'user_id': self.uid, 'achievement_id': 'points_earned_10k',
+                                              'unlocked_at': datetime.now(timezone.utc), 'reward_state': 'paid', 'notified_at': None})
+        self.db.point_transactions.insert_one({'user_id': self.uid, 'request_id': 'e', 'action_type': 'clicker_cashout',
+                                               'amount': 25000, 'balance_after': 25000, 'timestamp': datetime.now(timezone.utc)})
+        page = c.get('/achievements/user/u?details=1').get_json()
+        progress = page['progress']
+        self.assertEqual(progress['points_earned_100k'], {'value': 25000, 'target': 100000, 'unit': 'points'})
+        self.assertEqual(progress['points_earned_10k']['value'], 10000)  # unlocked ones are full
+        self.assertEqual(progress['stream_hours_5'], {'value': 0, 'target': 300, 'unit': 'minutes'})
+        self.assertEqual((progress['clicker_max']['value'], progress['archive_full']['target']), (0, 6))
+        self.assertGreater(progress['misc_completionist']['target'], 100)
+        for nothing_to_track in ('registered', 'misc_easter_egg', 'admin_granted', 'points_balance_2137', 'chat_first_message'):
+            self.assertNotIn(nothing_to_track, progress)
+        self.assertEqual(page['people']['chat_popout'], 2)
+        self.assertEqual(page['closeness']['points_earned_100k'], 0.125)  # 25% of one person, 0% of the other
         # full edit + validation
         self.assertEqual(c.put('/admin/achievements/chat_popout', json={'threshold': 'all'}).status_code, 400)
         self.assertEqual(c.put('/admin/achievements/chat_popout', json={'metric': 'nope'}).status_code, 400)

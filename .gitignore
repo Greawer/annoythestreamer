@@ -60,6 +60,12 @@ env/
 # Local reference material
 /public/reference/
 
+# Your own art and sounds instead of the placeholders
+/components/site-art.local.tsx
+
+# Links on the credits page
+/public/credits-links.json
+
 # Private local site icons
 /public/*icon*.png
 /app/icon.png
@@ -71,10 +77,14 @@ env/
 # Dedicated local media storage: ignore all filenames and nested contents.
 /public/img/badges/*
 !/public/img/badges/.gitkeep
+/public/img/casino/*
+!/public/img/casino/*-placeholder.png
 /public/img/clicker/*
 !/public/img/clicker/*-placeholder.png
 /public/img/emoji/*
 !/public/img/emoji/.gitkeep
+/public/img/garden/*
+!/public/img/garden/*-placeholder.png
 /public/img/jumpscare/*
 !/public/img/jumpscare/.gitkeep
 /public/img/obsfilter/*
@@ -121,6 +131,8 @@ env/
 /public/sounds/jumpscare/*
 !/public/sounds/jumpscare/.gitkeep
 !/public/sounds/jumpscare/jumpscare-placeholder.mp3
+/public/sounds/garden/*
+!/public/sounds/garden/garden-ping-placeholder.mp3
 /public/sounds/soundboard/*
 !/public/sounds/soundboard/.gitkeep
 /public/sounds/tts/*
@@ -139,3 +151,6 @@ env/
 
 # Private agent instructions
 /AGENTS.md
+
+# Syncthing
+.stfolder/

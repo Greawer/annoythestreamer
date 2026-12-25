@@ -2,12 +2,14 @@ import type React from "react"
 "use client"
 
 import { useCallback, useEffect, useRef, useState } from "react"
+import { GameInfo } from "@/components/game-info"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { siteArt } from "@/components/site-art"
 import { createRequestId, formatPoints } from "@/lib/utils"
 
-const HEAD_IMAGE = "/img/clicker/clicker-button-placeholder.png"
-const EXCLAMATION_IMAGE = "/img/clicker/clicker-cursor-placeholder.png"
+const HEAD_IMAGE = siteArt("clicker-button")
+const EXCLAMATION_IMAGE = siteArt("clicker-cursor")
 const MAX_VISIBLE_EXCLAMATIONS = 12
 const AUTO_TICK_MS = 200
 const AUTO_MAX_DELTA_MS = 5000
@@ -32,6 +34,9 @@ type ClickerConfig = {
 type ClickerState = {
   pool_manual: number
   pool_auto: number
+  pool_unrecorded: number
+  recorded_value: number
+  click_targets: number[]
   config: ClickerConfig
   streaming: boolean
   points: number
@@ -47,9 +52,10 @@ type ClickerState = {
 }
 
 type Inflight = { manual: number; auto: number; rid: string }
-type Pool = { manual: number; auto: number; inflight: Inflight | null }
+// unrecorded: head clicks not yet recorded for achievements (separate from the points pool)
+type Pool = { manual: number; auto: number; unrecorded: number; inflight: Inflight | null }
 
-const emptyPool: Pool = { manual: 0, auto: 0, inflight: null }
+const emptyPool: Pool = { manual: 0, auto: 0, unrecorded: 0, inflight: null }
 
 function readPool(key: string): Pool | null {
   try {
@@ -59,15 +65,20 @@ function readPool(key: string): Pool | null {
     const inflight = raw.inflight && typeof raw.inflight.rid === "string"
       ? { manual: count(raw.inflight.manual), auto: count(raw.inflight.auto), rid: raw.inflight.rid }
       : null
-    return { manual: count(raw.manual), auto: count(raw.auto), inflight }
+    return { manual: count(raw.manual), auto: count(raw.auto), unrecorded: count(raw.unrecorded), inflight }
   } catch {
     return null
   }
 }
 
-export function ClickerDrawer({ username, isStreaming }: { username: string; isStreaming: boolean }) {
+export function ClickerDrawer({ username, isStreaming, open, animate, onOpenChange }: {
+  username: string
+  isStreaming: boolean
+  open: boolean
+  animate: boolean
+  onOpenChange: (open: boolean) => void
+}) {
   const poolKey = `${POOL_KEY_PREFIX}${username}`
-  const [open, setOpen] = useState(false)
   const [state, setState] = useState<ClickerState | null>(null)
   const [pool, setPool] = useState<Pool>({ ...emptyPool })
   const [message, setMessage] = useState("")
@@ -116,11 +127,22 @@ export function ClickerDrawer({ username, isStreaming }: { username: string; isS
     poolRef.current = stored ?? { ...emptyPool }
     setPool(poolRef.current)
     void loadState().then((loaded) => {
-      if (!stored && loaded && (loaded.pool_manual || loaded.pool_auto)) {
-        updatePool((current) => ({ ...current, manual: loaded.pool_manual, auto: loaded.pool_auto }))
+      if (!stored && loaded && (loaded.pool_manual || loaded.pool_auto || loaded.pool_unrecorded)) {
+        updatePool((current) => ({
+          ...current,
+          manual: loaded.pool_manual,
+          auto: loaded.pool_auto,
+          unrecorded: loaded.pool_unrecorded ?? 0,
+        }))
       }
     })
   }, [poolKey, loadState, updatePool])
+
+  useEffect(() => {
+    if (open) void loadState()
+  }, [open, loadState])
+
+  useGameConfigChange("clicker", loadState)
 
   useEffect(() => {
     setState((current) => (current ? { ...current, streaming: isStreaming } : current))
@@ -155,6 +177,7 @@ export function ClickerDrawer({ username, isStreaming }: { username: string; isS
     try {
       if (!poolRef.current.inflight && (poolRef.current.manual || poolRef.current.auto)) {
         updatePool((current) => ({
+          ...current,
           manual: 0,
           auto: 0,
           inflight: { manual: current.manual, auto: current.auto, rid: createRequestId() },
@@ -181,13 +204,14 @@ export function ClickerDrawer({ username, isStreaming }: { username: string; isS
     const current = poolRef.current
     const manual = current.manual + (current.inflight?.manual ?? 0)
     const auto = current.auto + (current.inflight?.auto ?? 0)
-    const signature = `${poolKey}:${manual}:${auto}`
+    const unrecorded = current.unrecorded
+    const signature = `${poolKey}:${manual}:${auto}:${unrecorded}`
     if (signature === savedPoolRef.current) return
     savedPoolRef.current = signature
     void fetch("/api/clicker/pool", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ manual, auto }),
+      body: JSON.stringify({ manual, auto, unrecorded }),
       keepalive,
     }).catch(() => {
       savedPoolRef.current = ""
@@ -226,6 +250,29 @@ export function ClickerDrawer({ username, isStreaming }: { username: string; isS
     return () => window.clearInterval(timer)
   }, [owned, intervalMs, updatePool])
 
+  const recordingRef = useRef<{ clicks: number; rid: string } | null>(null)
+  const recordClicks = useCallback(async () => {
+    if (recordingRef.current || !poolRef.current.unrecorded) return
+    const batch = { clicks: poolRef.current.unrecorded, rid: createRequestId() }
+    recordingRef.current = batch
+    try {
+      const response = await fetch("/api/clicker/clicks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clicks: batch.clicks, request_id: batch.rid }),
+      })
+      const result = await response.json().catch(() => ({}))
+      if (response.ok) {
+        updatePool((current) => ({ ...current, unrecorded: Math.max(0, current.unrecorded - batch.clicks) }))
+        setState(result)
+      }
+    } catch {
+      // the clicks stay unrecorded and are sent with the next target or upgrade
+    } finally {
+      recordingRef.current = null
+    }
+  }, [updatePool])
+
   const headClick = (event: React.MouseEvent) => {
     if (!event.isTrusted || !streamingRef.current) return
     setPressed(true)
@@ -234,7 +281,13 @@ export function ClickerDrawer({ username, isStreaming }: { username: string; isS
     const now = performance.now()
     if (now - lastCountedRef.current < minInterval) return
     lastCountedRef.current = now
-    updatePool((current) => ({ ...current, manual: current.manual + 1 }))
+    updatePool((current) => ({ ...current, manual: current.manual + 1, unrecorded: current.unrecorded + 1 }))
+    const current = stateRef.current
+    const target = current?.click_targets?.[0]
+    if (current && target !== undefined) {
+      const needed = Math.ceil((target - current.recorded_value) / Math.max(1, current.click_power))
+      if (poolRef.current.unrecorded >= needed) void recordClicks()
+    }
   }
 
   const buy = async (item: "exclamation" | "speed" | "power") => {
@@ -243,16 +296,34 @@ export function ClickerDrawer({ username, isStreaming }: { username: string; isS
     setBusy(true)
     setMessage("")
     try {
+      // Pending clicks are worth the power they were clicked at: the server settles them with the upgrade.
+      if (item === "power" && poolRef.current.inflight) await sendInflight()
+      const settle = item === "power"
+        ? {
+            manual: poolRef.current.manual,
+            auto: poolRef.current.auto,
+            // a recording already on its way is not sent twice
+            unrecorded: Math.max(0, poolRef.current.unrecorded - (recordingRef.current?.clicks ?? 0)),
+          }
+        : { manual: 0, auto: 0, unrecorded: 0 }
       const response = await fetch("/api/clicker/purchase", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ item, request_id: createRequestId() }),
+        body: JSON.stringify({ item, request_id: createRequestId(), ...settle }),
       })
       const result = await response.json().catch(() => ({}))
-      if (response.ok) setState(result)
+      if (response.ok) {
+        updatePool((current) => ({
+          ...current,
+          manual: Math.max(0, current.manual - settle.manual),
+          auto: Math.max(0, current.auto - settle.auto),
+          unrecorded: Math.max(0, current.unrecorded - settle.unrecorded),
+        }))
+        setState(result)
+      }
       else setMessage(result.message || "Purchase failed")
-    } catch {
-      setMessage("Purchase failed")
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Purchase failed")
     } finally {
       busyRef.current = false
       setBusy(false)
@@ -273,34 +344,29 @@ export function ClickerDrawer({ username, isStreaming }: { username: string; isS
 
   return (
     <>
-      <button
-        type="button"
-        onClick={() => {
-          setOpen((value) => !value)
-          if (!open) void loadState()
-        }}
-        aria-expanded={open}
-        aria-controls="clicker-drawer"
-        className="fixed left-0 top-1/2 z-40 -translate-y-1/2 rounded-r-md border border-l-0 bg-card px-1.5 py-3 text-xs font-semibold text-foreground shadow-md transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        style={{ writingMode: "vertical-rl" }}
-      >
-        Clicker
-      </button>
       <aside
         id="clicker-drawer"
         aria-label="Clicker"
         aria-hidden={!open}
         inert={!open}
         onKeyDown={(event) => {
-          if (event.key === "Escape") setOpen(false)
+          if (event.key === "Escape") onOpenChange(false)
         }}
-        className={`fixed left-0 top-0 z-50 flex h-dvh w-[min(22rem,100vw)] flex-col gap-4 overflow-y-auto border-r bg-card p-4 shadow-xl transition-transform duration-200 ease-in-out motion-reduce:transition-none ${open ? "translate-x-0" : "-translate-x-full"}`}
+        className={`fixed left-0 top-0 z-50 flex h-[var(--app-dvh,100dvh)] w-[min(22rem,calc(100vw_-_2rem))] flex-col gap-4 overflow-y-auto border-r bg-card p-4 ${animate ? "transition-transform duration-200 ease-in-out motion-reduce:transition-none" : ""} ${open ? "translate-x-0 shadow-xl" : "-translate-x-full"}`}
       >
-        <div className="flex items-center justify-between">
+        <div className="relative z-30 flex items-center justify-between">
           <h2 className="text-base font-semibold">Clicker</h2>
-          <Button type="button" variant="ghost" size="sm" onClick={() => setOpen(false)} aria-label="Close clicker">
-            ✕
-          </Button>
+          <div className="flex items-center gap-1">
+            <GameInfo label="About the clicker">
+              <p>Click the head, earn points.</p>
+              <p>Earn points for clicking the head. By buying the clicking power upgrade your clicks are worth more.</p>
+              <p>Get passive income by buying exclamation points and speed it up by upgrading their speed.</p>
+              <p>Clicking speed is limited to discourage using autoclickers.</p>
+            </GameInfo>
+            <Button type="button" variant="ghost" size="sm" onClick={() => onOpenChange(false)} aria-label="Close clicker">
+              ✕
+            </Button>
+          </div>
         </div>
 
         <div className="flex flex-col items-center gap-2">
@@ -329,13 +395,17 @@ export function ClickerDrawer({ username, isStreaming }: { username: string; isS
               alt="Click"
               draggable={false}
               onClick={headClick}
-              onMouseMove={(event) => setCursor({ x: event.clientX, y: event.clientY })}
+              onMouseMove={(event) => {
+                // the page can be zoomed, and that applies to left and top again
+                const zoom = event.currentTarget.currentCSSZoom ?? 1
+                setCursor({ x: event.clientX / zoom, y: event.clientY / zoom })
+              }}
               onMouseLeave={() => setCursor(null)}
               className={`absolute bottom-0 left-1/2 w-40 -translate-x-1/2 transition-transform duration-75 ${state?.streaming ? "cursor-none" : "opacity-50 grayscale"} ${pressed ? "scale-95" : ""}`}
             />
           </div>
           <div className="text-center text-sm">
-            <div>{formatPoints(pending)}</div>
+            <div>{formatPoints(pending)}❖</div>
           </div>
           <Button type="button" disabled={busy || pending === 0} onClick={() => void cashOut()}>
             Cash out
@@ -353,10 +423,11 @@ export function ClickerDrawer({ username, isStreaming }: { username: string; isS
               <Button
                 type="button"
                 size="sm"
+                className="min-w-24 shrink-0 px-2"
                 disabled={busy || row.price === null || (state?.points ?? 0) < row.price}
                 onClick={() => void buy(row.item)}
               >
-                {row.price === null ? "Max" : formatPoints(row.price)}
+                {row.price === null ? "Max" : `${formatPoints(row.price)}❖`}
               </Button>
             </div>
           ))}
@@ -377,8 +448,10 @@ export function ClickerDrawer({ username, isStreaming }: { username: string; isS
   )
 }
 
-type ConfigField = { key: keyof ClickerConfig; label: string; step: string; scale?: number }
-type ConfigGroup = { title: string; fields: ConfigField[] }
+// `labelKey` is a text setting whose value is shown as the label, such as the name of a flower.
+type ConfigField = { key: string; label: string; step: string; scale?: number; toggle?: boolean; text?: boolean; labelKey?: string }
+/** `sections` are smaller groups inside this one, `rows` puts every field on its own row. */
+export type ConfigGroup = { title: string; fields: ConfigField[]; rows?: boolean; sections?: ConfigGroup[] }
 
 const SETTINGS_GROUPS: ConfigGroup[] = [
   {
@@ -438,26 +511,49 @@ const PRICING_GROUPS: ConfigGroup[] = [
   },
 ]
 
-function ClickerConfigForm({ groups, saveRef }: { groups: ConfigGroup[]; saveRef?: React.MutableRefObject<(() => Promise<void>) | null> }) {
-  const fields = groups.flatMap((group) => group.fields)
+// Settings form shared by the games; `name` is only used in messages.
+/** Runs when an admin changes the settings of this game. */
+export const GAME_CONFIG_EVENT = "ats-game-config"
+export function useGameConfigChange(game: string, onChange: () => void) {
+  useEffect(() => {
+    const changed = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === game) onChange()
+    }
+    window.addEventListener(GAME_CONFIG_EVENT, changed)
+    return () => window.removeEventListener(GAME_CONFIG_EVENT, changed)
+  }, [game, onChange])
+}
+
+export function GameConfigForm({ endpoint, name, groups, saveRef, collapsible }: {
+  endpoint: string
+  name: string
+  groups: ConfigGroup[]
+  saveRef?: React.MutableRefObject<(() => Promise<void>) | null>
+  collapsible?: boolean
+}) {
+  const fields = groups.flatMap((group) => [group, ...(group.sections ?? [])]).flatMap((group) => group.fields)
   const [draft, setDraft] = useState<Record<string, string> | null>(null)
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
   const [saving, setSaving] = useState(false)
 
-  const toDraft = (config: ClickerConfig) =>
-    Object.fromEntries(fields.map((field) => [field.key, String(config[field.key] / (field.scale ?? 1))]))
+  const toDraft = (config: Record<string, number | string>) => ({
+    ...Object.fromEntries(Object.entries(config).filter(([, value]) => typeof value === "string")) as Record<string, string>,
+    ...Object.fromEntries(fields.filter((field) => !field.text).map((field) => [field.key, String(Number(config[field.key]) / (field.scale ?? 1))])),
+  })
 
   useEffect(() => {
     let cancelled = false
     void (async () => {
       try {
-        const response = await fetch("/api/admin/clicker", { cache: "no-store" })
+        const response = await fetch(endpoint, { cache: "no-store" })
         const result = await response.json()
-        if (!response.ok) throw new Error(result.message || "Could not load clicker settings")
-        if (!cancelled) setDraft(toDraft(result.config))
+        if (!response.ok) throw new Error(result.message || `Could not load ${name} settings`)
+        if (!cancelled) {
+          setDraft(toDraft(result.config))
+        }
       } catch (loadError) {
-        if (!cancelled) setError(loadError instanceof Error ? loadError.message : "Could not load clicker settings")
+        if (!cancelled) setError(loadError instanceof Error ? loadError.message : `Could not load ${name} settings`)
       }
     })()
     return () => {
@@ -471,17 +567,18 @@ function ClickerConfigForm({ groups, saveRef }: { groups: ConfigGroup[]; saveRef
     {
       const body = Object.fromEntries(
         fields.map((field) => {
+          if (field.text) return [field.key, draft[field.key]]
           const value = Number(draft[field.key])
           return [field.key, field.scale ? Math.round(value * field.scale) : value]
         }),
       )
-      const response = await fetch("/api/admin/clicker", {
+      const response = await fetch(endpoint, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       })
       const result = await response.json()
-      if (!response.ok) throw new Error(result.message || "Could not save clicker settings")
+      if (!response.ok) throw new Error(result.message || `Could not save ${name} settings`)
       setDraft(toDraft(result.config))
     }
   }
@@ -500,35 +597,67 @@ function ClickerConfigForm({ groups, saveRef }: { groups: ConfigGroup[]; saveRef
       await persist()
       setNotice("Saved")
     } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : "Could not save clicker settings")
+      setError(saveError instanceof Error ? saveError.message : `Could not save ${name} settings`)
     } finally {
       setSaving(false)
     }
   }
 
+  const inputsOf = (group: ConfigGroup) => draft && group.fields.length > 0 && (
+    <div className={`grid items-end gap-2 ${group.rows ? "" : "grid-cols-2"}`}>
+      {group.fields.map((field) => field.toggle ? (
+        <label key={field.key} className={`flex items-center gap-2 text-xs ${group.rows ? "" : "col-span-2"}`}>
+          <input
+            type="checkbox"
+            checked={draft[field.key] === "1"}
+            onChange={(event) => setDraft({ ...draft, [field.key]: event.target.checked ? "1" : "0" })}
+          />
+          <span>{field.label}</span>
+        </label>
+      ) : (
+        <label key={field.key} className="space-y-1 text-xs">
+          <span>{(field.labelKey && draft[field.labelKey]?.trim()) || field.label}</span>
+          <Input
+            type={field.text ? "text" : "number"}
+            maxLength={field.text ? 30 : undefined}
+            step={field.step}
+            min="0"
+            value={draft[field.key]}
+            onChange={(event) => setDraft({ ...draft, [field.key]: event.target.value })}
+            className="[appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+          />
+        </label>
+      ))}
+    </div>
+  )
+
   return (
     <div className="flex flex-col gap-3">
       {!draft && !error && <p className="text-sm text-muted-foreground">Loading...</p>}
-      {draft && groups.map((group, index) => (
-        <section key={group.title} className={`space-y-2 ${index ? "border-t pt-3" : ""}`}>
-          <h3 className="text-sm font-semibold">{group.title}</h3>
-          <div className="grid grid-cols-2 gap-2">
-            {group.fields.map((field) => (
-              <label key={field.key} className="space-y-1 text-xs">
-                <span>{field.label}</span>
-                <Input
-                  type="number"
-                  step={field.step}
-                  min="0"
-                  value={draft[field.key]}
-                  onChange={(event) => setDraft({ ...draft, [field.key]: event.target.value })}
-                  className="[appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-                />
-              </label>
+      {draft && groups.map((group, index) => {
+        const inputs = (
+          <div className="space-y-3">
+            {inputsOf(group)}
+            {group.sections?.map((section, position) => (
+              <section key={section.title} className={`space-y-2 ${position || group.fields.length ? "border-t pt-3" : ""}`}>
+                <h4 className="text-xs font-semibold text-muted-foreground">{section.title}</h4>
+                {inputsOf(section)}
+              </section>
             ))}
           </div>
-        </section>
-      ))}
+        )
+        return collapsible ? (
+          <details key={group.title} className="rounded-md border">
+            <summary className="cursor-pointer rounded-md px-3 py-2 text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{group.title}</summary>
+            <div className="px-3 pb-3 pt-1">{inputs}</div>
+          </details>
+        ) : (
+          <section key={group.title} className={`space-y-2 ${index ? "border-t pt-3" : ""}`}>
+            <h3 className="text-sm font-semibold">{group.title}</h3>
+            {inputs}
+          </section>
+        )
+      })}
       {draft && !saveRef && (
         <Button type="button" disabled={saving} onClick={() => void save()}>
           Save
@@ -541,9 +670,9 @@ function ClickerConfigForm({ groups, saveRef }: { groups: ConfigGroup[]; saveRef
 }
 
 export function ClickerAdminPanel() {
-  return <ClickerConfigForm groups={SETTINGS_GROUPS} />
+  return <GameConfigForm endpoint="/api/admin/clicker" name="clicker" groups={SETTINGS_GROUPS} />
 }
 
 export function ClickerPricingPanel({ saveRef }: { saveRef: React.MutableRefObject<(() => Promise<void>) | null> }) {
-  return <ClickerConfigForm groups={PRICING_GROUPS} saveRef={saveRef} />
+  return <GameConfigForm endpoint="/api/admin/clicker" name="clicker" groups={PRICING_GROUPS} saveRef={saveRef} />
 }

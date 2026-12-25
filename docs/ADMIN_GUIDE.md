@@ -191,7 +191,8 @@ source.
   after another. Paid actions that fail or cannot be confirmed are refunded
   automatically.
 - **Chat log.** Many admin actions (new presets, achievement changes, polls,
-  bets) are announced in the chat as system messages.
+  bets, changed settings of the clicker, garden and casino) are announced in the
+  chat as system messages.
 
 ## Admin panel reference
 
@@ -206,6 +207,9 @@ Search for an account to inspect it. From here you can:
 - time a user out of the chat, or lift a timeout;
 - change the rank;
 - grant or remove badges;
+- mark it as a **test account**: it plays and unlocks achievements as usual, but is
+  left out of the "unlocked" numbers under **Achievements**. Unticking it counts
+  the account again;
 - reset the password or email. This creates a one-time reset code to pass on
   to the user, who then chooses a new password or email. The old password stops
   working immediately; administrators never see or set passwords.
@@ -234,8 +238,8 @@ results are announced in the chat.
 
 Every price on the site is set here, grouped by area: memes, TTS, sounds,
 emojis, running memes, themes, jumpscares, OBS camera effects, videos, archive
-access and downloads, the button, the clicker, and adding your own sound or
-emoji (normal and exclusive). Some areas have a default price plus per-item
+access and downloads, the button, the clicker, the garden, the casino, and adding your own
+sound or emoji (normal and exclusive). Some areas have a default price plus per-item
 exceptions. Limits for uploads (maximum text length, image size) are also set
 here, with separate values for the Admin.
 
@@ -318,6 +322,57 @@ speed, click power), their base prices and price multipliers. Cash-outs are
 validated by the server, so the game cannot be used to generate points faster
 than its rules allow.
 
+### Garden
+
+Sets the garden game: the names of the five flowers, tile, seed and planter prices, the
+phase time of each flower, the odds and payout of the four color tiers, and how long raked soil
+takes to turn into short and then tall grass.
+
+- **Flower names** are shown everywhere in the game and next to the prices and times
+  of each flower.
+- **Phase time** is how long a flower grows between waterings, in seconds, and also how
+  long a viewer has to water it. A grown flower can be gathered for three
+  phases, then it wilts. A wilted flower pays nothing.
+- **Color odds** must add up to 100. Tier 1 is the most common color, tier 4
+  the rarest.
+- **Payout reward** is a percentage of the price paid for the seed, so 150 returns the
+  price and half of it again.
+- Changes apply to seeds and planters bought afterwards; flowers that are
+  already growing keep their time and price. Payout changes apply at once.
+
+Each viewer's garden only runs while they have the site open, and they can also
+pause it themselves. With the bell next to the tools turned on, a sound plays when a
+growing flower needs to be watered or gathered, at most once every 15 seconds; it is off by
+default and remembered per browser.
+
+### Casino
+
+Sets the four casino games, one section per game, and what unlocks the looks under
+**Customization**. Each game can be closed on its own; a round that has
+already started can still be finished, with the payouts it started with.
+
+- **Coin Flip and Blackjack** start at the starting bet. After a win the next bet
+  may be one step higher (raise multiplier), after a loss it drops one step (lower
+  multiplier). Viewers can always go lower themselves. Bets never go above the
+  highest bet.
+- **Payout multipliers** include the bet: 2 returns the bet and the same amount again.
+- **Dice and Poker, against the house** offers the two bets set here.
+- **Dice and Poker, bet on a hand** has a fixed bet. The payouts are calculated from the
+  chances with two rerolls or swaps and perfect play, multiplied by the **return**: at
+  100% a perfect player breaks even, below that the payouts shrink. The game itself lists
+  the chances and payouts. For a high card in poker, each highest card has its own chance.
+- **Allow straight flush and royal flush** (Poker) adds these two to the
+  list of hands. It is off by default because they pay thousands of times the bet and
+  have no upper limit.
+- **Customization** sets what viewers have to do for each look on the **Customize** screen: the
+  gold coin, the dice, and the designs (from poker) and colors (from blackjack) of the
+  cards, which both card games share. "At most this chance" is for winning a bet on a hand
+  that is at most this likely. Once unlocked, a look stays unlocked.
+
+The info panel of each game shows the bets and payouts set here.
+
+Bets and payouts are also listed under **Pricing**.
+
 ### Achievements
 
 See [Achievements](#achievements) below.
@@ -328,7 +383,9 @@ Achievements reward viewers for using the site. There are four tiers, each with
 a fixed reward: Common, Rare, Super Rare and Platinum. An unlock shows a pop-up
 with a sound and pays the reward once. Viewers see their achievements in
 **Account information → Achievements**; locked ones are shown greyed out with
-their description.
+their description. The trophy in the top right opens the **achievements page**,
+which also shows how close they are and how many people have each one. It can sort
+and filter the list and show the achievements of other users.
 
 Because achievements are calculated from stored history, a new achievement (or
 a lowered threshold) is granted to everyone who already qualifies the next time
@@ -382,6 +439,8 @@ database and are not written back to that file.
 
 - **Delete messages.** Users can delete their own messages. Moderators can
   delete messages of users below staff rank; the Admin can delete any message.
+  The Admin can also delete the remaining "message deleted" line, which removes
+  it from the visible chat; the message itself stays in the database.
 - **Timeouts.** A timed-out user cannot write in the chat until the timeout
   ends or is lifted.
 - **Points.** Adjust a user's balance in the Users tab. Every change is written

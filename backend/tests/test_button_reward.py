@@ -358,12 +358,25 @@ class ButtonRewardTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(result["rank"], "Streamerling Moderator")
 
-    def test_admin_and_existing_special_rank_are_rejected_without_charge(self):
-        admin_result, admin_status = routes.press_point_shop_button(
+    def test_admin_presses_and_keeps_the_rank(self):
+        result, status = routes.press_point_shop_button(
             self.admin,
             "b18e27b5-31cb-483f-ae74-04a6c58e61cf",
             self.socketio,
         )
+        self.assertEqual((status, result["rank"], result["points"]), (200, "Admin", 0))
+        self.assertEqual(routes.get_user_role(self.user_document(self.admin))["rank"], "Admin")
+        self.assertEqual(
+            [item["message"] for item in self.chat.documents],
+            [f"{self.admin['username']} JUST PRESSED THE BUTTON!!!"],
+        )
+        events = [call.args[0] for call in self.socketio.emit.call_args_list if call.args]
+        self.assertNotIn("rank_changed", events)
+        self.assertIn("button_press_audio", events)
+        self.assertIn("button_reward_audio", events)
+        self.assertEqual(len(self.transactions.documents), 1)
+
+    def test_existing_special_rank_is_rejected_without_charge(self):
         special_user = {
             "_id": ObjectId(),
             "username": "special-user",
@@ -377,11 +390,8 @@ class ButtonRewardTests(unittest.TestCase):
             self.socketio,
         )
 
-        self.assertEqual(admin_status, 403)
-        self.assertEqual(admin_result["code"], "admin_not_eligible")
         self.assertEqual(special_status, 409)
         self.assertEqual(special_result["code"], "special_rank_already_assigned")
-        self.assertEqual(self.user_document(self.admin)["points"], 1_000_000)
         self.assertEqual(special_user["points"], 1_000_000)
         self.assertEqual(self.transactions.documents, {})
 

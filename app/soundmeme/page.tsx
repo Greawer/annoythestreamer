@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { io, type Socket } from "socket.io-client";
+import { siteArt } from "@/components/site-art"
 
 export default function SoundMeme() {
   const socketRef = useRef<Socket | null>(null);
@@ -38,12 +39,12 @@ export default function SoundMeme() {
 
     socketRef.current.on("button_press_audio", (data: { action_id?: unknown }) => {
       if (typeof data?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(data.action_id)) return
-      playFromPool("/sounds/button/button-placeholder.mp3", 1)
+      playFromPool(siteArt("button-sound"), 1)
     });
 
     socketRef.current.on("button_reward_audio", (data: { action_id?: unknown }) => {
       if (typeof data?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(data.action_id)) return
-      playFromPool("/sounds/button/yay-placeholder.mp3", 1)
+      playFromPool(siteArt("button-reward-sound"), 1)
     });
 
     const pooledAudio = audioPool.current;

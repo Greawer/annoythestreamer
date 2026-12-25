@@ -473,10 +473,20 @@ class AdminAssetTests(unittest.TestCase):
         self.assertIsNone(public_profile['email'])
         self.assertIsNone(public_profile['staff'])
         self.assertEqual(public_profile['badges'], [])
+        self.assertNotIn('test_account', public_profile)
+        url = '/admin/users/asset-user/test-account'
+        self.assertEqual(self.client.post(url, json={'enabled': True}).status_code, 403)
         self.login_as(self.admin, admin_session=True)
         inspected_profile = self.client.get('/admin/users/asset-user')
         self.assertEqual(inspected_profile.status_code, 200)
         self.assertEqual(inspected_profile.get_json()['user']['email'], self.user['email'])
+        self.assertIs(inspected_profile.get_json()['user']['test_account'], False)
+        self.assertEqual(self.client.post(url, json={'enabled': 'yes'}).status_code, 400)
+        self.assertEqual(self.client.post('/admin/users/nobody/test-account', json={'enabled': True}).status_code, 404)
+        for enabled in (True, False):
+            marked = self.client.post(url, json={'enabled': enabled})
+            self.assertEqual((marked.status_code, marked.get_json()['user']['test_account']), (200, enabled))
+            self.assertIs(self.client.get('/admin/users/asset-user').get_json()['user']['test_account'], enabled)
 
         self.login_as(self.user)
         issued = self.client.post('/account/recovery', json={'recovery_type': 'password'})

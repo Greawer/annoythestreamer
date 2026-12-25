@@ -1,6 +1,7 @@
 "use client"
 
 import { MemeOverlayText } from "@/components/meme-overlay-text"
+import { siteArt } from "@/components/site-art"
 
 interface FaceMemeArtworkProps {
   toptext: string
@@ -41,7 +42,7 @@ export function FaceMemeArtwork({
       {!transparentBackground && (
         <>
           <img
-            src="/img/meme/facememe/facememe-template-placeholder.png"
+            src={siteArt("facememe-template")}
             alt=""
             style={{
               position: "absolute",

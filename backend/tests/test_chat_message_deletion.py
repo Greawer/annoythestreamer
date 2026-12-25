@@ -61,7 +61,7 @@ class ChatMessageDeletionTests(unittest.TestCase):
         for active_patch in reversed(self.patches):
             active_patch.stop()
 
-    def _delete(self, actor_rank, owner_rank, *, system=False, same_owner=False):
+    def _delete(self, actor_rank, owner_rank, *, system=False, same_owner=False, hide_deleted=False):
         actor = {
             "_id": ObjectId(),
             "username": "actor",
@@ -83,6 +83,8 @@ class ChatMessageDeletionTests(unittest.TestCase):
                 "system": True,
                 "message": "test activity",
             }
+        if hide_deleted:
+            message["deleted"] = True
         routes.lastmessages.clear()
         routes.lastmessages.append({"id": str(message["_id"]), "message": message["message"]})
         self.chat.find_one.return_value = message
@@ -102,6 +104,7 @@ class ChatMessageDeletionTests(unittest.TestCase):
         ):
             result = events.handlers["delete_message"]({
                 "messageId": str(message["_id"]),
+                **({"hideDeleted": True} if hide_deleted else {}),
             })
         return result, events, actor, owner, message
 
@@ -194,6 +197,33 @@ class ChatMessageDeletionTests(unittest.TestCase):
                     "VIP Moderator", owner_rank, system=system, same_owner=same_owner,
                 )
                 self.assertEqual(result["status"], expected)
+
+    def test_admin_can_remove_a_deleted_message_line_but_it_stays_stored(self):
+        result, events, _actor, _owner, message = self._delete("Admin", "User", hide_deleted=True)
+
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(list(routes.lastmessages), [])
+        self.chat.update_one.assert_called_once_with(
+            {"_id": message["_id"], "deleted": True, "hidden": {"$ne": True}},
+            {"$set": {"hidden": True}},
+        )
+        self.chat.delete_one.assert_not_called()
+        events.emit.assert_called_once_with(
+            "chat_message_deleted",
+            {"messageId": str(message["_id"]), "system": True},
+        )
+        self.assertIsNone(routes.serialize_chat_history_message({**message, "hidden": True}))
+
+    def test_only_admin_can_remove_a_deleted_message_line(self):
+        for rank, same_owner in (("User", True), ("Moderator", False), ("VIP Moderator", True)):
+            with self.subTest(rank=rank):
+                self.chat.reset_mock()
+                result, events, _actor, _owner, _message = self._delete(
+                    rank, "User", same_owner=same_owner, hide_deleted=True,
+                )
+                self.assertEqual(result["status"], "error")
+                self.chat.update_one.assert_not_called()
+                events.emit.assert_not_called()
 
     def test_admin_can_delete_system_messages(self):
         result, events, _actor, _owner, message = self._delete(

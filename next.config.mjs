@@ -1,3 +1,6 @@
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
 /** @type {import('next').NextConfig} */
 const backendUrl = process.env.ATS_BACKEND_URL || 'http://127.0.0.1:420';
 
@@ -8,6 +11,14 @@ const nextConfig = {
   },
   images: {
     unoptimized: true,
+  },
+  webpack(config, { webpack }) {
+    // Your own art: see "Private files and placeholders" in docs/CONFIGURATION.md.
+    const localArt = fileURLToPath(new URL('./components/site-art.local.tsx', import.meta.url));
+    if (existsSync(localArt)) {
+      config.plugins.push(new webpack.NormalModuleReplacementPlugin(/^@\/components\/site-art$/, localArt));
+    }
+    return config;
   },
   async redirects() {
     return [

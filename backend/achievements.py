@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import time
 from zoneinfo import ZoneInfo
 
 from flask import jsonify, request
@@ -67,20 +68,19 @@ MIC_GROUPS = {
     'on': {'reward.type': 'mic_on'},
 }
 GEX = re.compile(r'\b(say gex|gex|sesbian lex)\b', re.IGNORECASE)
-CHAOS_TX_TYPES = {'normalmeme', 'facemememe', 'soundmeme', 'running_meme', 'tts', 'obs_reward',
-                  'obs_jumpscare', 'obs_camera_filter', 'obs_video_reward', 'obs_video_bulk_reward',
-                  'obs_mic_effect'}
+CHAOS_COLLECTIONS = ('facememe', 'imagememe', 'ttsmeme', 'sound_actions', 'obs_reward_jobs')
 TX_METRICS = {'points_earned', 'points_spent', 'max_balance', 'exact_balance', 'balance_contains_67_and_69',
-              'admin_grants_received', 'clicker_cashed_out', 'clicker_manual_clicks',
-              'max_chaos_actions_in_one_stream'}
+              'admin_grants_received', 'clicker_cashed_out', 'clicker_manual_clicks'}
+STEP_METRICS = {'clicker_maxed', 'archive_completed'}  # several things to finish, see _steps()
+CLOSENESS_SECONDS = 60
 MAX_NAME_LENGTH = 60
 MAX_DESCRIPTION_LENGTH = 200
 MAX_NUMBER_LENGTH = 6
-GLYPHS = ['aperture', 'archive', 'camera', 'circle-dot', 'at-sign', 'award', 'ban', 'bar-chart-3', 'coins', 'discord', 'egg',
-          'external-link', 'film', 'flame', 'footprints', 'ghost', 'gift', 'github', 'image', 'message-square',
-          'mic', 'mouse-pointer-click', 'palette', 'plex', 'points', 'smile', 'star', 'trophy', 'tv', 'users',
+GLYPHS = ['aperture', 'archive', 'camera', 'circle-dot', 'at-sign', 'award', 'ban', 'bar-chart-3', 'book-open', 'coins', 'dices', 'discord', 'egg',
+          'external-link', 'film', 'flame', 'flower', 'footprints', 'ghost', 'gift', 'github', 'grid-3x3', 'image', 'info', 'leaf', 'message-square',
+          'mic', 'mouse-pointer-click', 'package', 'palette', 'plex', 'points', 'smile', 'spade', 'sprout', 'star', 'trophy', 'tv', 'users',
           'volume-2']
-CATEGORIES = ['start', 'chat', 'stream', 'points', 'chaos', 'spending', 'store', 'theme', 'badge', 'clicker',
+CATEGORIES = ['start', 'chat', 'stream', 'points', 'spending', 'chaos', 'store', 'theme', 'badge', 'clicker', 'garden', 'casino',
               'archive', 'button', 'misc', 'meta', 'custom']
 EDITABLE_FIELDS = ('name', 'description', 'tier', 'category', 'metric', 'threshold', 'glyph', 'number', 'enabled')
 
@@ -89,7 +89,7 @@ EDITABLE_FIELDS = ('name', 'description', 'tier', 'category', 'metric', 'thresho
 METRICS = {
     'admin_grant': {'label': 'Granted by admin (manual)', 'unit': 'none'},
     'account_complete': {'label': 'Account has password and email', 'unit': 'none'},
-    'link_visits': {'label': 'Toolbar link visited', 'unit': 'none', 'subjects': ['github', 'plex', 'discord']},
+    'link_visits': {'label': 'Toolbar link visited', 'unit': 'none', 'subjects': ['github', 'plex', 'discord', 'credits', 'achievements']},
     'chat_messages': {'label': 'Chat messages sent', 'unit': 'count'},
     'emoji_messages': {'label': 'Messages with an owned emoji', 'unit': 'count'},
     'locked_emoji_attempts': {'label': 'Tried to send a locked emoji', 'unit': 'count'},
@@ -106,7 +106,7 @@ METRICS = {
     'stream_minutes': {'label': 'Minutes watched in total', 'unit': 'minutes'},
     'max_stream_minutes_one_day': {'label': 'Minutes watched in one stream', 'unit': 'minutes'},
     'night_stream_minutes': {'label': 'Minutes watched 00:00-05:00', 'unit': 'minutes'},
-    'points_earned': {'label': 'Points earned (streams, clicker, bets)', 'unit': 'points'},
+    'points_earned': {'label': 'Points earned (streams, clicker, garden, casino, bets)', 'unit': 'points'},
     'admin_grants_received': {'label': 'Point grants from an admin', 'unit': 'count'},
     'max_balance': {'label': 'Highest balance held', 'unit': 'points'},
     'exact_balance': {'label': 'Had exactly this balance', 'unit': 'points'},
@@ -168,6 +168,47 @@ METRICS = {
     'clicker_cashed_out': {'label': 'Points cashed out from the clicker', 'unit': 'points'},
     'clicker_manual_clicks': {'label': 'Head clicks (upgraded value)', 'unit': 'count'},
     'clicker_maxed': {'label': 'Every clicker upgrade maxed', 'unit': 'none'},
+    'garden_flowers_planted': {'label': 'Flowers planted', 'unit': 'count'},
+    'garden_flowers_gathered': {'label': 'Flowers gathered', 'unit': 'count'},
+    'garden_flowers_wilted': {'label': 'Flowers wilted', 'unit': 'count'},
+    'garden_rarest_colors': {'label': 'Rarest flower colors gathered', 'unit': 'count'},
+    'garden_flower_types_planted': {'label': 'Flower types planted', 'unit': 'count'},
+    'garden_colors_of_one_flower': {'label': 'Colors of a single flower gathered', 'unit': 'count'},
+    'garden_tiles_unlocked': {'label': 'Garden tiles unlocked (first one included)', 'unit': 'count'},
+    'garden_planters_bought': {'label': 'Planters bought', 'unit': 'count'},
+    'garden_planters_placed': {'label': 'Planters placed at the same time', 'unit': 'count'},
+    'garden_encyclopedia': {'label': 'Flower encyclopedia entries', 'unit': 'count'},
+    'casino_coin_wins': {'label': 'Coin flips won', 'unit': 'count'},
+    'casino_coin_losses': {'label': 'Coin flips lost', 'unit': 'count'},
+    'casino_coin_win_streak': {'label': 'Coin flips won in a row', 'unit': 'count'},
+    'casino_coin_lose_streak': {'label': 'Coin flips lost in a row', 'unit': 'count'},
+    'casino_coin_max_bet_wins': {'label': 'Coin flips won at the highest bet', 'unit': 'count'},
+    'casino_dice_house_wins': {'label': 'Dice rounds won against the house', 'unit': 'count'},
+    'casino_dice_house_losses': {'label': 'Dice rounds lost against the house', 'unit': 'count'},
+    'casino_dice_result_wins': {'label': 'Dice bets on a hand won', 'unit': 'count'},
+    'casino_dice_result_losses': {'label': 'Dice bets on a hand lost', 'unit': 'count'},
+    'casino_dice_pokers': {'label': 'Pokers rolled (final hands)', 'unit': 'count'},
+    'casino_dice_exact_poker_losses': {'label': 'Dice bets on a poker of a chosen number lost', 'unit': 'count'},
+    'casino_dice_hands': {'label': 'Types of dice hands rolled (final hands)', 'unit': 'count'},
+    'casino_poker_house_wins': {'label': 'Poker rounds won against the house', 'unit': 'count'},
+    'casino_poker_house_losses': {'label': 'Poker rounds lost against the house', 'unit': 'count'},
+    'casino_poker_result_wins': {'label': 'Poker bets on a hand won', 'unit': 'count'},
+    'casino_poker_result_losses': {'label': 'Poker bets on a hand lost', 'unit': 'count'},
+    'casino_poker_exact_four_losses': {'label': 'Poker bets on four of a chosen card lost', 'unit': 'count'},
+    'casino_poker_fours': {'label': 'Four of a kind in poker (final hands)', 'unit': 'count'},
+    'casino_poker_hands': {'label': 'Types of poker hands (final hands, all flushes count as one)', 'unit': 'count'},
+    'casino_blackjack_wins': {'label': 'Blackjack hands won', 'unit': 'count'},
+    'casino_blackjack_losses': {'label': 'Blackjack hands lost', 'unit': 'count'},
+    'casino_blackjack_win_streak': {'label': 'Blackjack hands won in a row', 'unit': 'count'},
+    'casino_blackjack_lose_streak': {'label': 'Blackjack hands lost in a row', 'unit': 'count'},
+    'casino_blackjack_naturals': {'label': 'Natural blackjacks', 'unit': 'count'},
+    'casino_blackjack_double_wins': {'label': 'Blackjack hands won after doubling', 'unit': 'count'},
+    'casino_blackjack_max_bet_wins': {'label': 'Blackjack hands won at the highest bet', 'unit': 'count'},
+    'casino_modes_won': {'label': 'Casino modes won at least once', 'unit': 'count', 'all': True},
+    'casino_modes_lost': {'label': 'Casino modes lost at least once', 'unit': 'count', 'all': True},
+    'casino_looks_unlocked': {'label': 'Casino cosmetics unlocked', 'unit': 'count', 'all': True},
+    'casino_points_won': {'label': 'Points won in the casino (losses not subtracted)', 'unit': 'points'},
+    'casino_points_lost': {'label': 'Points lost in the casino (wins not subtracted)', 'unit': 'points'},
     'archive_visits': {'label': 'Archive visited', 'unit': 'none', 'subjects': ['facememe', 'imagememe']},
     'archive_downloads': {'label': 'Archive downloaded', 'unit': 'none', 'subjects': ['facememe', 'imagememe']},
     'archive_unlocked': {'label': 'Archive feature unlocked', 'unit': 'none', 'subjects': ARCHIVE_IDS},
@@ -309,6 +350,7 @@ class AchievementEngine:
         self.is_admin = deps.get('is_admin') or (lambda user: False)
         self.rank_name = deps.get('rank_name') or (lambda user: '')
         self._coldefs = deps.get('colachievements')
+        self._closeness = (0, None)
         try:
             # client.initialize_database imports the default list at startup; an
             # explicit catalog is only passed by tests.
@@ -381,11 +423,12 @@ class AchievementEngine:
             cache['_days'], cache['_night'] = days, night
         return cache['_days']
 
+    def _sent(self, user, query=None):
+        return {'$or': [{'user_id': user['_id']}, {'user': user.get('username'), 'user_id': {'$exists': False}}],
+                'state': {'$nin': list(FAILED_STATES)}, **(query or {})}
+
     def _actions(self, collection, user, query=None):
-        q = {'$or': [{'user_id': user['_id']}, {'user': user.get('username'), 'user_id': {'$exists': False}}],
-             'state': {'$nin': list(FAILED_STATES)}}
-        q.update(query or {})
-        return self.db[collection].count_documents(q)
+        return self.db[collection].count_documents(self._sent(user, query))
 
     def _obs(self, user, types=None, query=None):
         return self.db['obs_reward_jobs'].count_documents({
@@ -447,9 +490,14 @@ class AchievementEngine:
             earned = sum(t['amount'] for t in tx if t.get('action_type') in ('stream_award', 'clicker_cashout'))
             bets = sum(t['amount'] for t in tx if t.get('action_type') == 'bet_settlement') \
                 - sum(-t['amount'] for t in tx if t.get('action_type') == 'bet_stake')
-            return earned + max(0, bets)
+            # like bets, the garden counts by what it earned after paying for the seeds
+            garden = sum(t['amount'] for t in tx if t.get('action_type') in ('garden_harvest', 'garden_seed'))
+            casino = sum(t['amount'] for t in tx if str(t.get('action_type')).startswith('casino_'))
+            return earned + max(0, bets) + max(0, garden) + max(0, casino)
         if name == 'points_spent':
-            spent = sum(-t['amount'] for t in tx if t.get('amount', 0) < 0 and t.get('action_type') != 'bet_stake')
+            spent = sum(-t['amount'] for t in tx if t.get('amount', 0) < 0
+                        and t.get('action_type') not in ('bet_stake', 'garden_seed')
+                        and not str(t.get('action_type')).startswith('casino_'))
             refunds = sum(t['amount'] for t in tx if t.get('action_type') == 'action_refund')
             return max(0, spent - refunds)
         if name in ('max_balance', 'exact_balance', 'balance_contains_67_and_69'):
@@ -465,13 +513,16 @@ class AchievementEngine:
         if name == 'clicker_cashed_out':
             return sum(t['amount'] for t in tx if t.get('action_type') == 'clicker_cashout')
         if name == 'clicker_manual_clicks':
-            return sum(int(t.get('manual_clicks') or 0) * max(1, int(t.get('click_power') or 1))
-                       for t in tx if t.get('action_type') == 'clicker_cashout')
+            return int((user.get('clicker') or {}).get('recorded_value') or 0)
         if name == 'max_chaos_actions_in_one_stream':
+            # counted by what was sent, not by what was paid: an admin sends for free
             per_day = {}
-            for t in tx:
-                if t.get('action_type') in CHAOS_TX_TYPES and t.get('timestamp'):
-                    ts = t['timestamp'] if t['timestamp'].tzinfo else t['timestamp'].replace(tzinfo=timezone.utc)
+            for collection in CHAOS_COLLECTIONS:
+                for action in db[collection].find(self._sent(user, {
+                        'timestamp': {'$type': 'date'},
+                        **({'execution_state': {'$ne': 'failed'}} if collection == 'obs_reward_jobs' else {})}), {'timestamp': 1}):
+                    ts = action['timestamp']
+                    ts = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
                     day = ts.astimezone(WARSAW).date()
                     per_day[day] = per_day.get(day, 0) + 1
             return max(per_day.values(), default=0)
@@ -604,14 +655,17 @@ class AchievementEngine:
         if name == 'clicker_speed_level':
             return clicker.get('speed_level', 0)
         if name == 'clicker_maxed':
-            import clicker as clicker_module
-            config = {**clicker_module.DEFAULT_CONFIG, **(db['settings'].find_one({'_id': 'clicker_config'}) or {})}
-            # power level 1 is free, so the last power level takes max_power_upgrades - 1 purchases
-            limits = [('exclamations', int(config['max_exclamations'])),
-                      ('speed_level', int(config['max_speed_upgrades'])),
-                      ('power_level', max(0, int(config['max_power_upgrades']) - 1))]
+            limits = self._clicker_limits()
             return int(any(limit > 0 for _, limit in limits)
                        and all(clicker.get(key, 0) >= limit for key, limit in limits))
+        # -- garden
+        if name.startswith('garden_'):
+            from garden import garden_metric
+            return garden_metric(user.get('garden'), name)
+        # -- casino
+        if name.startswith('casino_'):
+            from casino import casino_metric, load_config
+            return casino_metric(user.get('casino'), name, load_config(self.colsettings))
         # -- stream
         if name == 'streams_caught':
             return len(self._awards_by_day(user, cache))
@@ -629,11 +683,20 @@ class AchievementEngine:
             return self._activity(user, 'badge_equip') + (1 if user.get('visible_badge_id') else 0)
         if name == 'vip_granted':
             current = (self.rank_name(user) or '').casefold()
-            return self._activity(user, 'rank_changed', 'vip') + (1 if current == 'vip' else 0)
+            # an admin has everything a VIP has
+            return self._activity(user, 'rank_changed', 'vip') + (1 if current == 'vip' or self.is_admin(user) else 0)
         if name == 'achievements_unlocked':
             return self.colachievements.count_documents({
                 'user_id': uid, 'achievement_id': {'$in': [i['id'] for i in self.catalog if i['metric'] != 'achievements_unlocked']}})
         raise ValueError(f'Unknown metric {name}')
+
+    def _clicker_limits(self):
+        import clicker as clicker_module
+        config = {**clicker_module.DEFAULT_CONFIG, **(self.db['settings'].find_one({'_id': 'clicker_config'}) or {})}
+        # power level 1 is free, so the last power level takes max_power_upgrades - 1 purchases
+        return [('exclamations', int(config['max_exclamations'])),
+                ('speed_level', int(config['max_speed_upgrades'])),
+                ('power_level', max(0, int(config['max_power_upgrades']) - 1))]
 
     def _all_camera_effects_overlap(self, user):
         intervals = []
@@ -671,12 +734,90 @@ class AchievementEngine:
             return len(MIC_GROUPS)
         if metric == 'achievements_unlocked':
             return sum(1 for i in self.catalog if i['metric'] != 'achievements_unlocked')
+        if metric in ('casino_modes_won', 'casino_modes_lost'):
+            from casino import MODES
+            return len(MODES)
+        if metric == 'casino_looks_unlocked':
+            from casino import LOOKS_TO_UNLOCK
+            return LOOKS_TO_UNLOCK
         raise ValueError(f'No "all" target for {metric}')
 
     def target(self, item):
         return self.all_target(item['metric']) if item['threshold'] == 'all' else item['threshold']
 
+    # ---- progress ------------------------------------------------------
+    def tracked(self):
+        """(id, metric, target, unit) of the achievements where being on the way can be shown."""
+        items = []
+        for item in self.catalog:
+            unit = METRICS.get(item['metric'].split(':')[0], {}).get('unit', 'none')
+            if item['metric'] in STEP_METRICS:
+                items.append((item['id'], item['metric'], None, 'count'))
+            elif unit != 'none' and item['metric'] != 'exact_balance':
+                target = self.target(item)
+                if target > 1:
+                    items.append((item['id'], item['metric'], target, unit))
+        return items
+
+    def _steps(self, user, metric):
+        """(done, all) of an achievement that is unlocked by finishing several things."""
+        if metric == 'clicker_maxed':
+            clicker = user.get('clicker') if isinstance(user.get('clicker'), dict) else {}
+            limits = self._clicker_limits()
+            return sum(min(clicker.get(key, 0), limit) for key, limit in limits), sum(limit for _, limit in limits)
+        downloads = sum(self._activity(user, 'archive_download', kind) > 0 for kind in ('facememe', 'imagememe'))
+        return self._owned(user, 'archive', ARCHIVE_IDS) + downloads, len(ARCHIVE_IDS) + 2
+
+    def progress(self, user, tracked=None):
+        """How far the user is: {id: {value, target, unit}}. What is already unlocked is full."""
+        owned = {doc['achievement_id'] for doc in self.colachievements.find({'user_id': user['_id']}, {'achievement_id': 1})}
+        result, cache = {}, {}
+        for aid, metric, target, unit in self.tracked() if tracked is None else tracked:
+            try:
+                if metric in STEP_METRICS:
+                    value, target = self._steps(user, metric)
+                else:
+                    value = target if aid in owned else self.metric(user, metric, cache)
+            except Exception:
+                logger.exception('Achievement progress %s failed', metric)
+                continue
+            if target > 0:
+                result[aid] = {'value': target if aid in owned else max(0, min(value, target)), 'target': target, 'unit': unit}
+        return result
+
+    def closeness(self):
+        """How close everyone is on average, 0 to 1. Counted for all users, so it is kept for a minute."""
+        kept_at, kept = self._closeness
+        if kept is not None and time.monotonic() - kept_at < CLOSENESS_SECONDS:
+            return kept
+        users = list(self.colusers.find({'test_account': {'$ne': True}}))
+        tracked, total = self.tracked(), {}
+        for user in users:
+            for aid, step in self.progress(user, tracked).items():
+                total[aid] = total.get(aid, 0) + step['value'] / step['target']
+        result = {aid: round(value / len(users), 6) for aid, value in total.items()}
+        self._closeness = (time.monotonic(), result)
+        return result
+
+    def unlocked_counts(self):
+        """How many people have each achievement; test accounts can unlock, but are not counted."""
+        test_accounts = [user['_id'] for user in self.colusers.find({'test_account': True}, {'_id': 1})]
+        return {row['_id']: row['n'] for row in self.colachievements.aggregate([
+            {'$match': {'user_id': {'$nin': test_accounts}}},
+            {'$group': {'_id': '$achievement_id', 'n': {'$sum': 1}}},
+        ])}
+
     # ---- unlocking -----------------------------------------------------
+    def metric_targets(self, metric):
+        """Sorted numeric thresholds of the enabled achievements that use `metric`."""
+        if self.coldefs is None:
+            return []
+        targets = {
+            item['threshold'] for item in self.coldefs.find({'metric': metric}, {'threshold': 1, 'enabled': 1})
+            if item.get('enabled', True) and isinstance(item.get('threshold'), int) and not isinstance(item.get('threshold'), bool)
+        }
+        return sorted(targets)
+
     def check(self, user_id, only_metrics=None):
         """Unlock everything the user qualifies for; returns new unlock ids."""
         try:
@@ -785,18 +926,20 @@ class AchievementEngine:
         ]
 
     def unlocked_for(self, user_id):
+        known = self.by_id
         return {
             doc['achievement_id']: doc['unlocked_at'].isoformat()
             for doc in self.colachievements.find({'user_id': user_id})
-            if doc['achievement_id'] in self.by_id
+            if doc['achievement_id'] in known
         }
 
     def pending_for(self, user_id):
+        known = self.by_id
         return [
             doc['achievement_id']
             for doc in self.colachievements.find(
                 {'user_id': user_id, 'notified_at': None}).sort('unlocked_at', 1)
-            if doc['achievement_id'] in self.by_id
+            if doc['achievement_id'] in known
         ]
 
 
@@ -828,12 +971,23 @@ def register_achievement_routes(app, deps):
         if not target:
             return jsonify({'message': 'User not found'}), 404
         viewer = get_session_user()
-        if viewer and viewer['_id'] != target['_id'] and has_permission(viewer, 'admin_console'):
+        # an admin who looks up their own account in the Users tab inspects an admin too
+        # (the achievements page updating itself is not another inspection)
+        refreshing = request.args.get('refresh') == '1'
+        inspecting = viewer and not refreshing and (viewer['_id'] != target['_id'] or request.args.get('inspect') == '1')
+        if inspecting and has_permission(viewer, 'admin_console'):
             record_activity(engine.colactivity, target['_id'], 'admin_inspected')
+        details = {}
+        if request.args.get('details') == '1':  # the achievements page
+            if viewer and viewer['_id'] == target['_id'] and not refreshing:
+                engine.check(target['_id'])
+            details = {'progress': engine.progress(colusers.find_one({'_id': target['_id']})),
+                       'people': engine.unlocked_counts(), 'closeness': engine.closeness()}
         return jsonify({
             'username': target['username'],
             'definitions': engine.definitions(),
             'unlocked': engine.unlocked_for(target['_id']),
+            **details,
         })
 
     @app.route('/achievements/pending', methods=['GET'])
@@ -869,8 +1023,7 @@ def register_achievement_routes(app, deps):
     def admin_achievements():
         if not admin_user():
             return jsonify({'message': 'Admin login required'}), 403
-        counts = {row['_id']: row['n'] for row in deps['coluserachievements'].aggregate(
-            [{'$group': {'_id': '$achievement_id', 'n': {'$sum': 1}}}])}
+        counts = engine.unlocked_counts()
         items = [{**item, 'unlocked_count': counts.get(item['id'], 0)}
                  for item in engine.definitions(include_disabled=True)]
         return jsonify({'achievements': items, 'metrics': metric_choices(), 'glyphs': GLYPHS,
@@ -963,8 +1116,7 @@ def register_achievement_routes(app, deps):
             engine.coldefs.update_one({'_id': aid}, {'$set': fields})
         if updates:
             log('Achievements list has been updated')
-        counts = {row['_id']: row['n'] for row in deps['coluserachievements'].aggregate(
-            [{'$group': {'_id': '$achievement_id', 'n': {'$sum': 1}}}])}
+        counts = engine.unlocked_counts()
         return jsonify({'achievements': [{**item, 'unlocked_count': counts.get(item['id'], 0)}
                                          for item in engine.definitions(include_disabled=True)],
                         'changed': len(updates)})

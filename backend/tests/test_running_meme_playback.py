@@ -90,6 +90,9 @@ class SocketHandlers:
     def emit(self, name, data, **kwargs):
         self.events.append((name, data, kwargs))
 
+    def start_background_task(self, *_args, **_kwargs):
+        pass
+
 
 class RunningMemePlaybackTests(unittest.TestCase):
     def setUp(self):

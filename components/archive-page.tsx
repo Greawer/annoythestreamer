@@ -1,18 +1,18 @@
 "use client"
 
 import { useEffect, useRef, useState } from "react"
-import { ArrowLeft, Download, Eraser, Home, Trash2 } from "lucide-react"
-import Link from "next/link"
+import { ArrowLeft, Download, Eraser, Trash2 } from "lucide-react"
 import { io } from "socket.io-client"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { AchievementToaster, ACHIEVEMENT_CHECK_EVENT } from "@/components/achievements"
-import { applySiteTheme, contrastingTextColor, type SiteTheme } from "@/lib/site-theme"
+import { siteArt } from "@/components/site-art"
+import { SiteToolbar, useAccountTheme } from "@/components/site-toolbar"
+import { contrastingTextColor } from "@/lib/site-theme"
 import { createRequestId, formatPoints } from "@/lib/utils"
 
 type Kind = "facememe" | "imagememe"
 type Feature = "access" | "download"
-type AccountTheme = SiteTheme & { asset_id: string }
 type Account = {
   authenticated: boolean
   username: string
@@ -54,7 +54,7 @@ function EasterEgg({ loggedIn }: { loggedIn: boolean }) {
   const reveal = () => {
     if (revealed) return
     setRevealed(true)
-    const audio = new Audio("/sounds/easter-egg/easter-egg-placeholder.mp3")
+    const audio = new Audio(siteArt("easter-egg-sound"))
     audio.volume = 0.6
     void audio.play().catch(() => undefined)
     if (!loggedIn) return
@@ -70,7 +70,7 @@ function EasterEgg({ loggedIn }: { loggedIn: boolean }) {
   }
   return (
     <img
-      src="/img/easter-egg/easter-egg-placeholder.png"
+      src={siteArt("easter-egg")}
       alt=""
       aria-hidden="true"
       draggable={false}
@@ -85,7 +85,7 @@ function EasterEgg({ loggedIn }: { loggedIn: boolean }) {
 }
 
 export function ArchivePage({ kind }: { kind?: Kind }) {
-  const [theme, setTheme] = useState<SiteTheme | null>(null)
+  const { theme, picker, accept } = useAccountTheme()
   const [files, setFiles] = useState<string[]>([])
   const [credits, setCredits] = useState<Record<string, string | null>>({})
   const [filesLoaded, setFilesLoaded] = useState(false)
@@ -141,12 +141,7 @@ export function ArchivePage({ kind }: { kind?: Kind }) {
         }
         if (!themeResponse.ok) throw new Error("Could not load your theme.")
         const data = await themeResponse.json()
-        const active: AccountTheme | undefined = Array.isArray(data.themes)
-          ? data.themes.find((item: AccountTheme) => item.asset_id === data.selected_theme_id)
-          : undefined
-        if (!active) throw new Error("Could not find your selected theme.")
-        applySiteTheme(active)
-        setTheme(active)
+        if (!accept(data)) throw new Error("Could not find your selected theme.")
         if (kind) {
           const response = await fetch(`/api/archive/${kind}/files`, { cache: "no-store", signal: controller.signal })
           if (response.status === 401) {
@@ -339,12 +334,12 @@ export function ArchivePage({ kind }: { kind?: Kind }) {
         <img aria-hidden="true" alt="" src={theme.url} className="pointer-events-none fixed inset-0 z-0 h-full w-full object-cover object-center" style={{ opacity: theme.background_opacity }} />
       )}
       <main className="relative z-10 mx-auto max-w-[2000px]">
-        <header className="relative mb-6 min-h-10 pt-10 text-center sm:pt-0">
-          <a href={kind ? "/archive" : "/"} className="absolute left-0 top-0 inline-flex items-center gap-2 rounded-md p-2 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <header className="relative mb-6 min-h-10 text-center">
+          <a href={kind ? "/archive" : "/"} className="absolute left-0 top-0 hidden items-center gap-2 rounded-md p-2 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:inline-flex">
             <ArrowLeft className="h-4 w-4" /> {kind ? "Archive" : "Main page"}
           </a>
           <h1 className="text-center text-2xl font-bold sm:text-4xl">{kind ? `${labels[kind]} Archive` : "Archive"}</h1>
-          <Link href="/" aria-label="Main page" title="Main page" className="absolute right-0 top-0 flex h-8 w-8 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><Home className="h-5 w-5" /></Link>
+          <SiteToolbar current={kind ? "gallery" : "archive"} loggedIn={Boolean(account)} picker={picker} />
           {account && theme && (
             <div className="mt-2 flex flex-col items-center">
               <div className="flex flex-wrap items-center justify-center gap-1 text-sm text-muted-foreground sm:text-base">

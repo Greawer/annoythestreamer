@@ -181,5 +181,29 @@ class LiveClockTests(unittest.TestCase):
         self.assertEqual(clicker.live_total_ms(settings, t0 + timedelta(seconds=90)), 30_000)
 
 
+class RecordedClicksTests(unittest.TestCase):
+    def test_clicks_are_recorded_at_the_current_power(self):
+        config = dict(CONFIG, min_click_interval_ms=1000, power_additional_clicks=1)
+        state = clicker.new_clicker_state(0)
+        state, recorded = clicker.record_clicks(state, config, 10_000, 10)  # 3 initial + 10 s of budget
+        self.assertEqual((recorded, state['recorded_value']), (10, 10))
+        state['power_level'] = 1  # level 2: clicks are worth 2
+        state['record_budget'] = 0.0  # the upgrade resets the budget
+        state, recorded = clicker.record_clicks(state, config, 30_000, 20)
+        self.assertEqual((recorded, state['recorded_clicks'], state['recorded_value']), (20, 30, 50))
+
+    def test_held_back_clicks_cannot_be_claimed_after_an_upgrade(self):
+        config = dict(CONFIG, min_click_interval_ms=1000)
+        state = clicker.new_clicker_state(0)
+        state = clicker.accrue(state, config, 60_000)
+        state['record_budget'] = 0.0
+        state, recorded = clicker.record_clicks(state, config, 65_000, 50)
+        self.assertEqual(recorded, 5)  # only what fits in the 5 s since the upgrade
+
+    def test_old_state_gets_recording_defaults(self):
+        state = clicker.normalized_state({'power_level': 2, 'version': 3}, 0)
+        self.assertEqual((state['recorded_value'], state['pool_unrecorded']), (0, 0))
+
+
 if __name__ == '__main__':
     unittest.main()

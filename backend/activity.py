@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 CLIENT_KINDS = {
     'chat_popout': {''},
     'easter_egg': {'archive'},
-    'link_visit': {'github', 'plex', 'discord'},
+    'link_visit': {'github', 'plex', 'discord', 'credits', 'achievements'},
     'sound_preview': None,
     'theme_preview': None,
 }

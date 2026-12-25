@@ -1,7 +1,9 @@
 """Clicker game: configuration, pricing, click budgets and HTTP routes.
 
 Points are earned client-side into a pool and credited in batches by
-`POST /clicker/cashout`.  The server never trusts the claimed amount: manual
+`POST /clicker/cashout`.  Head clicks are recorded separately for achievements by
+`POST /clicker/clicks`, which the drawer calls on the click that reaches the next
+head-click achievement target; buying clicking power settles both at the old power.  The server never trusts the claimed amount: manual
 clicks are limited by the admin-set minimum click interval and automatic
 (exclamation point) clicks by the owned count, level and base interval, both
 measured over *live stream time only*.
@@ -142,6 +144,10 @@ def new_clicker_state(live_ms):
         'lifetime_clicks': 0,
         'pool_manual': 0,
         'pool_auto': 0,
+        'pool_unrecorded': 0,
+        'record_budget': INITIAL_BUDGET,
+        'recorded_clicks': 0,
+        'recorded_value': 0,
         'recent_requests': [],
         'version': 0,
     }
@@ -164,6 +170,10 @@ def accrue(state, config, live_ms):
             state['manual_budget'] = min(
                 BUDGET_CAP,
                 state['manual_budget'] + elapsed / config['min_click_interval_ms'],
+            )
+            state['record_budget'] = min(
+                BUDGET_CAP,
+                state['record_budget'] + elapsed / config['min_click_interval_ms'],
             )
         if state['exclamations']:
             interval = effective_interval_ms(config, state['speed_level'])
@@ -195,6 +205,20 @@ def apply_cashout(state, config, live_ms, manual, auto):
     state['pool_manual'] = 0
     state['pool_auto'] = 0
     return state, credited_manual, credited_auto
+
+
+def record_clicks(state, config, live_ms, clicks):
+    """Record head clicks for achievements at the current power. Returns (new_state, recorded)."""
+    state = accrue(dict(state), config, live_ms)
+    if config['min_click_interval_ms'] > 0:
+        recorded = min(clicks, int(state['record_budget']))
+        state['record_budget'] -= recorded
+    else:
+        recorded = clicks
+    state['recorded_clicks'] += recorded
+    state['recorded_value'] += recorded * click_power(config, state['power_level'])
+    state['pool_unrecorded'] = 0
+    return state, recorded
 
 
 def purchase_price(state, config, item):
@@ -304,8 +328,11 @@ def register_clicker_routes(app, socketio, deps):
     get_session_user = deps['get_session_user']
     get_admin_user = deps['get_admin_user']
     require_login = deps['require_login']
+    announce_config = deps['announce_config']
     emit_points_changed = deps['emit_points_changed']
     is_streaming = deps['is_streaming']
+    click_targets = deps.get('click_targets') or (lambda: [])
+    queue_achievement_check = deps.get('queue_achievement_check') or (lambda user_id: None)
 
     def no_store(payload, status=200):
         return jsonify(payload), status, {'Cache-Control': 'private, no-store'}
@@ -317,6 +344,10 @@ def register_clicker_routes(app, socketio, deps):
             'points': user.get('points', 0),
             'pool_manual': state['pool_manual'],
             'pool_auto': state['pool_auto'],
+            'pool_unrecorded': state['pool_unrecorded'],
+            'recorded_value': state['recorded_value'],
+            # head-click achievement thresholds still ahead; the drawer records on the click that reaches one
+            'click_targets': [t for t in click_targets() if t > state['recorded_value']],
             'exclamations': state['exclamations'],
             'speed_level': state['speed_level'],
             'power_level': state['power_level'],
@@ -445,6 +476,7 @@ def register_clicker_routes(app, socketio, deps):
         try:
             manual = parse_claim(data.get('manual', 0) if isinstance(data, dict) else None)
             auto = parse_claim(data.get('auto', 0) if isinstance(data, dict) else None)
+            unrecorded = parse_claim(data.get('unrecorded', 0) if isinstance(data, dict) else None)
         except ValueError as error:
             return no_store({'message': str(error)}, 400)
         user = get_session_user()
@@ -452,9 +484,40 @@ def register_clicker_routes(app, socketio, deps):
             return no_store({'message': 'Login required'}, 401)
         colusers.update_one(
             {'_id': user['_id'], 'clicker': {'$exists': True}},
-            {'$set': {'clicker.pool_manual': manual, 'clicker.pool_auto': auto}},
+            {'$set': {'clicker.pool_manual': manual, 'clicker.pool_auto': auto,
+                      'clicker.pool_unrecorded': unrecorded}},
         )
         return no_store({'saved': True})
+
+    @app.route('/clicker/clicks', methods=['POST'])
+    @require_login
+    def clicker_record_clicks():
+        data = request.get_json(silent=True)
+        request_id = request_id_from(data)
+        if not request_id:
+            return no_store({'message': 'A request_id is required'}, 400)
+        try:
+            clicks = parse_claim(data.get('clicks', 0))
+        except ValueError as error:
+            return no_store({'message': str(error)}, 400)
+        config = load_config(colsettings)
+        for _attempt in range(6):
+            user = get_session_user()
+            if not user:
+                return no_store({'message': 'Login required'}, 401)
+            raw = user.get('clicker')
+            live_ms = live_total_ms(colsettings)
+            state = normalized_state(raw, live_ms)
+            if request_id in state['recent_requests']:
+                return no_store({**public_state(user, state, config), 'duplicate': True})
+            new_state, recorded = record_clicks(state, config, live_ms, clicks)
+            new_state['recent_requests'] = (state['recent_requests'] + [request_id])[-RECENT_REQUESTS:]
+            updated = write_state(user, raw, new_state)
+            if updated:
+                if recorded:
+                    queue_achievement_check(updated['_id'])
+                return no_store({**public_state(updated, new_state, config), 'recorded': recorded})
+        return no_store({'message': 'Clicks are busy. Try again.'}, 409)
 
     @app.route('/clicker/purchase', methods=['POST'])
     @require_login
@@ -464,6 +527,13 @@ def register_clicker_routes(app, socketio, deps):
         item = data.get('item') if isinstance(data, dict) else None
         if not request_id or item not in ('exclamation', 'speed', 'power'):
             return no_store({'message': 'A request_id and item are required'}, 400)
+        try:
+            # pending clicks are settled at the power they were clicked at
+            manual = parse_claim(data.get('manual', 0)) if item == 'power' else 0
+            auto = parse_claim(data.get('auto', 0)) if item == 'power' else 0
+            unrecorded = parse_claim(data.get('unrecorded', 0)) if item == 'power' else 0
+        except ValueError as error:
+            return no_store({'message': str(error)}, 400)
         config = load_config(colsettings)
         for _attempt in range(6):
             user = get_session_user()
@@ -476,10 +546,20 @@ def register_clicker_routes(app, socketio, deps):
                 return no_store({**public_state(user, state, config), 'duplicate': True})
             if user.get('pending_point_operation'):
                 return no_store({'message': 'A previous point action is still being processed.'}, 409)
-            new_state, price = apply_purchase(state, config, live_ms, item)
+            credited = recorded = 0
+            settled = state
+            if item == 'power' and purchase_price(accrue(dict(state), config, live_ms), config, 'power') is not None:
+                old_power = click_power(config, state['power_level'])
+                settled, credited_manual, credited_auto = apply_cashout(state, config, live_ms, manual, auto)
+                credited = credited_manual * old_power + credited_auto
+                settled, recorded = record_clicks(settled, config, live_ms, unrecorded)
+                # clicks held back from before the upgrade can no longer be claimed at the new power
+                settled['manual_budget'] = 0.0
+                settled['record_budget'] = 0.0
+            new_state, price = apply_purchase(settled, config, live_ms, item)
             if price is None:
                 return no_store({'message': 'Maximum already purchased'}, 409)
-            balance = user.get('points', 0)
+            balance = user.get('points', 0) + credited
             if balance < price:
                 return no_store({
                     'message': 'Not enough points',
@@ -490,19 +570,28 @@ def register_clicker_routes(app, socketio, deps):
             updated = write_state(
                 user, raw, new_state,
                 extra_filter={
-                    '$expr': {'$gte': [{'$ifNull': ['$points', 0]}, price]},
+                    '$expr': {'$gte': [{'$ifNull': ['$points', 0]}, price - credited]},
                     '$or': [
                         {'pending_point_operation': {'$exists': False}},
                         {'pending_point_operation': None},
                     ],
                 },
-                inc=-price,
+                inc=credited - price,
             )
             if updated:
+                if credited:
+                    log_transaction(
+                        updated, f'{request_id}:cashout', 'clicker_cashout', credited,
+                        updated.get('points', 0) + price,
+                        manual_clicks=credited_manual, auto_clicks=credited_auto,
+                        click_power=old_power,
+                    )
                 log_transaction(
                     updated, request_id, 'clicker_purchase', -price,
                     updated.get('points', 0), item=item,
                 )
+                if recorded:
+                    queue_achievement_check(updated['_id'])
                 emit_points_changed(socketio, updated)
                 return no_store({**public_state(updated, new_state, config), 'price': price})
         return no_store({'message': 'Purchase is busy. Try again.'}, 409)
@@ -518,7 +607,8 @@ def register_clicker_routes(app, socketio, deps):
         try:
             if not isinstance(submitted, dict):
                 raise ValueError('Clicker settings must be an object')
-            config = validate_config({**load_config(colsettings), **submitted})
+            previous = load_config(colsettings)
+            config = validate_config({**previous, **submitted})
         except ValueError as error:
             return no_store({'message': str(error)}, 400)
         colsettings.update_one(
@@ -526,4 +616,6 @@ def register_clicker_routes(app, socketio, deps):
             {'$set': {**config, 'updated_at': datetime.now(timezone.utc)}},
             upsert=True,
         )
+        if config != previous:
+            announce_config('clicker')
         return no_store({'config': config})

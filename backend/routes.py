@@ -90,6 +90,8 @@ from imagememe_files import (
 )
 from datetime import datetime, timedelta, timezone
 from clicker import record_stream_change, register_clicker_routes
+from casino import register_casino_routes
+from garden import register_garden_routes
 delete_chat_message_for = None
 import activity as activity_module
 from activity import record_activity, record_stream_session, register_activity_routes
@@ -415,6 +417,7 @@ def serialize_user_profile(user):
             if user.get('visible_badge_id') is not None
             else None
         ),
+        'test_account': user.get('test_account') is True,
     })
     return profile
 
@@ -3779,7 +3782,8 @@ def _finish_button_press(action, socketio=None):
         return _button_press_failure(401, 'account_missing', 'Account could not be loaded')
     username = action['username']
     action_id = str(action['_id'])
-    if not emit_chat_activity(
+    rank_changed = action['source_rank_id'] != action['target_rank_id']
+    if rank_changed and not emit_chat_activity(
         socketio,
         f"{username}'s rank changed to {action['target_rank']}.",
         activity_id=f'button-press:{action_id}:rank',
@@ -3804,7 +3808,7 @@ def _finish_button_press(action, socketio=None):
         )
 
     role = get_user_role(user)
-    if socketio:
+    if socketio and rank_changed:
         socketio.emit('rank_changed', {
             'username': username,
             'rank': role.get('rank', 'User') if role else 'User',
@@ -3852,14 +3856,6 @@ def press_point_shop_button(account, request_id, socketio=None):
     user = colusers.find_one({'_id': account['_id']})
     if not user:
         return _button_press_failure(401, 'account_missing', 'Account could not be loaded')
-    if has_permission(user, 'admin_console'):
-        return _button_press_failure(
-            403,
-            'admin_not_eligible',
-            'Admins cannot press the Button.',
-            user.get('points', 0),
-        )
-
     role = get_user_role(user)
     if not role or not isinstance(role.get('_id'), ObjectId):
         return _button_press_failure(503, 'rank_unavailable', 'Your rank could not be verified.')
@@ -3871,6 +3867,7 @@ def press_point_shop_button(account, request_id, socketio=None):
         for item in colranks.find({}, {'rank': 1, 'staff': 1})
         if isinstance(item.get('rank'), str)
     }
+    keeps_rank = has_permission(user, 'admin_console')  # admins press it without changing rank
     special_role_ids = {
         roles_by_name[name]['_id']
         for name in ('streamerling', 'streamerling moderator')
@@ -3891,7 +3888,9 @@ def press_point_shop_button(account, request_id, socketio=None):
         for name in ('moderator', 'mod', 'vip moderator')
         if name in roles_by_name
     }
-    if role['_id'] in moderator_role_ids:
+    if keeps_rank:
+        destination_name = None
+    elif role['_id'] in moderator_role_ids:
         destination_name = 'streamerling moderator'
     elif (
         user_role and role['_id'] == user_role['_id']
@@ -3906,7 +3905,7 @@ def press_point_shop_button(account, request_id, socketio=None):
             user.get('points', 0),
         )
 
-    destination_role = roles_by_name.get(destination_name)
+    destination_role = role if keeps_rank else roles_by_name.get(destination_name)
     destination_permissions = (
         colpermissions.find_one({'rank_id': destination_role['_id']})
         if destination_role
@@ -3916,7 +3915,7 @@ def press_point_shop_button(account, request_id, socketio=None):
         destination_role,
         destination_permissions,
     ) if destination_role else None
-    if (
+    if not keeps_rank and (
         not destination_role
         or destination_capabilities is None
         or destination_capabilities['rank_immutable']
@@ -4792,7 +4791,14 @@ def moderation_activity_prefix(actor):
     return f'{username} ' if isinstance(username, str) and username else ''
 
 
+# Kept in the database but not shown: deleted system lines, and "message deleted"
+# placeholders that an admin removed as well.
+NOT_IN_VISIBLE_CHAT = [{'deleted': True, 'system': True}, {'hidden': True}]
+
+
 def serialize_chat_history_message(stored_message):
+    if stored_message.get('hidden') is True:
+        return None
     if stored_message.get('deleted') is True and stored_message.get('system') is True:
         return None
     if stored_message.get('deleted') is True:
@@ -4831,7 +4837,7 @@ def refill_lastmessages():
     ]
     history_query = {
         '_id': {'$nin': cached_ids},
-        '$nor': [{'deleted': True, 'system': True}],
+        '$nor': NOT_IN_VISIBLE_CHAT,
     }
     refilled_count = 0
     older_messages = (
@@ -4849,7 +4855,7 @@ def refill_lastmessages():
 
 try:
     msgs = list(
-        colchat.find({'$nor': [{'deleted': True, 'system': True}]})
+        colchat.find({'$nor': NOT_IN_VISIBLE_CHAT})
         .sort('timestamp', -1)
         .limit(MAX_MESSAGES)
     )
@@ -5264,16 +5270,19 @@ def registersocketiohandlers(socketio: SocketIO):
             account = None
         if not account:
             return {'status': 'error', 'message': 'Login required'}
-        return _delete_chat_message(account, message_id)
+        return _delete_chat_message(account, message_id, data.get('hideDeleted') is True)
 
     global delete_chat_message_for
-    def _delete_chat_message(account, message_id):
+    def _delete_chat_message(account, message_id, hide_deleted=False):
+        """Soft-delete a message, or with hide_deleted remove its "message deleted" line."""
         message_object_id = ObjectId(message_id)
         message_id = str(message_object_id)
-        chat_message = colchat.find_one({
-            '_id': message_object_id,
-            'deleted': {'$ne': True},
-        })
+        target = {'_id': message_object_id, 'deleted': {'$ne': True}}
+        change = {'deleted': True}
+        if hide_deleted:
+            target = {'_id': message_object_id, 'deleted': True, 'hidden': {'$ne': True}}
+            change = {'hidden': True}
+        chat_message = colchat.find_one(target)
         if not chat_message:
             return {'status': 'error', 'message': 'Message is no longer available'}
 
@@ -5284,7 +5293,7 @@ def registersocketiohandlers(socketio: SocketIO):
             'admin_console',
         )
         can_delete = is_admin
-        if not can_delete and chat_message.get('system') is not True:
+        if not can_delete and not hide_deleted and chat_message.get('system') is not True:
             message_username = chat_message.get('user')
             supported_actor_rank = actor_rank in {
                 'user',
@@ -5306,17 +5315,12 @@ def registersocketiohandlers(socketio: SocketIO):
         if not can_delete:
             return {'status': 'error', 'message': 'You cannot delete this message'}
 
-        result = colchat.update_one(
-            {
-                '_id': message_object_id,
-                'deleted': {'$ne': True},
-            },
-            {'$set': {'deleted': True}},
-        )
+        result = colchat.update_one(target, {'$set': change})
         if result.matched_count != 1:
             return {'status': 'error', 'message': 'Message is no longer available'}
 
-        is_system_message = chat_message.get('system') is True
+        # Both disappear from the visible chat instead of leaving a placeholder.
+        is_system_message = hide_deleted or chat_message.get('system') is True
         removed_cached_message = False
         refilled_count = 0
         for cached_message in list(lastmessages):
@@ -5428,6 +5432,14 @@ def as_utc_datetime(value):
     if isinstance(value, datetime) and value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value
+
+
+def stream_live_seconds(state, now=None):
+    """Seconds since the current stream started, or None while it is off."""
+    started_at = as_utc_datetime(state.get('stream_started_at'))
+    if state.get('streaming') is not True or not isinstance(started_at, datetime):
+        return None
+    return max(0.0, ((now or datetime.now(timezone.utc)) - started_at).total_seconds())
 
 
 def reset_stream_points_state():
@@ -7930,6 +7942,12 @@ def registerroutes(app, socketio: SocketIO):
         'get_session_user': get_session_user,
         'has_permission': has_permission,
     })
+    def announce_game_config(game):
+        """Changed settings are logged in the chat and reach games that are already open."""
+        if socketio:
+            socketio.emit('game_config_changed', {'game': game})
+        emit_chat_activity(socketio, f'{game.capitalize()} settings were updated.')
+
     register_clicker_routes(app, socketio, {
         'colusers': colusers,
         'colsettings': colsettings,
@@ -7937,8 +7955,33 @@ def registerroutes(app, socketio: SocketIO):
         'get_session_user': get_session_user,
         'get_admin_user': get_admin_user,
         'require_login': require_login,
+        'announce_config': announce_game_config,
         'emit_points_changed': emit_points_changed,
         'is_streaming': lambda: ensure_stream_points_state().get('streaming') is True,
+        'click_targets': lambda: achievement_engine.metric_targets('clicker_manual_clicks'),
+        'queue_achievement_check': queue_achievement_check,
+    })
+    register_garden_routes(app, socketio, {
+        'colusers': colusers,
+        'colsettings': colsettings,
+        'get_session_user': get_session_user,
+        'get_admin_user': get_admin_user,
+        'require_login': require_login,
+        'announce_config': announce_game_config,
+        'emit_points_changed': emit_points_changed,
+        'record_point_transaction': record_point_transaction,
+        'queue_achievement_check': queue_achievement_check,
+    })
+    register_casino_routes(app, socketio, {
+        'colusers': colusers,
+        'colsettings': colsettings,
+        'get_session_user': get_session_user,
+        'get_admin_user': get_admin_user,
+        'require_login': require_login,
+        'announce_config': announce_game_config,
+        'emit_points_changed': emit_points_changed,
+        'record_point_transaction': record_point_transaction,
+        'queue_achievement_check': queue_achievement_check,
     })
     archive_dirs = {
         'imagememe': IMAGEMEME_ARCHIVE_DIR,
@@ -8697,7 +8740,10 @@ def registerroutes(app, socketio: SocketIO):
     def streamingstatus():
         if request.method == 'GET':
             state = ensure_stream_points_state()
-            return jsonify({'streaming': state.get('streaming') is True})
+            return jsonify({
+                'streaming': state.get('streaming') is True,
+                'live_seconds': stream_live_seconds(state),
+            })
         if not get_admin_user('stream_control'):
             return jsonify({'message': 'Admin login required'}), 403
 
@@ -12126,6 +12172,25 @@ def registerroutes(app, socketio: SocketIO):
         )
         return jsonify({'user': serialize_user(user)})
 
+    @app.route('/admin/users/<username>/test-account', methods=['POST'])
+    @require_login
+    def adminsettestaccount(username):
+        """Test accounts play normally, but do not count in how many people have an achievement."""
+        if not get_admin_user('admin_console'):
+            return jsonify({'message': 'Admin login required'}), 403
+        data = request.get_json(silent=True)
+        enabled = data.get('enabled') if isinstance(data, dict) else None
+        if not isinstance(enabled, bool):
+            return jsonify({'message': 'enabled must be true or false'}), 400
+        user = colusers.find_one_and_update(
+            {'username': username},
+            {'$set': {'test_account': True}} if enabled else {'$unset': {'test_account': ''}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not user:
+            return jsonify({'message': 'User not found'}), 404
+        return jsonify({'user': serialize_user_profile(user)})
+
     @app.route('/admin/users/<username>/reset-password', methods=['POST'])
     @require_login
     def adminresetpassword(username):
@@ -13493,7 +13558,7 @@ def registerroutes(app, socketio: SocketIO):
         message_id = data.get('messageId') if isinstance(data, dict) else None
         if not isinstance(message_id, str) or not ObjectId.is_valid(message_id):
             return jsonify({'status': 'error', 'message': 'Select a valid message'}), 400
-        result = delete_chat_message_for(account, message_id)
+        result = delete_chat_message_for(account, message_id, data.get('hideDeleted') is True)
         return jsonify(result), 200 if result['status'] == 'ok' else 400
 
     @app.route('/tts/done/<ttsmemeid>', methods=['PUT'])

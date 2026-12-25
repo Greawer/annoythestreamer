@@ -5,9 +5,10 @@ import { useId, useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { createPortal } from "react-dom"
 import type { LucideIcon } from "lucide-react"
 import {
-  Archive, Aperture, Camera, CircleDot, Egg, AtSign, Award, Ban, BarChart3, Coins, Flame, Ghost, Gift, ExternalLink, Film, Footprints, Image as ImageGlyph,
-  MessageSquare, Mic, MousePointerClick, Palette, Shield, Smile, Star, Trophy, Tv, Users, Volume2,
+  Archive, Aperture, Camera, CircleDot, Dices, Egg, AtSign, Award, Ban, BarChart3, Coins, Flame, Ghost, Gift, ExternalLink, Film, Footprints, Image as ImageGlyph, Info,
+  BookOpen, Flower2, Grid3x3, Leaf, MessageSquare, Mic, MousePointerClick, Package, Palette, Shield, Smile, Spade, Sprout, Star, Trophy, Tv, Users, Volume2,
 } from "lucide-react"
+import { siteArt } from "@/components/site-art"
 import { formatPoints } from "@/lib/utils"
 
 export type AchievementDefinition = {
@@ -23,7 +24,23 @@ export type AchievementDefinition = {
 }
 
 export const ACHIEVEMENT_CHECK_EVENT = "ats-achievements-check"
-const SOUND_URL = "/sounds/achievement/achievement-placeholder.mp3"
+
+/** Reports something only the browser knows about, such as an opened link; the server decides what counts. */
+export function trackActivity(kind: "chat_popout" | "link_visit" | "sound_preview" | "theme_preview", subject = "") {
+  void fetch("/api/activity", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kind, subject }),
+    keepalive: true,
+  })
+    .then((response) => (response.ok ? response.json() : null))
+    .then((body) => {
+      if (body?.unlocked?.length) window.dispatchEvent(new Event(ACHIEVEMENT_CHECK_EVENT))
+    })
+    .catch(() => undefined)
+}
+
+const SOUND_URL = siteArt("achievement-sound")
 const TOAST_MS = 5000
 
 // ---- icon -------------------------------------------------------------
@@ -42,9 +59,10 @@ export const TIER_LABELS: Record<AchievementDefinition["tier"], string> = {
 }
 
 const LUCIDE_GLYPHS: Record<string, LucideIcon> = {
-  archive: Archive, aperture: Aperture, camera: Camera, "circle-dot": CircleDot, egg: Egg, "at-sign": AtSign, award: Award, ban: Ban, "bar-chart-3": BarChart3,
+  archive: Archive, aperture: Aperture, camera: Camera, "circle-dot": CircleDot, dices: Dices, egg: Egg, "at-sign": AtSign, award: Award, ban: Ban, "bar-chart-3": BarChart3,
+  "book-open": BookOpen, flower: Flower2, "grid-3x3": Grid3x3, leaf: Leaf, package: Package, spade: Spade, sprout: Sprout,
   coins: Coins, flame: Flame, ghost: Ghost, gift: Gift,
-  "external-link": ExternalLink, film: Film, footprints: Footprints, image: ImageGlyph,
+  "external-link": ExternalLink, film: Film, footprints: Footprints, image: ImageGlyph, info: Info,
   "message-square": MessageSquare, mic: Mic, "mouse-pointer-click": MousePointerClick, palette: Palette,
   shield: Shield, smile: Smile, star: Star, trophy: Trophy, tv: Tv, users: Users, "volume-2": Volume2,
 }
@@ -139,37 +157,46 @@ const GRID_ICON_SIZE = 34
 const TOOLTIP_MARGIN = 8
 const TOOLTIP_MAX_WIDTH = 224
 
-function FloatingTooltip({ anchor, achievement }: { anchor: DOMRect; achievement: AchievementDefinition }) {
+function FloatingTooltip({ anchor, achievement, children }: { anchor: DOMRect; achievement: AchievementDefinition; children?: React.ReactNode }) {
   const ref = useRef<HTMLDivElement | null>(null)
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
     const { width, height } = el.getBoundingClientRect()
-    const vw = document.documentElement.clientWidth
+    const vw = window.innerWidth
     const center = anchor.left + anchor.width / 2
     const left = Math.min(Math.max(center - width / 2, TOOLTIP_MARGIN), vw - width - TOOLTIP_MARGIN)
     const above = anchor.top - height - 6
     const top = above >= TOOLTIP_MARGIN ? above : anchor.bottom + 6
-    setPos({ left, top })
+    // Measured in screen pixels, but the page's own zoom applies to left and top again.
+    const zoom = el.currentCSSZoom ?? width / el.offsetWidth
+    setPos({ left: left / zoom, top: top / zoom })
   }, [anchor])
   return createPortal(
     <div
       ref={ref}
       role="tooltip"
-      style={{ position: "fixed", left: pos?.left ?? -9999, top: pos?.top ?? -9999, maxWidth: TOOLTIP_MAX_WIDTH }}
+      style={{ position: "fixed", left: pos?.left ?? -9999, top: pos?.top ?? -9999, maxWidth: children ? TOOLTIP_MAX_WIDTH * 1.5 : TOOLTIP_MAX_WIDTH }}
       className="pointer-events-none z-[200] w-max rounded-md border bg-popover px-2.5 py-1.5 text-left text-xs text-popover-foreground shadow-md"
     >
       <span className="block font-bold">{achievement.name}</span>
       <span className="block font-normal">{achievement.description}</span>
+      {children}
     </div>,
     document.body,
   )
 }
 
 export function AchievementGrid({
-  definitions, unlocked,
-}: { definitions: AchievementDefinition[]; unlocked: Record<string, string> }) {
+  definitions, unlocked, size = GRID_ICON_SIZE, className = "gap-1 pt-2", details,
+}: {
+  definitions: AchievementDefinition[]
+  unlocked: Record<string, string>
+  size?: number
+  className?: string
+  details?: (achievement: AchievementDefinition) => React.ReactNode
+}) {
   const [active, setActive] = useState<{ id: string; rect: DOMRect } | null>(null)
   useEffect(() => {
     if (!active) return
@@ -186,7 +213,7 @@ export function AchievementGrid({
   const hide = () => setActive(null)
   const activeItem = active ? definitions.find((item) => item.id === active.id) : undefined
   return (
-    <div className="flex flex-wrap justify-center gap-1 pt-2">
+    <div className={`flex flex-wrap justify-center ${className}`}>
       {definitions.map((achievement) => {
         const unlockedAt = unlocked[achievement.id]
         return (
@@ -200,24 +227,25 @@ export function AchievementGrid({
             onBlur={hide}
             className="inline-flex rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <AchievementIcon achievement={achievement} size={GRID_ICON_SIZE} locked={!unlockedAt} />
+            <AchievementIcon achievement={achievement} size={size} locked={!unlockedAt} />
           </span>
         )
       })}
-      {active && activeItem && <FloatingTooltip anchor={active.rect} achievement={activeItem} />}
+      {active && activeItem && <FloatingTooltip anchor={active.rect} achievement={activeItem}>{details?.(activeItem)}</FloatingTooltip>}
     </div>
   )
 }
 
 // ---- collapsible per-user list ----------------------------------------
-export function AchievementsDetails({ username, className = "" }: { username: string; className?: string }) {
+/** `inspecting`: shown to an admin who looked the user up, which counts as an inspection. */
+export function AchievementsDetails({ username, className = "", inspecting = false }: { username: string; className?: string; inspecting?: boolean }) {
   const [open, setOpen] = useState(false)
   const [data, setData] = useState<{ definitions: AchievementDefinition[]; unlocked: Record<string, string> } | null>(null)
   const [error, setError] = useState("")
 
   const load = useCallback(async () => {
     try {
-      const response = await fetch(`/api/achievements/user/${encodeURIComponent(username)}`, { cache: "no-store" })
+      const response = await fetch(`/api/achievements/user/${encodeURIComponent(username)}${inspecting ? "?inspect=1" : ""}`, { cache: "no-store" })
       const body = await response.json().catch(() => ({}))
       if (!response.ok) throw new Error(body.message || "Could not load achievements")
       setData(body)
@@ -225,7 +253,7 @@ export function AchievementsDetails({ username, className = "" }: { username: st
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : "Could not load achievements")
     }
-  }, [username])
+  }, [username, inspecting])
 
   useEffect(() => {
     setData(null)

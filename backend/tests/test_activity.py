@@ -90,6 +90,8 @@ class ValidateClientEventTests(unittest.TestCase):
             {'kind': 'link_visit', 'subject': 'github'},
             {'kind': 'link_visit', 'subject': 'plex'},
             {'kind': 'link_visit', 'subject': 'discord'},
+            {'kind': 'link_visit', 'subject': 'credits'},
+            {'kind': 'link_visit', 'subject': 'achievements'},
             {'kind': 'sound_preview', 'subject': '6ad92bfd1430f4f0439a708c'},
             {'kind': 'theme_preview', 'subject': '6b02dadc45aac3d4a7752da2'},
         ]

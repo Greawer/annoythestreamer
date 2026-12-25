@@ -425,6 +425,28 @@ html:has([data-archive-page]) {
   }
 }
 
+/* Main page panels, side by side: as many as fit in a row, a shorter last row is centered. */
+@media (orientation: landscape) {
+  [data-chat-layout] {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: flex-start;
+    justify-content: center;
+    margin-inline: auto;
+  }
+
+  [data-chat-layout] > * {
+    flex: 0 0 320px;
+    min-width: 0; /* long chat messages must not widen the panel */
+    max-width: 100%;
+  }
+
+  /* Four panels never split 3 and 1: without room for all four (1328px) there are two in a row. */
+  [data-chat-layout]:has(> :nth-child(4)):not([data-chat-only="true"] *) {
+    max-width: clamp(656px, (100% - 1327px) * 9999, 100%);
+  }
+}
+
 html:has([data-running-meme-overlay]),
 body:has([data-running-meme-overlay]),
 html:has([data-jumpscare-overlay]),
@@ -700,10 +722,21 @@ body:has([data-stream-overlay]) {
 @media (orientation: landscape) and (min-height: 600px) and (max-height: 1100px) {
   html {
     zoom: 0.8;
+    /* zoom also shrinks viewport units; 100dvh / 0.8 fills the window again */
+    --app-dvh: 125dvh;
   }
 
   [data-standard-control-sizing]:not([data-chat-only="true"]) {
     min-height: 125vh;
+  }
+
+  /* Popups are placed in screen pixels: undo the zoom for their position, keep it for their content. */
+  [data-radix-popper-content-wrapper] {
+    zoom: 1.25;
+  }
+
+  [data-radix-popper-content-wrapper] > * {
+    zoom: 0.8;
   }
 }
 

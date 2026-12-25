@@ -11,10 +11,15 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Badge } from "@/components/ui/badge"
 import { FaceMemeArtwork } from "@/components/facememe-artwork"
+import { AdminExtra, siteArt } from "@/components/site-art"
 import { ImageMemeArtwork } from "@/components/imagememe-artwork"
-import { ClickerAdminPanel, ClickerDrawer, ClickerPricingPanel } from "@/components/clicker-game"
+import { ClickerAdminPanel, ClickerPricingPanel, GAME_CONFIG_EVENT } from "@/components/clicker-game"
+import { GameDrawers } from "@/components/game-drawers"
+import { CasinoAdminPanel, CasinoPricingPanel } from "@/components/casino-game"
+import { GardenAdminPanel, GardenPricingPanel } from "@/components/garden-game"
 import { AchievementsAdminPanel } from "@/components/achievements-admin"
-import { ACHIEVEMENT_CHECK_EVENT, AchievementToaster, AchievementsDetails } from "@/components/achievements"
+import { ACHIEVEMENT_CHECK_EVENT, AchievementToaster, AchievementsDetails, trackActivity as sendActivity } from "@/components/achievements"
+import { LiveTimer } from "@/components/live-timer"
 import { applySiteTheme, contrastingTextColor } from "@/lib/site-theme"
 import { createRequestId, formatPoints } from "@/lib/utils"
 import {
@@ -42,14 +47,13 @@ import {
   ExternalLink,
   Footprints,
   Film,
-  Archive,
   Trophy,
 } from "lucide-react"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { SiteToolbar, ThemeSwatch } from "@/components/site-toolbar"
 
 function returnToArchive() {
   const destination = new URLSearchParams(window.location.search).get("returnTo")
-  if (destination === "/archive" || destination === "/archive/facememe" || destination === "/archive/imagememe") {
+  if (destination === "/archive" || destination === "/archive/facememe" || destination === "/archive/imagememe" || destination === "/achievements") {
     window.location.replace(destination)
   }
 }
@@ -123,6 +127,7 @@ interface ManagedUser {
   banned: boolean
   badges: BadgeAsset[]
   visible_badge_id: string | null
+  test_account?: boolean
 }
 
 interface BadgeAsset {
@@ -773,7 +778,7 @@ export default function AnnoyTheStreamer() {
   const [actionError, setActionError] = useState("")
   const [pointsLoading, setPointsLoading] = useState(true)
   const [pointsError, setPointsError] = useState(false)
-  const [adminView, setAdminView] = useState<"users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares" | "clicker" | "achievements" | "overlay">("users")
+  const [adminView, setAdminView] = useState<"users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares" | "clicker" | "garden" | "casino" | "achievements" | "overlay">("users")
   const [lookupUsername, setLookupUsername] = useState("")
   const [managedUser, setManagedUser] = useState<ManagedUser | null>(null)
   const [adminBadges, setAdminBadges] = useState<BadgeAsset[]>([])
@@ -1142,6 +1147,7 @@ export default function AnnoyTheStreamer() {
   const [mobileSelectedChatMessageId, setMobileSelectedChatMessageId] = useState<string | null>(null)
   const [chatInput, setChatInput] = useState("")
   const [chatError, setChatError] = useState("")
+  const chatDeleteErrorTimer = useRef<number | undefined>(undefined)
   const [onlineUsers, setOnlineUsers] = useState<string[]>([])
   const [onlineUserRanks, setOnlineUserRanks] = useState<Record<string, { rank: string; rank_color: string | null }>>({})
   const [showEmojiPanel, setShowEmojiPanel] = useState(false)
@@ -1234,7 +1240,7 @@ export default function AnnoyTheStreamer() {
     image.onerror = () => {
       setObsFilterPreviewError("The supplied camera filter preview image could not be loaded.")
     }
-    image.src = "/img/obsfilter/obsfilter-preview-template-placeholder.png"
+    image.src = siteArt("obsfilter-preview")
     return () => {
       image.onload = null
       image.onerror = null
@@ -1283,6 +1289,7 @@ export default function AnnoyTheStreamer() {
     }
   }, [showOnlineList])
   const [isStreaming, setIsStreaming] = useState(false)
+  const [liveSince, setLiveSince] = useState<number | null>(null)
   const [streamPointSettings, setStreamPointSettings] = useState<StreamPointSettings>({
     points_per_interval: "100",
     interval_seconds: "60",
@@ -1377,36 +1384,6 @@ export default function AnnoyTheStreamer() {
     setAdminView(isAdmin ? "admin" : "users")
   }, [isAdmin, sessionRestored])
   const activeTheme = adminThemePreview ?? shopThemePreview ?? themeOptions.find((themeOption) => themeOption.asset_id === activeThemeId) ?? STANDARD_THEME
-  const ownedThemeOptions = themeOptions.filter((themeOption) => themeOption.owned)
-  const renderThemeSwatch = (themeOption: ThemeOption, sizeClass: string, extraClass = "") => (
-    <span
-      aria-hidden="true"
-      className={`relative isolate inline-block flex-shrink-0 ${sizeClass} ${extraClass}`}
-      style={{
-        borderColor: "var(--popover-foreground)",
-      }}
-    >
-      <span
-        className="absolute inset-0 overflow-hidden rounded-[inherit]"
-        style={{
-          background: `linear-gradient(135deg, ${themeOption.panel_color} 50%, ${themeOption.accent_color} 50%)`,
-        }}
-      >
-        {themeOption.background_image_exists && themeOption.url && (
-          <img
-            src={themeOption.url}
-            alt=""
-            className="pointer-events-none absolute inset-0 h-full w-full rounded-[inherit] object-cover"
-            style={{ opacity: themeOption.background_opacity }}
-          />
-        )}
-      </span>
-      <span
-        className="absolute -right-[4px] -top-[4px] z-10 h-3 w-3 rounded-full border border-card"
-        style={{ backgroundColor: themeOption.primary_color }}
-      />
-    </span>
-  )
   const isFreeAction = (action: string) => {
     const freeActions = currentPermissions?.capabilities.free_actions
     return Array.isArray(freeActions) && freeActions.includes(action)
@@ -3358,6 +3335,8 @@ export default function AnnoyTheStreamer() {
   }
 
   const clickerPricingSaveRef = useRef<(() => Promise<void>) | null>(null)
+  const gardenPricingSaveRef = useRef<(() => Promise<void>) | null>(null)
+  const casinoPricingSaveRef = useRef<(() => Promise<void>) | null>(null)
   const savePointPricing = async (announceActivity = false, successNotice = "Pricing saved.") => {
     if (!pointPricing) return
     if (Object.values(pointPricing.obs_rewards.camera_effect_durations).some((value) =>
@@ -3387,6 +3366,8 @@ export default function AnnoyTheStreamer() {
     setPricingNotice("")
     try {
       await clickerPricingSaveRef.current?.()
+      await gardenPricingSaveRef.current?.()
+      await casinoPricingSaveRef.current?.()
       const response = await fetch("/api/admin/pricing", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -3630,7 +3611,14 @@ export default function AnnoyTheStreamer() {
         if (!response.ok || typeof result.streaming !== "boolean") {
           throw new Error(result.message || "Could not load streaming status")
         }
-        if (!cancelled) setIsStreaming(result.streaming)
+        if (!cancelled) {
+          setIsStreaming(result.streaming)
+          // The server sends the elapsed time, so a wrong local clock does not matter.
+          const since = typeof result.live_seconds === "number" ? Date.now() - result.live_seconds * 1000 : null
+          setLiveSince((current) => (
+            since !== null && current !== null && Math.abs(since - current) < 1500 ? current : since
+          ))
+        }
       } catch (error) {
         if (!cancelled) console.error("Could not load streaming status:", error)
       } finally {
@@ -3884,12 +3872,12 @@ useEffect(() => {
 	if (isAdmin) {
 	  socket.on('button_press_audio', (event: { action_id?: unknown }) => {
 	    if (typeof event?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(event.action_id)) return
-	    playLocalAudio("/sounds/button/button-placeholder.mp3")
+	    playLocalAudio(siteArt("button-sound"))
 	  })
 
 	  socket.on('button_reward_audio', (event: { action_id?: unknown }) => {
 	    if (typeof event?.action_id !== "string" || !/^[a-f\d]{24}$/i.test(event.action_id)) return
-	    playLocalAudio("/sounds/button/yay-placeholder.mp3")
+	    playLocalAudio(siteArt("button-reward-sound"))
 	  })
 
 	  socket.on('playsound', (event: { file?: unknown; loudness?: unknown }) => {
@@ -3913,7 +3901,7 @@ useEffect(() => {
 	      || playedLocalJumpscareIdsRef.current.has(event.job_id)
 	    ) return
 	    playedLocalJumpscareIdsRef.current.add(event.job_id)
-	    playLocalAudio('/sounds/jumpscare/jumpscare-placeholder.mp3')
+	    playLocalAudio(siteArt("jumpscare-sound"))
 	  })
 
 	  socket.on('tts_generated', (event: { _id?: unknown; filepath?: unknown }) => {
@@ -3939,6 +3927,10 @@ useEffect(() => {
 	  void refreshCurrentPoints()
 	  void refreshVisibleUserInfo(username)
 	});
+
+  socket.on('game_config_changed', (event: { game: string }) => {
+    window.dispatchEvent(new CustomEvent(GAME_CONFIG_EVENT, { detail: event.game }))
+  })
 
   socket.on('usage_costs_changed', () => {
     void refreshOwnedAssetLists().catch((error) => {
@@ -4804,19 +4796,8 @@ useEffect(() => {
     }
   }
 
-  const trackActivity = (kind: "chat_popout" | "link_visit" | "sound_preview" | "theme_preview", subject = "") => {
-    if (!username) return
-    void fetch("/api/activity", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind, subject }),
-      keepalive: true,
-    })
-      .then((response) => (response.ok ? response.json() : null))
-      .then((body) => {
-        if (body?.unlocked?.length) window.dispatchEvent(new Event(ACHIEVEMENT_CHECK_EVENT))
-      })
-      .catch(() => undefined)
+  const trackActivity = (kind: "chat_popout" | "sound_preview" | "theme_preview", subject = "") => {
+    if (username) sendActivity(kind, subject)
   }
 
   const openChatWindow = () => {
@@ -5927,32 +5908,45 @@ useEffect(() => {
     )
 	}
 
-	const deleteMessage = (id: string) => {
+	// Nothing else clears a failed delete, so it disappears after 3 seconds.
+	const showChatDeleteError = (error: string) => {
+    window.clearTimeout(chatDeleteErrorTimer.current)
+    setChatError(error)
+    chatDeleteErrorTimer.current = window.setTimeout(
+      () => setChatError((current) => (current === error ? "" : current)),
+      3000,
+    )
+  }
+
+	// hideDeleted removes a "message deleted" line from the visible chat (admin only)
+	const deleteMessage = (id: string, hideDeleted = false) => {
 	  if (!socketRef.current?.connected) {
       void fetch("/api/chat-message/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messageId: id }),
+        body: JSON.stringify({ messageId: id, hideDeleted }),
       })
         .then(async (response) => {
           const result = await response.json().catch(() => ({}))
           if (!response.ok || result?.status !== "ok") {
-            setChatError(result?.message || "The message could not be deleted.")
+            showChatDeleteError(result?.message || "The message could not be deleted.")
             return
           }
-          setChatMessages((current) => current.map((message) => message.id === id
-            ? { id: message.id, system: true, message: "message deleted", deleted: true }
-            : message))
+          setChatMessages((current) => current
+            .filter((message) => message.id !== id || !message.system)
+            .map((message) => message.id === id
+              ? { id: message.id, system: true, message: "message deleted", deleted: true }
+              : message))
         })
-        .catch(() => setChatError("Chat could not reach the server. The message was not deleted."))
+        .catch(() => showChatDeleteError("Chat could not reach the server. The message was not deleted."))
       return
     }
 		socketRef.current.emit(
       "delete_message",
-      { messageId: id },
+      { messageId: id, hideDeleted },
       (result: { status?: string; message?: string }) => {
         if (result?.status !== "ok") {
-          setChatError(result?.message || "The message could not be deleted.")
+          showChatDeleteError(result?.message || "The message could not be deleted.")
         }
       },
     )
@@ -7565,7 +7559,7 @@ useEffect(() => {
 
 if (!sessionRestored) {
   return (
-    <div className="min-h-screen gradient-bg flex items-center justify-center p-4">
+    <div className="min-h-[var(--app-dvh,100dvh)] gradient-bg flex items-center justify-center p-4">
       <p role="status" className="text-sm text-muted-foreground">Checking your session...</p>
     </div>
   )
@@ -7573,7 +7567,7 @@ if (!sessionRestored) {
 
 if (!username) {
     return (
-      <div className="min-h-screen gradient-bg flex items-center justify-center p-4">
+      <div className="min-h-[var(--app-dvh,100dvh)] gradient-bg flex items-center justify-center p-4">
         <Card className="w-full max-w-md glow-primary">
           <CardHeader className="text-center">
             <CardTitle className="text-3xl font-bold text-card-foreground">
@@ -7837,14 +7831,14 @@ if (!username) {
     <div
       data-standard-control-sizing
       data-chat-only={isChatOnly}
-      className="relative isolate min-h-screen gradient-bg p-2 sm:p-4"
+      className="relative isolate min-h-[var(--app-dvh,100dvh)] gradient-bg p-2 sm:p-4"
       style={{ background: activeTheme.primary_color }}
     >
-      {!isChatOnly && <ClickerDrawer username={username} isStreaming={isStreaming} />}
+      {!isChatOnly && <GameDrawers username={username} isStreaming={isStreaming} />}
       {!isChatOnly && username && <AchievementToaster username={username} />}
       {isChatOnly && (
         <style>{`
-          [data-chat-only="true"] { height: 100dvh; min-height: 100dvh; overflow: hidden; padding: 0.5rem; }
+          [data-chat-only="true"] { height: var(--app-dvh, 100dvh); min-height: var(--app-dvh, 100dvh); overflow: hidden; padding: 0.5rem; }
           [data-chat-only="true"] > [data-chat-shell] { max-width: none; height: 100%; margin: 0; }
           [data-chat-only="true"] [data-site-header] { display: none; }
           [data-chat-only="true"] [data-chat-layout] { display: block; height: 100%; }
@@ -7865,108 +7859,16 @@ if (!username) {
         />
       )}
       <div data-chat-shell className="relative z-10 mx-auto max-w-[2000px]">
-        <div data-site-header className="mb-4 sm:mb-6 relative pt-10 text-center sm:pt-0">
-          <div
-            role="group"
-            aria-label="Quick links and theme settings"
-            className="absolute right-0 top-0 z-20 flex items-center gap-1"
-          >
-            <a
-              href="https://discord.gg/npQhVDSE6G"
-              onClick={() => trackActivity("link_visit", "discord")}
-              target="_blank"
-              rel="noreferrer"
-              aria-label="Discord"
-              title="Discord"
-              className="flex h-8 w-8 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5 fill-current">
-                <path d="M20.317 4.3698a19.7913 19.7913 0 0 0-4.8851-1.5152.0741.0741 0 0 0-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 0 0-.0785-.037 19.7363 19.7363 0 0 0-4.8852 1.515.0699.069 0 0 0-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 0 0 .0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 0 0 .0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 0 0-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 0 1-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 0 1 .0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 0 1 .0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 0 1-.0066.1276 12.2986 12.2986 0 0 1-1.873.8914.0766.0766 0 0 0-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 0 0 .0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 0 0 .0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 0 0-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189z" />
-              </svg>
-            </a>
-            <a
-              href="https://app.plex.tv/desktop"
-              onClick={() => trackActivity("link_visit", "plex")}
-              target="_blank"
-              rel="noreferrer"
-              aria-label="Plex"
-              title="Plex"
-              className="flex h-8 w-8 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <svg aria-hidden="true" viewBox="0 0 32 32" className="h-5 w-5 fill-current">
-                <path d="M15.527 0H6.24l10.239 16L6.24 32h9.287L25.76 16 15.527 0z" />
-              </svg>
-            </a>
-            <a
-              href="https://github.com/Greawer"
-              onClick={() => trackActivity("link_visit", "github")}
-              target="_blank"
-              rel="noreferrer"
-              aria-label="GitHub"
-              title="GitHub"
-              className="flex h-8 w-8 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5 fill-current">
-                <path d="M12 .5C5.65 .5.5 5.65.5 12c0 5.1 3.29 9.42 7.86 10.96.58.1.79-.25.79-.56 0-.28-.01-1.02-.02-2.01-3.2.7-3.88-1.54-3.88-1.54-.53-1.34-1.28-1.7-1.28-1.7-1.05-.72.08-.71.08-.71 1.16.08 1.77 1.2 1.77 1.2 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.27-5.23-5.65 0-1.25.45-2.27 1.19-3.07-.12-.29-.52-1.45.11-3.02 0 0 .97-.31 3.17 1.17.92-.26 1.9-.39 2.87-.39.97 0 1.95.13 2.87.39 2.2-1.48 3.17-1.17 3.17-1.17.63 1.57.23 2.73.11 3.02.74.8 1.19 1.82 1.19 3.07 0 4.39-2.69 5.36-5.26 5.64.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.57.8.47 4.56-1.53 7.85-5.85 7.85-10.95C23.5 5.65 18.35.5 12 .5Z" />
-              </svg>
-            </a>
-            {username && (
-              <a href="/archive" aria-label="Archive" title="Archive" className="flex h-8 w-8 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                <Archive aria-hidden="true" className="h-5 w-5" />
-              </a>
-            )}
-            {username && (
-              <Popover open={themePickerOpen} onOpenChange={handleThemePickerOpenChange}>
-              <PopoverTrigger asChild>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="icon"
-                  data-control-size-exempt
-                  className="bg-transparent"
-                  aria-label="Choose theme"
-                  title="Choose theme"
-                >
-                  {renderThemeSwatch(activeTheme, "h-5 w-5", "rounded-sm border")}
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent align="end" className="w-64 space-y-3">
-                <div>
-                  <h2 className="text-sm font-semibold">Choose a theme</h2>
-                </div>
-                <div className="theme-picker-scrollbar max-h-56 overflow-x-hidden overflow-y-auto">
-                  <div className="grid grid-cols-5 gap-1">
-                    {ownedThemeOptions.map((themeOption) => (
-                      <button
-                        key={themeOption.asset_id}
-                        type="button"
-                        disabled={themeSaving}
-                        title={themeOption.name}
-                        aria-label={themeOption.name}
-                        aria-pressed={activeThemeId === themeOption.asset_id}
-                        onClick={() => setActiveThemeId(themeOption.asset_id)}
-                        className={`relative flex aspect-square w-full min-w-0 items-center justify-center rounded-xl border-2 p-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                          activeThemeId === themeOption.asset_id ? "border-popover-foreground" : "border-transparent"
-                        }`}
-                      >
-                        {renderThemeSwatch(themeOption, "h-7 w-7", "rounded-sm border")}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                {themeError && <p role="alert" className="text-xs text-destructive">{themeError}</p>}
-                <Button
-                  type="button"
-                  className="w-full"
-                  disabled={themeSaving || activeThemeId === savedThemeId}
-                  onClick={() => void saveSelectedTheme()}
-                >
-                  {themeSaving ? "Saving..." : "Save Changes"}
-                </Button>
-              </PopoverContent>
-              </Popover>
-            )}
-          </div>
+        <div data-site-header className="mb-4 sm:mb-6 relative text-center">
+          <SiteToolbar
+            current="home"
+            loggedIn={Boolean(username)}
+            picker={{
+              themes: themeOptions, activeTheme, activeId: activeThemeId, savedId: savedThemeId, open: themePickerOpen,
+              saving: themeSaving, error: themeError, onOpenChange: handleThemePickerOpenChange,
+              onPick: setActiveThemeId, onSave: () => void saveSelectedTheme(),
+            }}
+          />
           <h1 className="text-2xl sm:text-4xl font-bold text-foreground mb-2">
             Annoy the Streamer
           </h1>
@@ -8032,10 +7934,10 @@ if (!username) {
           {logoutError && <p role="alert" className="mt-2 text-sm text-destructive">{logoutError}</p>}
         </div>
 
-        <div data-chat-layout className="relative flex flex-col md:grid md:grid-cols-1 landscape:grid landscape:grid-cols-[repeat(auto-fit,320px)] gap-3 sm:gap-4 landscape:items-start landscape:justify-center">
+        <div data-chat-layout className="relative flex flex-col md:grid md:grid-cols-1 gap-3 sm:gap-4">
           {/* --- Left Column: Send Chaos --- */}
           <div className="relative z-10 order-1 md:order-1 landscape:order-3">
-            <Card className={`card-hover relative flex flex-col h-[780px] max-h-[120dvh] overflow-hidden md:h-[975px] landscape:h-[calc(100dvh_-_12rem)] landscape:min-h-[500px] landscape:max-h-none landscape:overflow-visible landscape:!transition-[transform,box-shadow] ${isChatRestricted ? "opacity-60 grayscale" : ""}`}>
+            <Card className={`card-hover relative flex flex-col h-[780px] max-h-[120dvh] overflow-hidden md:h-[975px] landscape:h-[calc(var(--app-dvh,100dvh)_-_12rem)] landscape:min-h-[500px] landscape:max-h-none landscape:overflow-visible landscape:!transition-[transform,box-shadow] ${isChatRestricted ? "opacity-60 grayscale" : ""}`}>
               <CardHeader className="pb-2 sm:pb-3 flex-shrink-0">
                 <CardTitle className="text-base sm:text-lg">Annoy the Streamer</CardTitle>
                 <CardDescription className="text-xs">Make it unwatchable</CardDescription>
@@ -8535,7 +8437,7 @@ if (!username) {
 
           {username && permission("panel_access") && (
           <div className="relative z-10 order-3 md:order-3 landscape:order-1">
-            <Card className="card-hover flex flex-col h-auto max-h-[120dvh] overflow-hidden landscape:h-[calc(100dvh_-_12rem)] landscape:max-h-none landscape:overflow-visible landscape:!transition-[transform,box-shadow]">
+            <Card className="card-hover flex flex-col h-auto max-h-[120dvh] overflow-hidden landscape:h-[calc(var(--app-dvh,100dvh)_-_12rem)] landscape:max-h-none landscape:overflow-visible landscape:!transition-[transform,box-shadow]">
               <CardHeader className="pb-2 sm:pb-3 flex-shrink-0">
                 <CardTitle className="text-base sm:text-lg">{isAdmin ? "Admin" : "Moderation"}</CardTitle>
                 <CardDescription className="text-xs">{isAdmin ? "Manage users and account settings" : "Inspect users and manage chat moderation"}</CardDescription>
@@ -8547,11 +8449,11 @@ if (!username) {
                     setAdminNotice("")
                     setAdminError("")
                   }
-                  setAdminView(value as "users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares" | "clicker" | "achievements" | "overlay")
+                  setAdminView(value as "users" | "admin" | "polls" | "pricing" | "obs" | "video" | "running-memes" | "soundboard" | "emoji" | "themes" | "badges" | "filters" | "jumpscares" | "clicker" | "garden" | "casino" | "achievements" | "overlay")
                 }} className="flex flex-col landscape:h-full">
                   <TabsList
                     data-columns={isAdmin ? "3" : "2"}
-                    className={`joined-tabs grid w-full justify-items-center ${isAdmin ? "grid-cols-3" : "grid-cols-2"} mb-3 sm:mb-4 h-auto flex-shrink-0`}
+                    className={`joined-tabs grid w-full justify-items-center ${isAdmin ? "grid-cols-[repeat(3,minmax(max-content,1fr))]" : "grid-cols-2"} mb-3 sm:mb-4 h-auto flex-shrink-0`}
                   >
                     {permission("admin_console") && (
                       <TabsTrigger value="admin" className="gap-1 text-[10px] sm:text-xs px-1">
@@ -8572,11 +8474,6 @@ if (!username) {
                       </TabsTrigger>
                     )}
                     {permission("admin_console") && (
-                      <TabsTrigger value="clicker" className="gap-1 text-[10px] sm:text-xs px-1">
-                        ! Clicker
-                      </TabsTrigger>
-                    )}
-                    {permission("admin_console") && (
                       <TabsTrigger value="obs" className="gap-1 text-[10px] sm:text-xs px-1">
                         <Aperture className="h-3 w-3" /> OBS
                       </TabsTrigger>
@@ -8584,11 +8481,6 @@ if (!username) {
                     {permission("admin_console") && (
                       <TabsTrigger value="overlay" className="gap-1 text-[10px] sm:text-xs px-1">
                         <ImageIcon className="h-3 w-3" /> Overlay
-                      </TabsTrigger>
-                    )}
-                    {permission("admin_console") && (
-                      <TabsTrigger value="badges" className="gap-1 text-[10px] sm:text-xs px-1">
-                        <Award className="h-3 w-3" /> Badges
                       </TabsTrigger>
                     )}
                     {permission("admin_console") && (
@@ -8627,8 +8519,28 @@ if (!username) {
                       </TabsTrigger>
                     )}
                     {permission("admin_console") && (
-                      <TabsTrigger value="achievements" className="col-start-2 gap-1 text-[10px] sm:text-xs px-1">
+                      <TabsTrigger value="badges" className="gap-1 text-[10px] sm:text-xs px-1">
+                        <Award className="h-3 w-3" /> Badges
+                      </TabsTrigger>
+                    )}
+                    {permission("admin_console") && (
+                      <TabsTrigger value="achievements" className="gap-1 text-[10px] sm:text-xs px-1">
                         <Trophy className="h-3 w-3" /> Achievements
+                      </TabsTrigger>
+                    )}
+                    {permission("admin_console") && (
+                      <TabsTrigger value="clicker" className="gap-1 text-[10px] sm:text-xs px-1">
+                        ! Clicker
+                      </TabsTrigger>
+                    )}
+                    {permission("admin_console") && (
+                      <TabsTrigger value="garden" className="gap-1 text-[10px] sm:text-xs px-1">
+                        ✿ Garden
+                      </TabsTrigger>
+                    )}
+                    {permission("admin_console") && (
+                      <TabsTrigger value="casino" className="gap-1 text-[10px] sm:text-xs px-1">
+                        ♠ Casino
                       </TabsTrigger>
                     )}
                   </TabsList>
@@ -8672,7 +8584,21 @@ if (!username) {
                                 : <span className="text-muted-foreground">None</span>}
                             </div>
                           </div>
-                          <AchievementsDetails username={managedUser.username} className="text-sm" />
+                          <AchievementsDetails username={managedUser.username} className="text-sm" inspecting />
+                          {permission("admin_console") && (
+                            <label className="flex items-start gap-2 text-xs">
+                              <input
+                                type="checkbox"
+                                className="mt-0.5"
+                                checked={managedUser.test_account === true}
+                                onChange={(event) => void updateManagedUser("test-account", { enabled: event.target.checked })}
+                              />
+                              <span>
+                                Test account
+                                <span className="block text-muted-foreground">Can unlock achievements, but isn&apos;t counted in how many people have them</span>
+                              </span>
+                            </label>
+                          )}
                           {permission("admin_console") && (
                             <form
                               className="space-y-2"
@@ -8989,6 +8915,7 @@ if (!username) {
                           </p>
                         )}
                       </div>
+                      {isAdmin && <AdminExtra />}
                     </div>
                   </TabsContent>}
                   {permission("panel_access") && (
@@ -9100,6 +9027,12 @@ if (!username) {
                   </TabsContent>}
                   {permission("admin_console") && <TabsContent value="clicker" className="mt-0 landscape:flex-1 landscape:min-h-0 landscape:overflow-y-auto landscape:scrollbar-outset">
                     {adminView === "clicker" && <ClickerAdminPanel />}
+                  </TabsContent>}
+                  {permission("admin_console") && <TabsContent value="garden" className="mt-0 landscape:flex-1 landscape:min-h-0 landscape:overflow-y-auto landscape:scrollbar-outset">
+                    {adminView === "garden" && <GardenAdminPanel />}
+                  </TabsContent>}
+                  {permission("admin_console") && <TabsContent value="casino" className="mt-0 landscape:flex-1 landscape:min-h-0 landscape:overflow-y-auto landscape:scrollbar-outset">
+                    {adminView === "casino" && <CasinoAdminPanel />}
                   </TabsContent>}
                   {permission("admin_console") && <TabsContent value="pricing" className="mt-0 landscape:flex-1 landscape:min-h-0 landscape:overflow-y-auto landscape:scrollbar-outset">
                     {pricingLoading && <p className="text-sm text-muted-foreground">Loading...</p>}
@@ -9873,6 +9806,20 @@ if (!username) {
                           <summary className="cursor-pointer text-sm font-semibold">Clicker</summary>
                           <section className="space-y-2 pt-3">
                             <ClickerPricingPanel saveRef={clickerPricingSaveRef} />
+                          </section>
+                        </details>
+
+                        <details className="order-12 border-t pt-3">
+                          <summary className="cursor-pointer text-sm font-semibold">Garden</summary>
+                          <section className="space-y-2 pt-3">
+                            <GardenPricingPanel saveRef={gardenPricingSaveRef} />
+                          </section>
+                        </details>
+
+                        <details className="order-12 border-t pt-3">
+                          <summary className="cursor-pointer text-sm font-semibold">Casino</summary>
+                          <section className="space-y-2 pt-3">
+                            <CasinoPricingPanel saveRef={casinoPricingSaveRef} />
                           </section>
                         </details>
 
@@ -11442,7 +11389,7 @@ if (!username) {
                               }}
                             >
                               <div className="flex items-center gap-2">
-                                {renderThemeSwatch(themeOption, "h-8 w-8", "rounded-sm border")}
+                                <ThemeSwatch theme={themeOption} className="h-8 w-8 rounded-sm border" />
                                 <span className="min-w-0 flex-1 truncate text-xs">{themeOption.name}</span>
                               </div>
                               <label className="block space-y-1 text-xs">
@@ -11923,7 +11870,7 @@ if (!username) {
 
           {username && (!isAdmin || adminShowPointShop) && (
             <div className="relative z-10 order-4 md:order-4 landscape:order-2">
-              <Card className="card-hover flex h-[780px] max-h-[120dvh] flex-col overflow-hidden md:h-[975px] landscape:h-[calc(100dvh_-_12rem)] landscape:min-h-[500px] landscape:max-h-none landscape:overflow-visible landscape:!transition-[transform,box-shadow]">
+              <Card className="card-hover flex h-[780px] max-h-[120dvh] flex-col overflow-hidden md:h-[975px] landscape:h-[calc(var(--app-dvh,100dvh)_-_12rem)] landscape:min-h-[500px] landscape:max-h-none landscape:overflow-visible landscape:!transition-[transform,box-shadow]">
                 <CardHeader className="pb-2 sm:pb-3 flex-shrink-0">
                   <CardTitle className="text-base sm:text-lg">Point Shop</CardTitle>
                   <CardDescription className="text-xs">Spend your points to unlock stuff</CardDescription>
@@ -12210,7 +12157,7 @@ if (!username) {
                                           }}
                                           className="h-8 w-8 flex-shrink-0 p-0"
                                         >
-                                          {renderThemeSwatch(themeOption, "h-8 w-8", "rounded-sm border")}
+                                          <ThemeSwatch theme={themeOption} className="h-8 w-8 rounded-sm border" />
                                         </Button>
                                       ) : (
                                         <Button
@@ -12269,30 +12216,35 @@ if (!username) {
           )}
 
           {/* --- Right Column: Chat + Online Users --- */}
-          <div data-chat-panel className="relative z-10 order-2 md:order-2 landscape:order-4 flex flex-col gap-3 sm:gap-4 landscape:h-[calc(100dvh_-_12rem)]">
+          <div data-chat-panel className="relative z-10 order-2 md:order-2 landscape:order-4 flex flex-col gap-3 sm:gap-4 landscape:h-[calc(var(--app-dvh,100dvh)_-_12rem)]">
             <Card data-chat-card className="card-hover flex max-h-[80dvh] flex-col overflow-hidden landscape:flex-1 landscape:min-h-0 landscape:max-h-none landscape:!transition-[transform,box-shadow]">
               <CardHeader className="flex flex-row items-center justify-between pb-1 sm:pb-2 flex-shrink-0">
                 <CardTitle className={`flex items-center gap-2 ${isChatOnly ? "text-lg" : "text-base sm:text-lg"}`}>
                   <MessageSquare className="h-3 w-3 sm:h-4 sm:w-4 text-primary" /> Chat
                 </CardTitle>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5">
+                  {isStreaming && liveSince !== null && <LiveTimer since={liveSince} />}
+                  <span className="flex items-center" title={isStreaming ? "Streaming on" : "Streaming off"}>
+                    {/* same box size as the pop-out icon, so the browser aligns both identically */}
+                    <svg aria-hidden="true" viewBox="0 0 16 16" className={`h-4 w-4 overflow-visible fill-current ${isStreaming ? "text-green-500 drop-shadow-[0_0_4px_rgb(34,197,94)]" : "text-red-500"}`}>
+                      <circle cx="8" cy="8" r="5" />
+                    </svg>
+                    <span className="sr-only">{isStreaming ? "Streaming on" : "Streaming off"}</span>
+                  </span>
                   {!isChatOnly && (
                     <Button
                       type="button"
                       size="icon"
                       variant="ghost"
-                      className="h-7 w-7"
+                      data-control-size-exempt
+                      className="h-7 w-7 border"
                       aria-label="Open chat in a separate window"
                       title="Open chat in a separate window"
                       onClick={openChatWindow}
                     >
-                      <ExternalLink className="h-3.5 w-3.5" />
+                      <ExternalLink className="h-4 w-4" />
                     </Button>
                   )}
-                  <span className="flex items-center gap-2 text-xs text-muted-foreground" title={isStreaming ? "Streaming on" : "Streaming off"}>
-                    <span className={`h-2.5 w-2.5 rounded-full ${isStreaming ? "bg-green-500 shadow-[0_0_8px_2px_rgba(34,197,94,0.75)]" : "bg-red-500"}`} />
-                    <span className="sr-only">{isStreaming ? "Streaming on" : "Streaming off"}</span>
-                  </span>
                 </div>
               </CardHeader>
               <CardContent className="flex min-h-0 flex-1 flex-col space-y-2 overflow-hidden p-3 sm:p-4 landscape:max-h-full">
@@ -12551,7 +12503,7 @@ if (!username) {
                     : msg.message}
                 </span>
               </span>
-              {!msg.deleted && canDeleteThisMessage && (
+              {canDeleteThisMessage && (
                 <Button
                   type="button"
                   variant="ghost"
@@ -12563,7 +12515,7 @@ if (!username) {
                   className={`h-4 w-4 flex-shrink-0 -translate-x-0.5 text-red-500/80 ${mobileSelectedChatMessageId === msg.id ? "opacity-80" : "opacity-0"} transition-opacity group-hover:opacity-80 hover:!opacity-100 hover:text-red-500 focus-visible:opacity-100 sm:-translate-x-1`}
                   onClick={() => {
                     setMobileSelectedChatMessageId(null)
-                    deleteMessage(msg.id!)
+                    deleteMessage(msg.id!, msg.deleted === true)
                   }}
                 >
                   <X className="h-3 w-3" />
@@ -12767,7 +12719,7 @@ if (!username) {
                   }
                 }}
                 className={`card-hover flex flex-col gap-0 overflow-hidden transition-[height,transform,box-shadow] duration-300 ease-in-out motion-reduce:transition-none landscape:flex-shrink-0 landscape:!transition-[height,transform,box-shadow] ${
-                  showUserInfoPanel ? "landscape:max-h-[calc(100dvh_-_20rem)]" : ""
+                  showUserInfoPanel ? "landscape:max-h-[calc(var(--app-dvh,100dvh)_-_20rem)]" : ""
                 }`}
               >
                 <CardHeader

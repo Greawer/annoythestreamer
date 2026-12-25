@@ -14,7 +14,7 @@ Current version: `2.0.0-alpha.1`.
 | --- | --- |
 | [Backend](backend/README.md) | Architecture of the Flask service, database collections, APIs, background workers, tests, and how to run the backend on its own |
 | [Configuration](docs/CONFIGURATION.md) | Environment variables, OBS connection, TTS voices, private files and their placeholders, and the Git filter that keeps them out of the repository |
-| [Admin guide](docs/ADMIN_GUIDE.md) | Setting up and customizing the site through the admin panel and OBS: overlays, camera effects, videos, jumpscares, the store, pricing, achievements and moderation |
+| [Admin guide](docs/ADMIN_GUIDE.md) | Setting up and customizing the site through the admin panel and OBS: overlays, camera effects, videos, jumpscares, the store, pricing, the minigames, achievements and moderation |
 | [Meme fonts](public/fonts/README.md) | The fonts used for Image Meme text and their licences |
 | [Rebuilding the fonts](tools/fonts/README.md) | How the meme fonts are generated |
 
@@ -35,10 +35,18 @@ Current version: `2.0.0-alpha.1`.
 - **Point Shop.** Sounds, emojis, running memes and visual themes can be bought
   permanently. Viewers can also add their own sound or emoji to the site for a
   fee, optionally as an exclusive item.
-- **Chat.** A live chat with emojis, @-mentions, polls and point bets. The chat
-  can be opened in a separate window.
+- **Chat.** A live chat with emojis, @-mentions, polls and point bets. It shows
+  how long the stream has been live and can be opened in a separate window.
 - **Clicker.** A small idle game in which viewers collect points by clicking,
   buy upgrades and cash out into their balance.
+- **Garden.** A 3x3 garden where viewers unlock tiles, plant and water flowers,
+  place planters and collect every flower in an encyclopedia. It only grows
+  while the site is open, and an optional bell rings when a flower needs
+  attention.
+- **Casino.** Coin flips, poker dice, poker and blackjack played for points.
+  Dice and poker are played against the house or as a bet on a chosen hand.
+  Playing unlocks new looks for the coin, the dice and the cards. It is open
+  even while the stream is off.
 - **The button.** A single, very expensive action that plays a sound on
   stream.
 - **Archive.** Galleries of every Face Meme and Image Meme sent on stream. Each
@@ -46,15 +54,17 @@ Current version: `2.0.0-alpha.1`.
 - **Achievements.** More than a hundred achievements in four tiers. Each one
   pays a point reward and is announced with a pop-up and a sound. Achievements
   are calculated from stored history, so new ones are also granted
-  retroactively.
+  retroactively. A separate page shows the progress towards each one, how many
+  people have it, and the achievements of other users.
 - **Profiles.** Themes, badges and an account information panel showing rank,
   points, badges and achievements.
+- **Credits.** A page that lists the art used in the minigames and who made it.
 
 **For the streamer and staff**
 
 - An admin panel for pricing, assets, themes, badges, OBS settings, stream
   overlays, videos, camera and microphone filters, jumpscares, the clicker,
-  achievements, polls and users.
+  the garden, the casino, achievements, polls and users.
 - Ranks with different permissions (Admin, Moderator, VIP Moderator, VIP and
   User), timeouts, point adjustments and account recovery.
 - Browser-source pages for OBS that display memes, TTS, sounds, running memes,
@@ -188,4 +198,7 @@ python -m unittest discover -s backend/tests -v
 | Chat stays disconnected | The site is not opened through the frontend port, or the origin is missing from `ATS_ALLOWED_ORIGINS` |
 | Camera effects or videos fail | OBS is not reachable; check the [OBS settings](docs/CONFIGURATION.md#obs) |
 | TTS never plays | Piper voice models are missing; see [TTS voices](docs/CONFIGURATION.md#text-to-speech-voices) |
+| The garden only shows placeholders | The garden art is not in the repository; see [Garden sprites](docs/CONFIGURATION.md#garden-sprites) |
+| The casino only shows placeholders | The casino art is not in the repository; see [Casino sprites](docs/CONFIGURATION.md#casino-sprites) |
+| The credits page does not say who made the art | The names and links are not in the repository; see [Credits](docs/CONFIGURATION.md#credits) |
 | An image or sound is missing | The private file is not at its expected path; see [Private files and placeholders](docs/CONFIGURATION.md#private-files-and-placeholders) |

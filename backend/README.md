@@ -81,7 +81,10 @@ workers are process-local; do not scale it horizontally.
 | `achievements_catalog.json` | Default achievement list, imported into the `achievements` collection |
 | `activity.py` | Activity log for user actions that are not stored elsewhere (used by achievements) |
 | `clicker.py` | Clicker game: upgrades, server-side validation of cash-outs |
+| `garden.py` | Garden game: tiles, flowers, planters, the garden's own clock and its routes |
+| `casino.py` | Casino games: coin flip, dice, poker and blackjack, their odds, payouts, unlockable looks and routes |
 | `obs_control.py` | OBS WebSocket v5 client: camera effects, filters, videos, jumpscares |
+| `stream_overlay.py` | Renders stream overlays from a background picture and a frame |
 | `background.py` | Background workers, including the Piper TTS queue |
 | `archive_gallery.py` | Archive galleries, thumbnails and streamed ZIP downloads |
 | `meme_render.py` | Server-side rendering of Image Meme archive images, including animated GIFs |
@@ -95,8 +98,8 @@ main collections:
 
 | Area | Collections |
 | --- | --- |
-| Accounts | `users`, `ranks`, `permissions` |
-| Points | `point_transactions` (signed ledger with a unique request ID per user, which makes every charge idempotent), `pricing`, `settings` |
+| Accounts | `users` (including each user's clicker, garden and casino state), `ranks`, `permissions` |
+| Points | `point_transactions` (signed ledger with a unique request ID per user, which makes every charge idempotent), `pricing`, `settings` (including the settings of the minigames) |
 | Chat | `chat`, `chat_events` (polls and bets) |
 | Actions | `facememe`, `imagememe`, `ttsmeme`, `sound_actions`, `button_actions`, `obs_reward_jobs` |
 | Store | `sounds`, `emojis`, `themes`, `badges`, `running_meme_assets`, `running_memes`, `asset_ownership`, `shop_purchases`, `sound_favorites` |
@@ -112,13 +115,38 @@ standalone server without multi-document transactions, so multi-step
 operations (bet settlement, rollback) record their progress and can be resumed
 by repeating the admin request.
 
+## Minigames
+
+The clicker, garden and casino keep their state in the user document, together
+with a version number. A move is saved only if the version is still the one it
+was calculated from, and the balance changes in the same write, so two open
+tabs cannot spend the same points twice. The latest request IDs are kept as
+well, so a repeated request is not applied again.
+
+- **Garden.** Timers run on the garden's own clock, which moves only while the
+  site is open and the garden is not paused. The page reports in regularly; a
+  gap of more than three minutes counts as the site being closed. Nothing runs
+  in the background.
+- **Casino.** Every flip, roll and card is decided on the server. The house's
+  dice and cards and the dealer's hidden card are not sent to the browser until
+  the round is over. A started round is saved until it is finished and keeps the
+  payouts it started with.
+- **Odds.** Payouts for a bet on a hand come from the chance of that hand with
+  two rerolls or swaps and the best possible play. The chances for dice are
+  calculated in `casino.py`. Those for poker take too long for that, so they are
+  stored in `CARD_CHANCES` and were calculated with `tools/poker-odds.c`.
+
+Settings are changed in the admin panel; see the
+[Admin guide](../docs/ADMIN_GUIDE.md#garden).
+
 ## Real-time events
 
 Socket.IO carries chat messages, presence, balance updates, stream status,
-achievement pop-ups and the overlay events consumed by the OBS browser-source
-pages. Connections are authenticated with the same session cookie as the HTTP
-API. When the admin is logged in, sounds, TTS and jumpscares are also played in
-the admin's browser so the streamer hears them locally.
+achievement pop-ups, changed minigame settings and the overlay events consumed
+by the OBS browser-source pages. Connections are authenticated with the same
+session cookie as the HTTP API. When the admin is logged in, sounds, TTS and
+jumpscares are also played in the admin's browser so the streamer hears them
+locally.
 
 ## OBS integration
 
@@ -166,6 +194,9 @@ recorded activity).
 - The list of available triggers is defined in `METRICS` in `achievements.py`.
   A new kind of trigger requires code: add the metric there and implement it in
   `AchievementEngine._metric`. It then appears in the admin editor.
+- The achievements page shows how close a user is to each achievement and how
+  many people have it. Test accounts, marked in the admin panel, unlock
+  achievements as usual but are left out of these numbers.
 - `activity.py` records events that no other collection stores, for example
   link visits, theme previews, archive downloads, timeouts and admin profile
   inspections. Browser-reported kinds are whitelisted, rate-limited and stored

@@ -42,6 +42,7 @@ class ModeratorPermissionTests(unittest.TestCase):
         self.ranks = Mock()
         self.permissions = Mock()
         self.settings = Mock()
+        self.settings.find_one.return_value = None
         self.chat = Mock()
         self.chat.count_documents.return_value = 0
         self.users.find_one.side_effect = self._find_user
@@ -414,6 +415,23 @@ class ModeratorPermissionTests(unittest.TestCase):
         self.assertEqual(activity_messages, ["Stream started.", "Stream finished."])
 
         self.users.find_one_and_update.assert_not_called()
+
+    def test_streaming_status_reports_live_seconds_only_while_streaming(self):
+        # MongoDB returns naive UTC datetimes
+        started_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=1, seconds=5)
+        self.settings.find_one_and_update.return_value = {
+            "streaming": True,
+            "stream_started_at": started_at,
+        }
+        live = self.client.get("/admin/streaming").get_json()
+        self.assertIs(live["streaming"], True)
+        self.assertAlmostEqual(live["live_seconds"], 3605, delta=5)
+
+        self.settings.find_one_and_update.return_value = {"streaming": False}
+        self.assertEqual(
+            self.client.get("/admin/streaming").get_json(),
+            {"streaming": False, "live_seconds": None},
+        )
 
     def test_stream_control_requires_token_for_status_start_and_stop(self):
         self.assertEqual(self.client.get("/stream-control").status_code, 401)

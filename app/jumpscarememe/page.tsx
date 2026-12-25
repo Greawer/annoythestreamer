@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from "react"
 import { io } from "socket.io-client"
+import { siteArt } from "@/components/site-art"
 
 interface JumpscareEvent {
   job_id?: unknown
@@ -12,7 +13,7 @@ interface JumpscareEvent {
 }
 
 const VALID_JUMPSCARE_IMAGE = /^\/img\/jumpscare\/[0-9a-f]{64}\.(?:jpg|png|gif|webp|bmp)$/
-const VALID_JUMPSCARE_AUDIO = "/sounds/jumpscare/jumpscare-placeholder.mp3"
+const VALID_JUMPSCARE_AUDIO = /^\/sounds\/jumpscare\/[a-z-]+\.mp3$/
 
 export default function JumpscareOverlayPage() {
   const overlayRef = useRef<HTMLElement>(null)
@@ -57,7 +58,8 @@ export default function JumpscareOverlayPage() {
         || !/^[0-9a-f]{24}$/i.test(event.job_id)
         || typeof event.image_url !== "string"
         || !VALID_JUMPSCARE_IMAGE.test(event.image_url)
-        || event.audio_url !== VALID_JUMPSCARE_AUDIO
+        || typeof event.audio_url !== "string"
+        || !VALID_JUMPSCARE_AUDIO.test(event.audio_url)
         || typeof event.hold_seconds !== "number"
         || !Number.isFinite(event.hold_seconds)
         || Math.abs(event.hold_seconds * 10 - Math.round(event.hold_seconds * 10)) > 1e-6
@@ -104,7 +106,7 @@ export default function JumpscareOverlayPage() {
         }, (holdSeconds + fadeSeconds) * 1000 + 150)
         timers.set(id, timer)
 
-        const audio = new Audio(VALID_JUMPSCARE_AUDIO)
+        const audio = new Audio(siteArt("jumpscare-sound"))
         void audio.play().catch((error: unknown) => {
           console.error("Could not play the OBS jumpscare audio:", error)
         })

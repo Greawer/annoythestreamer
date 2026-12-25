@@ -169,6 +169,7 @@ in the repository. Each has a **placeholder** with the same name plus
 | `public/sounds/button/button.mp3` | `button-placeholder.mp3` | Sound when the button is pressed |
 | `public/sounds/button/yay.mp3` | `yay-placeholder.mp3` | Sound when the button pays a reward |
 | `public/sounds/jumpscare/jumpscare.mp3` | `jumpscare-placeholder.mp3` | Sound played with every jumpscare |
+| `public/sounds/garden/garden-ping.mp3` | `garden-ping-placeholder.mp3` | Sound of the garden bell when a flower needs to be watered or gathered |
 
 A fresh clone works with the placeholders as they are: the committed code
 refers to the `-placeholder` files. There are two ways to use your own files.
@@ -176,8 +177,21 @@ refers to the `-placeholder` files. There are two ways to use your own files.
 **Option 1: replace the placeholders.** Overwrite the placeholder files with
 your own content and keep their names. This is the simplest choice if you do
 not intend to contribute changes back, but do not commit the replaced files.
+The garden and casino share one placeholder per category, so they need option 2.
 
-**Option 2: use the Git filter.** The repository contains a clean/smudge filter
+**Option 2: keep both.** Put your files at the paths in the left column. They are
+listed in `.gitignore`, so they cannot be committed by accident. The website and
+the backend are then pointed at them separately.
+
+*Website.* `components/site-art.tsx` is the only place in the frontend that names
+these files, and it only knows the placeholders. Copy it to
+`components/site-art.local.tsx` (ignored by Git), change the paths in the copy to
+your files and rebuild the frontend. The build uses the copy whenever it exists
+(see `webpack` in `next.config.mjs`). For the games, return
+`/img/${game}/${name}.png` from `gameSprite`. The copy must export the same names;
+`AdminExtra` can show an extra setting at the end of the Admin tab.
+
+*Backend.* The repository contains a clean/smudge filter
 (`tools/facememe-template-filter.mjs`) that rewrites the file references in the
 source code: your working copy refers to the real files, while every commit
 refers to the placeholders. The files it applies to are listed in
@@ -192,12 +206,83 @@ git checkout -- .
 ```
 
 The last two commands check the filtered files out again so the filter is
-applied. Then put your real files at the paths in the left column. They are
-listed in `.gitignore`, so they cannot be committed by accident.
+applied.
 
-When you add a new private file, add both names as a pair to `templatePaths` in
-the filter script, list any newly affected source file in `.gitattributes`, and
-add an ignore rule with an exception for the placeholder in `.gitignore`.
+When you add a new private file, add an ignore rule with an exception for the
+placeholder in `.gitignore`. If the website uses it, add it to
+`components/site-art.tsx` and your local copy. If the backend uses it, add both
+names as a pair to `templatePaths` in the filter script and list any newly
+affected source file in `.gitattributes`.
+
+### Garden sprites
+
+The garden art comes from packs that are not included in the repository. Because
+there are about 70 sprites, they share one placeholder per category instead of
+having one each. The category is the first word of the file name:
+
+| Placeholder (committed, in `public/img/garden/`) | Shown instead of |
+| --- | --- |
+| `tile-placeholder.png` | every `tile-*` sprite |
+| `plant-placeholder.png` | every `plant-*` sprite |
+| `planter-placeholder.png` | every `planter-*` sprite |
+| `flower-placeholder.png` | every `flower-*` sprite, seeds included |
+| `tool-placeholder.png` | every `tool-*` sprite |
+| `bell-placeholder.png` | `bell` |
+
+To use your own art, put the files in `public/img/garden/` (ignored by Git) and
+follow option 2 above.
+
+All files are PNGs. Their proportions are set in the same component
+(`FLOWER_ART`, `PLANTER_ART`):
+
+| Files | Size | Used for |
+| --- | --- | --- |
+| `tile-short`, `tile-tall-1` to `-4`, `tile-dirt-1` to `-3`, `tile-dirt-1-wet` to `-3-wet` | 30x27 | Isometric tiles; the top face is 30x16 |
+| `plant-planted`, `plant-small`, `plant-almost`, `plant-wilted`, `plant-small-wilted` | 16x32 | Plants growing on a tile |
+| `planter-oil-barrel`, `planter-pot`, `planter-rubber-tire`, `planter-toilet` | 20, 16, 24 and 22 wide, 47 high | Empty planters |
+| The same names plus `-planted`, `-planted-wet`, `-small`, `-small-wet`, `-almost`, `-almost-wet`, `-wilted`, `-small-wilted` | as above | Planters with a plant in them |
+| `flower-<level>-<color>`, for example `flower-1-yellow` | see `FLOWER_ART` | Grown flowers; the colors are listed in `backend/garden.py` |
+| `flower-seeds` | 16x16 | Seeds in the shop and while planting |
+| `tool-rake`, `tool-watering-can` | 120x116, 92x68 | Tools |
+| `bell` | 20x24 | Button that turns the garden bell on and off |
+
+### Casino sprites
+
+The casino art works like the garden art: it is not included, and every sprite of a
+category shows the same placeholder until you add your own files.
+
+| Placeholder (committed, in `public/img/casino/`) | Shown instead of |
+| --- | --- |
+| `coin-placeholder.png` | every `coin-*` sprite |
+| `dice-placeholder.png` | every `dice-*` sprite |
+| `card-placeholder.png` | every `card-*` sprite, card backs included |
+
+To use your own art, put the files in `public/img/casino/` (ignored by Git) and follow
+option 2 above.
+
+| Files | Size | Used for |
+| --- | --- | --- |
+| `coin-silver-1` to `-6`, `coin-gold-1` to `-6` | 96x144 | The coin in the air, one after the other |
+| `coin-silver-heads`, `coin-silver-tails`, `coin-gold-heads`, `coin-gold-tails` | 96x144 | The coin after landing; it lies in the lower third of the image |
+| `dice-<look>-0` to `-6`; the looks are `white`, `black`, `light` and `dark` | 22x22 | Dice; `0` is a blank die |
+| `card-face-<rank>-<suit>`, for example `card-face-ace-spades`, `card-face-10-hearts` | 39x55 | The 52 cards |
+| `card-back-<design>-<color>`, for example `card-back-classic-red` | 39x55 | Card backs; the designs and colors are listed in `LOOKS` in `backend/casino.py` |
+
+### Credits
+
+The credits page (`/credits`) lists who made the art. The links are not in the
+repository; without them the page only shows the names of the items. To add yours,
+create `public/credits-links.json` (ignored by Git):
+
+```json
+{
+  "casino-coin": { "name": "Pack name by its author", "url": "https://example.com/pack" }
+}
+```
+
+The possible keys are the `id`s in `components/credits-page.tsx`. Changes to the
+file are visible after reloading the page; creating it for the first time needs a
+restart of the frontend.
 
 ### Other files that stay local
 
